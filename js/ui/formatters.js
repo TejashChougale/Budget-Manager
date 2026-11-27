@@ -1,0 +1,168 @@
+import { addDays, parseCivilDate } from '../domain/dates.js';
+import { formatPaiseINR } from '../domain/money.js';
+
+export const CATEGORY_LABELS = Object.freeze({
+  food_mess: 'Mess & Meals',
+  chai_snacks: 'Chai & Snacks',
+  travel: 'Travel & Auto',
+  academics: 'Books & Print',
+  groceries: 'Groceries',
+  utilities_recharge: 'Mobile & Wi-Fi',
+  entertainment: 'Outings & Fun',
+  shopping: 'Shopping',
+  health: 'Health & Meds',
+  rent_hostel: 'Hostel & Rent',
+  other: 'Other',
+});
+
+export const INCOME_SOURCE_LABELS = Object.freeze({
+  gift: 'Gift',
+  freelance: 'Freelance / Gig',
+  cashback: 'Cashback / Reward',
+  other: 'Other Income',
+});
+
+export const BUCKET_LABELS = Object.freeze({
+  cash: 'Cash',
+  upi: 'UPI',
+  savings: 'Savings',
+});
+
+const SHORT_MONTHS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+/**
+ * Formats a civil "YYYY-MM-DD" date for display (e.g., "27 Nov 2026").
+ * @param {string} dateStr
+ * @returns {string}
+ */
+export function formatCivilDateHuman(dateStr) {
+  const { year, month, day } = parseCivilDate(dateStr);
+  return `${day} ${SHORT_MONTHS[month - 1]} ${year}`;
+}
+
+/**
+ * Formats a date group header ("Today · 27 Nov 2026", "Yesterday · ...", etc.).
+ * @param {string} dateStr
+ * @param {string} today
+ * @returns {string}
+ */
+export function formatDateGroupLabel(dateStr, today) {
+  const human = formatCivilDateHuman(dateStr);
+  if (dateStr === today) return `Today · ${human}`;
+  if (dateStr === addDays(today, -1)) return `Yesterday · ${human}`;
+  return human;
+}
+
+/**
+ * Formats paise input string safely for pre-populating an edit field (e.g., "120.50" or "120").
+ * @param {number} paise
+ * @returns {string}
+ */
+export function paiseToEditableString(paise) {
+  const p = BigInt(paise);
+  const whole = p / 100n;
+  const rem = p % 100n;
+  if (rem === 0n) return whole.toString();
+  return `${whole.toString()}.${rem.toString().padStart(2, '0')}`;
+}
+
+/**
+ * Returns display title, subtitle, signed amount string, and tone for a LedgerEntry.
+ * @param {object} entry
+ * @param {{ showPaise?: boolean }} [options]
+ */
+export function describeLedgerEntry(entry, { showPaise = true } = {}) {
+  const formattedAmt = formatPaiseINR(entry.amountPaise, { showPaise });
+
+  switch (entry.type) {
+    case 'allowance':
+      return {
+        title: 'Monthly Allowance',
+        typeLabel: 'Allowance',
+        walletLabel: BUCKET_LABELS[entry.bucket],
+        signedAmount: `+${formattedAmt}`,
+        tone: 'positive',
+        icon: 'income',
+      };
+    case 'income':
+      return {
+        title: INCOME_SOURCE_LABELS[entry.source] || 'Extra Income',
+        typeLabel: 'Extra Income',
+        walletLabel: BUCKET_LABELS[entry.bucket],
+        signedAmount: `+${formattedAmt}`,
+        tone: 'positive',
+        icon: 'income',
+      };
+    case 'expense':
+      return {
+        title: CATEGORY_LABELS[entry.category] || 'Expense',
+        typeLabel: 'Expense',
+        walletLabel: BUCKET_LABELS[entry.bucket],
+        signedAmount: `-${formattedAmt}`,
+        tone: 'negative',
+        icon: 'expense',
+      };
+    case 'fixed_expense':
+      return {
+        title: CATEGORY_LABELS[entry.category] || 'Fixed Bill',
+        typeLabel: 'Fixed Bill',
+        walletLabel: BUCKET_LABELS[entry.bucket],
+        signedAmount: `-${formattedAmt}`,
+        tone: 'negative',
+        icon: 'expense',
+      };
+    case 'transfer': {
+      const from = BUCKET_LABELS[entry.fromBucket];
+      const to = BUCKET_LABELS[entry.toBucket];
+      const kindLabel =
+        entry.transferKind === 'save'
+          ? 'Saved'
+          : entry.transferKind === 'withdraw_savings'
+            ? 'Withdrawn from Savings'
+            : entry.transferKind === 'rollover_sweep'
+              ? 'Month-End Sweep'
+              : 'Wallet Transfer';
+      return {
+        title: `${from} → ${to}`,
+        typeLabel: kindLabel,
+        walletLabel: `${from} to ${to}`,
+        signedAmount: formattedAmt,
+        tone: 'neutral',
+        icon: 'transfer',
+      };
+    }
+    case 'refund':
+      return {
+        title: `Refund · ${CATEGORY_LABELS[entry.category] || 'Expense'}`,
+        typeLabel: 'Refund',
+        walletLabel: BUCKET_LABELS[entry.bucket],
+        signedAmount: `+${formattedAmt}`,
+        tone: 'positive',
+        icon: 'income',
+      };
+    case 'adjustment': {
+      const isOpening = entry.reason === 'opening_balance';
+      const sign = entry.direction === 'credit' ? '+' : '-';
+      return {
+        title: isOpening ? `Opening ${BUCKET_LABELS[entry.bucket]} Balance` : 'Balance Adjustment',
+        typeLabel: isOpening ? 'Opening Balance' : 'Adjustment',
+        walletLabel: BUCKET_LABELS[entry.bucket],
+        signedAmount: `${sign}${formattedAmt}`,
+        tone: isOpening ? 'neutral' : entry.direction === 'credit' ? 'positive' : 'negative',
+        icon: entry.bucket,
+      };
+    }
+    default:
+      return {
+        title: 'Transaction',
+        typeLabel: 'Entry',
+        walletLabel: '',
+        signedAmount: formattedAmt,
+        tone: 'neutral',
+        icon: 'transfer',
+      };
+  }
+}

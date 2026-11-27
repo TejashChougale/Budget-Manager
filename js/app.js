@@ -1,0 +1,212 @@
+import { STORAGE_KEYS } from './domain/constants.js';
+import { createStore } from './state/store.js';
+import { el, showToast } from './ui/dom.js';
+import { createIcon } from './ui/icons.js';
+import { openEntryModal } from './ui/modals/entryModal.js';
+import { renderDashboardView } from './ui/views/dashboardView.js';
+import { renderHistoryView } from './ui/views/historyView.js';
+import { renderOnboardingView } from './ui/views/onboardingView.js';
+import { renderSettingsView } from './ui/views/settingsView.js';
+
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker
+    .register('./sw.js')
+    .then((registration) => {
+      registration.addEventListener('updatefound', () => {
+        const installing = registration.installing;
+        if (!installing) return;
+        installing.addEventListener('statechange', () => {
+          if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+            showToast('App update ready. Reload to apply.', 'info');
+          }
+        });
+      });
+    })
+    .catch(() => {
+      // Service Worker unavailable in current context
+    });
+}
+
+/**
+ * Mounts the Budget Manager application onto the DOM.
+ * Exported for both normal startup and browser integration testing.
+ * @param {{ store?: ReturnType<typeof createStore> }} [options]
+ */
+export function mountApp({ store = createStore() } = {}) {
+  store.init();
+  store.syncPeriodsToDate();
+
+  let activeRoute = 'dashboard';
+  const historyFilters = { typeFilter: 'all', bucketFilter: 'all', query: '' };
+
+  const mainEl = document.getElementById('app-main');
+  const topNavEl = document.getElementById('top-nav');
+  const bottomNavEl = document.getElementById('bottom-nav');
+
+  function navigate(route) {
+    activeRoute = route;
+    render();
+  }
+
+  function handleOpenEntryModal(opts) {
+    openEntryModal(store, opts);
+  }
+
+  function renderNav(isOnboarded) {
+    if (topNavEl) topNavEl.textContent = '';
+    if (bottomNavEl) bottomNavEl.textContent = '';
+    if (!isOnboarded) {
+      if (bottomNavEl) bottomNavEl.hidden = true;
+      return;
+    }
+    if (bottomNavEl) bottomNavEl.hidden = false;
+
+    const items = [
+      ['dashboard', 'Dashboard', 'dashboard'],
+      ['history', 'History', 'history'],
+      ['settings', 'Settings', 'settings'],
+    ];
+
+    for (const [route, label, icon] of items) {
+      const active = activeRoute === route;
+      if (topNavEl) {
+        topNavEl.appendChild(
+          el(
+            'button',
+            {
+              type: 'button',
+              className: `nav-pill ${active ? 'nav-pill--active' : ''}`,
+              'aria-current': active ? 'page' : undefined,
+              onClick: () => navigate(route),
+            },
+            createIcon(icon, 16),
+            label
+          )
+        );
+      }
+      if (bottomNavEl) {
+        bottomNavEl.appendChild(
+          el(
+            'button',
+            {
+              type: 'button',
+              className: `bottom-nav__item ${active ? 'bottom-nav__item--active' : ''}`,
+              'aria-current': active ? 'page' : undefined,
+              onClick: () => navigate(route),
+            },
+            createIcon(icon, 20),
+            el('span', {}, label)
+          )
+        );
+      }
+    }
+  }
+
+  function renderQuarantineRecovery(notice) {
+    const quarantined = store.getQuarantinedPayload();
+    return el(
+      'div',
+      { className: 'glass-card notice-banner notice-banner--danger', role: 'alert' },
+      createIcon('alert', 18),
+      el(
+        'div',
+        { className: 'notice-banner__body' },
+        el('strong', {}, notice.message),
+        el(
+          'div',
+          { className: 'button-row' },
+          quarantined
+            ? el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn--xs btn--secondary',
+                  onClick: () => {
+                    const blob = new Blob([quarantined.rawPayload], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `budget-manager-corrupt-${store.getToday()}.json`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  },
+                },
+                'Download Quarantined Data'
+              )
+            : null
+        )
+      )
+    );
+  }
+
+  function render() {
+    if (!mainEl) return;
+    const state = store.getState();
+    const notice = store.getStartupNotice();
+
+    renderNav(state.onboardingCompleted);
+    mainEl.textContent = '';
+
+    if (notice) {
+      mainEl.appendChild(renderQuarantineRecovery(notice));
+    }
+
+    if (!state.onboardingCompleted) {
+      mainEl.appendChild(renderOnboardingView(store));
+      return;
+    }
+
+    if (activeRoute === 'history') {
+      mainEl.appendChild(
+        renderHistoryView(store, {
+          onOpenEntryModal: handleOpenEntryModal,
+          filterState: historyFilters,
+        })
+      );
+      return;
+    }
+
+    if (activeRoute === 'settings') {
+      mainEl.appendChild(renderSettingsView(store));
+      return;
+    }
+
+    mainEl.appendChild(
+      renderDashboardView(store, {
+        onOpenEntryModal: handleOpenEntryModal,
+        onNavigate: navigate,
+      })
+    );
+  }
+
+  store.subscribe(render);
+  render();
+
+  return { store, navigate, render };
+}
+
+function bootstrap() {
+  const { store } = mountApp();
+
+  window.addEventListener('storage', (event) => {
+    if (event.key === STORAGE_KEYS.PRIMARY) {
+      store.reloadFromStorage();
+      showToast('Synced changes from another tab.', 'info');
+    }
+  });
+
+  if (navigator.storage && typeof navigator.storage.persist === 'function') {
+    navigator.storage.persist().catch(() => {});
+  }
+
+  registerServiceWorker();
+}
+
+if (typeof document !== 'undefined' && !globalThis.__BUDGET_MANAGER_TEST_MODE__) {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootstrap);
+  } else {
+    bootstrap();
+  }
+}

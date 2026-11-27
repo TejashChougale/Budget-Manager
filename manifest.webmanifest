@@ -1,0 +1,10 @@
+{
+  "name": "Budget Manager",
+  "short_name": "BudgetMgr",
+  "description": "Offline-first student pocket-money tracker for Indian college students.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f766e",
+  "icons": []
+}

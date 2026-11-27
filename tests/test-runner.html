@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Budget Manager — Phase 1 Foundation Tests</title>
+  <link rel="stylesheet" href="../css/tokens.css">
+  <link rel="stylesheet" href="../css/base.css">
+  <style>
+    body { padding: 1rem; max-width: 44rem; margin: 0 auto; }
+    .summary { font-weight: 700; margin-bottom: 1rem; padding: 0.75rem 1rem; border-radius: 0.5rem; }
+    .summary--pass { background: #dcfce7; color: #166534; }
+    .summary--fail { background: #fee2e2; color: #991b1b; }
+    .test-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
+    .test-item { padding: 0.625rem 0.75rem; border: 1px solid var(--color-border); border-radius: 0.5rem; background: var(--color-surface); }
+    .test-item--fail { border-color: #fca5a5; background: #fef2f2; }
+    .test-err { margin-top: 0.25rem; font-family: var(--font-mono); font-size: 0.8125rem; color: #991b1b; }
+  </style>
+</head>
+<body>
+  <h1>Budget Manager — Phase 1 Foundation Test Runner</h1>
+  <div id="summary" class="summary">Running tests...</div>
+  <ul id="results" class="test-list"></ul>
+
+  <script>window.__BUDGET_MANAGER_TEST_MODE__ = true;</script>
+  <script type="module">
+    import { runFoundationTests } from './domain.test.js';
+
+    const summaryEl = document.getElementById('summary');
+    const resultsEl = document.getElementById('results');
+
+    const report = await runFoundationTests();
+    summaryEl.textContent = `${report.passed}/${report.total} tests passed (${report.failed} failed)`;
+    summaryEl.className = `summary ${report.failed === 0 ? 'summary--pass' : 'summary--fail'}`;
+
+    for (const item of report.results) {
+      const li = document.createElement('li');
+      li.className = `test-item ${item.ok ? '' : 'test-item--fail'}`;
+      const title = document.createElement('div');
+      title.textContent = `${item.ok ? 'PASS' : 'FAIL'}: ${item.name}`;
+      li.appendChild(title);
+      if (!item.ok && item.error) {
+        const errEl = document.createElement('div');
+        errEl.className = 'test-err';
+        errEl.textContent = item.error;
+        li.appendChild(errEl);
+      }
+      resultsEl.appendChild(li);
+    }
+  </script>
+</body>
+</html>
