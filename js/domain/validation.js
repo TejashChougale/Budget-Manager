@@ -5,6 +5,7 @@ import {
   EXPENSE_CATEGORIES,
   INCOME_SOURCES,
   LEDGER_ENTRY_TYPES,
+  MAX_FRIEND_NAME_LENGTH,
   MAX_ISO_DATE_LENGTH,
   MAX_NOTE_LENGTH,
   MAX_TITLE_LENGTH,
@@ -21,8 +22,10 @@ import {
   computePeriodCashflow,
 } from './balances.js';
 import { addDays, isValidCivilDate } from './dates.js';
+import { deriveFixedInstanceState } from './fixedExpenses.js';
 import { assertSafePaiseInt, toSafePaiseNumber } from './money.js';
 import { assertCycleStartDay, getSortedPeriods } from './periods.js';
+import { deriveSplitRecordState } from './splits.js';
 
 function isPlainObject(val) {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
@@ -131,9 +134,15 @@ export function validateLedgerEntryShape(entry, { today } = {}) {
         if (entry.confirmCrossBucket !== false) {
           throw new TypeError('Unlinked refund must have confirmCrossBucket === false');
         }
+        if (entry.splitId !== undefined && entry.splitId !== null) {
+          throw new TypeError('Unlinked refund cannot reference a splitId');
+        }
       }
       if (typeof entry.confirmCrossBucket !== 'boolean') {
         throw new TypeError('refund.confirmCrossBucket must be boolean');
+      }
+      if (entry.splitId !== undefined && entry.splitId !== null) {
+        assertNonEmptyString(entry.splitId, 'refund.splitId', 100);
       }
       break;
 
@@ -146,7 +155,6 @@ export function validateLedgerEntryShape(entry, { today } = {}) {
           throw new TypeError('opening_balance adjustment must have direction === "credit"');
         }
       } else {
-        // Strict savings isolation: reconciliation and correction never target savings
         assertEnum(entry.bucket, SPEND_BUCKETS, `${entry.reason}.bucket`);
       }
       break;
@@ -158,7 +166,7 @@ export function validateLedgerEntryShape(entry, { today } = {}) {
 
 /**
  * Validates all structural, period-ownership, savings-isolation, opening-balance,
- * rollover, and safe-integer invariants across an entire AppState document.
+ * fixed-expense, split-bill, refund, rollover, and safe-integer invariants across AppState.
  * @param {object} state
  * @param {{ today?: string }} [options]
  */
@@ -211,7 +219,7 @@ export function validateStateInvariants(state, { today } = {}) {
   assertCycleStartDay(state.allowancePlan.expectedDay);
   assertEnum(state.allowancePlan.defaultBucket, SPEND_BUCKETS, 'allowancePlan.defaultBucket');
 
-  // FixedExpenseRules & Instances basic structural checks
+  // FixedExpenseRules
   if (!Array.isArray(state.fixedExpenseRules)) {
     throw new TypeError('fixedExpenseRules must be an array');
   }
@@ -296,20 +304,115 @@ export function validateStateInvariants(state, { today } = {}) {
   }
 
   const seenEntryIds = new Set();
-  const openingBucketsSeen = new Set();
-  const openingDates = new Set();
-  const sweepSumByPeriod = new Map();
-  const sweepIdsSeen = new Set();
-  const initialPeriodKey = sortedPeriods[0]?.periodKey ?? null;
-
+  const entriesById = new Map();
   for (const entry of state.ledger) {
     validateLedgerEntryShape(entry, { today });
-
     if (seenEntryIds.has(entry.id)) {
       throw new Error(`Duplicate ledger entry id: "${entry.id}"`);
     }
     seenEntryIds.add(entry.id);
+    entriesById.set(entry.id, entry);
+  }
 
+  // FixedExpenseInstances validation (must reference valid periods & check contradictory flags)
+  const instanceMap = new Map();
+  for (const [pKey, instList] of Object.entries(state.fixedExpenseInstances)) {
+    if (!state.periods[pKey]) {
+      throw new Error(`fixedExpenseInstances references missing period "${pKey}"`);
+    }
+    if (!Array.isArray(instList)) {
+      throw new TypeError(`fixedExpenseInstances["${pKey}"] must be an array`);
+    }
+    const period = state.periods[pKey];
+    for (const inst of instList) {
+      if (!isPlainObject(inst)) throw new TypeError('FixedExpenseInstance must be an object');
+      assertNonEmptyString(inst.instanceId, 'inst.instanceId', 120);
+      if (instanceMap.has(inst.instanceId)) {
+        throw new Error(`Duplicate fixedExpenseInstance id: "${inst.instanceId}"`);
+      }
+      instanceMap.set(inst.instanceId, inst);
+      if (inst.periodKey !== pKey) {
+        throw new Error(`Instance "${inst.instanceId}" periodKey mismatch`);
+      }
+      assertNonEmptyString(inst.titleSnapshot, 'inst.titleSnapshot', MAX_TITLE_LENGTH);
+      assertSafePaiseInt(inst.expectedAmountPaise, { allowZero: false, allowNegative: false, label: 'inst.expectedAmountPaise' });
+      if (typeof inst.isSkipped !== 'boolean' || typeof inst.isCarriedOver !== 'boolean') {
+        throw new TypeError('Instance flags isSkipped and isCarriedOver must be boolean');
+      }
+      if (inst.isSkipped && inst.isCarriedOver) {
+        throw new Error(`Instance "${inst.instanceId}" cannot be both skipped and carried over`);
+      }
+      if (inst.manualSettlement !== null) {
+        if (!isPlainObject(inst.manualSettlement)) {
+          throw new TypeError('inst.manualSettlement must be an object or null');
+        }
+        if (!isValidCivilDate(inst.manualSettlement.effectiveDate)) {
+          throw new TypeError('manualSettlement.effectiveDate must be valid civil date');
+        }
+        if (
+          inst.manualSettlement.effectiveDate < period.startDate ||
+          inst.manualSettlement.effectiveDate > period.endDate
+        ) {
+          throw new RangeError('manualSettlement.effectiveDate outside period bounds');
+        }
+        assertIsoTimestamp(inst.manualSettlement.createdAt, 'manualSettlement.createdAt');
+        assertNonEmptyString(inst.manualSettlement.id, 'manualSettlement.id', 150);
+      }
+
+      const derived = deriveFixedInstanceState(inst, state.ledger);
+      if (inst.isSkipped && derived.netPaidPaise > 0) {
+        throw new Error(`Skipped fixed bill "${inst.instanceId}" cannot have netPaidPaise > 0`);
+      }
+    }
+  }
+
+  // SplitRecords validation
+  if (!Array.isArray(state.splitRecords)) {
+    throw new TypeError('splitRecords must be an array');
+  }
+  const splitIds = new Set();
+  const splitsById = new Map();
+  const splitSourceEntryIds = new Set();
+  for (const split of state.splitRecords) {
+    if (!isPlainObject(split)) throw new TypeError('SplitRecord must be an object');
+    assertNonEmptyString(split.id, 'split.id', 100);
+    if (splitIds.has(split.id)) throw new Error(`Duplicate splitRecord id: "${split.id}"`);
+    splitIds.add(split.id);
+    splitsById.set(split.id, split);
+    assertNonEmptyString(split.sourceEntryId, 'split.sourceEntryId', 100);
+    if (splitSourceEntryIds.has(split.sourceEntryId)) {
+      throw new Error(`Duplicate splitRecord for expense "${split.sourceEntryId}"`);
+    }
+    splitSourceEntryIds.add(split.sourceEntryId);
+    assertNonEmptyString(split.friendName, 'split.friendName', MAX_FRIEND_NAME_LENGTH);
+    assertSafePaiseInt(split.owedPaise, { allowZero: false, allowNegative: false, label: 'split.owedPaise' });
+    if (!isValidCivilDate(split.effectiveDate)) {
+      throw new TypeError('split.effectiveDate must be a valid civil date');
+    }
+    assertIsoTimestamp(split.createdAt, 'split.createdAt');
+
+    const sourceEntry = entriesById.get(split.sourceEntryId);
+    if (!sourceEntry || sourceEntry.type !== 'expense') {
+      throw new Error(`Split "${split.id}" must reference an existing expense entry`);
+    }
+    if (split.owedPaise > sourceEntry.amountPaise) {
+      throw new RangeError(`Split "${split.id}" owedPaise cannot exceed expense amountPaise`);
+    }
+    const derivedSplit = deriveSplitRecordState(split, state.ledger);
+    if (derivedSplit.repaidPaise > split.owedPaise) {
+      throw new RangeError(`Split "${split.id}" repayments cannot exceed owedPaise`);
+    }
+  }
+
+  // Cross-entry ledger validation (period ownership, opening balances, linked refunds, fixed links, sweeps)
+  const openingBucketsSeen = new Set();
+  const openingDates = new Set();
+  const sweepSumByPeriod = new Map();
+  const sweepIdsSeen = new Set();
+  const refundedSumByOrigId = new Map();
+  const initialPeriodKey = sortedPeriods[0]?.periodKey ?? null;
+
+  for (const entry of state.ledger) {
     const period = state.periods[entry.periodKey];
     if (!period) {
       throw new Error(`Ledger entry "${entry.id}" references missing period "${entry.periodKey}"`);
@@ -318,6 +421,52 @@ export function validateStateInvariants(state, { today } = {}) {
       throw new RangeError(
         `Ledger entry "${entry.id}" effectiveDate ${entry.effectiveDate} falls outside period "${period.periodKey}" [${period.startDate}, ${period.endDate}]`
       );
+    }
+
+    if (entry.type === 'fixed_expense') {
+      const inst = instanceMap.get(entry.instanceId);
+      if (!inst || inst.periodKey !== entry.periodKey) {
+        throw new Error(`fixed_expense "${entry.id}" references invalid instance "${entry.instanceId}"`);
+      }
+    }
+
+    if (entry.type === 'refund' && entry.relatedEntryId !== null) {
+      const orig = entriesById.get(entry.relatedEntryId);
+      if (!orig || (orig.type !== 'expense' && orig.type !== 'fixed_expense')) {
+        throw new Error(`Refund "${entry.id}" must link to an existing expense or fixed_expense`);
+      }
+      if (entry.bucket !== orig.bucket && entry.confirmCrossBucket !== true) {
+        throw new Error(`Cross-bucket refund "${entry.id}" requires confirmCrossBucket === true`);
+      }
+      if (entry.effectiveDate < orig.effectiveDate) {
+        throw new RangeError(`Refund "${entry.id}" date cannot precede original entry date`);
+      }
+      if (entry.relatedEffectiveDate !== orig.effectiveDate) {
+        throw new Error(`Refund "${entry.id}" relatedEffectiveDate must equal "${orig.effectiveDate}"`);
+      }
+      if (entry.category !== orig.category) {
+        throw new Error(`Refund "${entry.id}" category must equal "${orig.category}"`);
+      }
+      if (orig.type === 'fixed_expense' && typeof entry.reopenFixedBill !== 'boolean') {
+        throw new TypeError(`Refund "${entry.id}" linked to fixed_expense must specify boolean reopenFixedBill`);
+      }
+      if (entry.splitId !== undefined && entry.splitId !== null) {
+        const linkedSplit = splitsById.get(entry.splitId);
+        if (!linkedSplit) {
+          throw new Error(`Refund "${entry.id}" references missing splitId "${entry.splitId}"`);
+        }
+        if (linkedSplit.sourceEntryId !== entry.relatedEntryId) {
+          throw new Error(
+            `Refund "${entry.id}" splitId "${entry.splitId}" belongs to expense "${linkedSplit.sourceEntryId}", not "${entry.relatedEntryId}"`
+          );
+        }
+      }
+      const prevRefunded = refundedSumByOrigId.get(orig.id) ?? 0n;
+      const nextRefunded = prevRefunded + BigInt(entry.amountPaise);
+      if (nextRefunded > BigInt(orig.amountPaise)) {
+        throw new RangeError(`Total refunds for "${orig.id}" exceed original amount`);
+      }
+      refundedSumByOrigId.set(orig.id, nextRefunded);
     }
 
     if (entry.type === 'adjustment' && entry.reason === 'opening_balance') {
@@ -357,7 +506,6 @@ export function validateStateInvariants(state, { today } = {}) {
     }
   }
 
-  // Verify period rolloverSweptPaise consistency
   for (const p of sortedPeriods) {
     const actualSweepBig = sweepSumByPeriod.get(p.periodKey) ?? 0n;
     const actualSweep = toSafePaiseNumber(actualSweepBig, `Period ${p.periodKey} rollover sum`);
@@ -368,7 +516,6 @@ export function validateStateInvariants(state, { today } = {}) {
     }
   }
 
-  // Safe-integer balance & aggregate dry-run + strict savings non-negativity
   computeBucketBalances(state.ledger);
   assertSavingsNonNegativeChronological(state.ledger);
   for (const p of sortedPeriods) {
@@ -377,8 +524,7 @@ export function validateStateInvariants(state, { today } = {}) {
 }
 
 /**
- * Validates that an entry mutation (create, edit, delete) obeys Phase 1 rules
- * before committing into the cloned state.
+ * Validates that an entry mutation (create, edit, delete) obeys all Phase 1 & Phase 2 rules.
  * @param {{ state: object, action: 'create' | 'edit' | 'delete', entry?: object, previousEntry?: object, today: string }} params
  */
 export function validateEntryMutation({ state, action, entry, previousEntry, today }) {
@@ -399,6 +545,15 @@ export function validateEntryMutation({ state, action, entry, previousEntry, tod
     const prevPeriod = state.periods[previousEntry.periodKey];
     if (!prevPeriod || prevPeriod.status !== 'active') {
       throw new Error(`Closed period "${previousEntry.periodKey}" cannot be modified`);
+    }
+
+    if (action === 'delete') {
+      const hasLinkedRefunds = state.ledger.some(
+        (e) => e.type === 'refund' && e.relatedEntryId === previousEntry.id
+      );
+      if (hasLinkedRefunds) {
+        throw new Error('Delete linked repayments or refunds before deleting this transaction');
+      }
     }
   }
 

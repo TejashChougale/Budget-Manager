@@ -3,6 +3,7 @@ import { createStore } from './state/store.js';
 import { el, showToast } from './ui/dom.js';
 import { createIcon } from './ui/icons.js';
 import { openEntryModal } from './ui/modals/entryModal.js';
+import { renderBillsView } from './ui/views/billsView.js';
 import { renderDashboardView } from './ui/views/dashboardView.js';
 import { renderHistoryView } from './ui/views/historyView.js';
 import { renderOnboardingView } from './ui/views/onboardingView.js';
@@ -30,7 +31,6 @@ function registerServiceWorker() {
 
 /**
  * Mounts the Budget Manager application onto the DOM.
- * Exported for both normal startup and browser integration testing.
  * @param {{ store?: ReturnType<typeof createStore> }} [options]
  */
 export function mountApp({ store = createStore() } = {}) {
@@ -38,6 +38,7 @@ export function mountApp({ store = createStore() } = {}) {
   store.syncPeriodsToDate();
 
   let activeRoute = 'dashboard';
+  let deferredInstallPrompt = null;
   const historyFilters = { typeFilter: 'all', bucketFilter: 'all', query: '' };
 
   const mainEl = document.getElementById('app-main');
@@ -53,6 +54,18 @@ export function mountApp({ store = createStore() } = {}) {
     openEntryModal(store, opts);
   }
 
+  async function triggerInstall() {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    try {
+      await deferredInstallPrompt.userChoice;
+    } catch {
+      // Ignore user cancel
+    }
+    deferredInstallPrompt = null;
+    render();
+  }
+
   function renderNav(isOnboarded) {
     if (topNavEl) topNavEl.textContent = '';
     if (bottomNavEl) bottomNavEl.textContent = '';
@@ -64,6 +77,7 @@ export function mountApp({ store = createStore() } = {}) {
 
     const items = [
       ['dashboard', 'Dashboard', 'dashboard'],
+      ['bills', 'Bills & Splits', 'bills'],
       ['history', 'History', 'history'],
       ['settings', 'Settings', 'settings'],
     ];
@@ -157,6 +171,11 @@ export function mountApp({ store = createStore() } = {}) {
       return;
     }
 
+    if (activeRoute === 'bills') {
+      mainEl.appendChild(renderBillsView(store));
+      return;
+    }
+
     if (activeRoute === 'history') {
       mainEl.appendChild(
         renderHistoryView(store, {
@@ -168,7 +187,12 @@ export function mountApp({ store = createStore() } = {}) {
     }
 
     if (activeRoute === 'settings') {
-      mainEl.appendChild(renderSettingsView(store));
+      mainEl.appendChild(
+        renderSettingsView(store, {
+          installPrompt: deferredInstallPrompt,
+          onTriggerInstall: triggerInstall,
+        })
+      );
       return;
     }
 
@@ -178,6 +202,14 @@ export function mountApp({ store = createStore() } = {}) {
         onNavigate: navigate,
       })
     );
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeinstallprompt', (event) => {
+      event.preventDefault();
+      deferredInstallPrompt = event;
+      render();
+    });
   }
 
   store.subscribe(render);

@@ -12,6 +12,8 @@ export function createInitialAppState(nowIso = new Date().toISOString()) {
     lastModifiedAt: nowIso,
     lastBackupAt: null,
     onboardingCompleted: false,
+    lastCompletedRolloverPeriodKey: null,
+    dismissedRolloverSummaryKey: null,
     settings: {
       cycleStartDay: 1,
       pendingCycleStartDay: null,
@@ -30,6 +32,7 @@ export function createInitialAppState(nowIso = new Date().toISOString()) {
     },
     fixedExpenseRules: [],
     fixedExpenseInstances: {},
+    splitRecords: [],
     periods: {},
     ledger: [],
   };
@@ -37,9 +40,43 @@ export function createInitialAppState(nowIso = new Date().toISOString()) {
 
 /**
  * Sequential pure migrators keyed by source schemaVersion (v -> v + 1).
+ * Maintains full backward compatibility with Phase 1 (v1) data and backups.
  * @type {Record<number, (state: object) => object>}
  */
-export const MIGRATIONS = Object.freeze({});
+export const MIGRATIONS = Object.freeze({
+  1: (state) => {
+    const next = structuredClone(state);
+    next.appVersion = APP_VERSION;
+    if (!Array.isArray(next.splitRecords)) {
+      next.splitRecords = [];
+    }
+    if (next.lastCompletedRolloverPeriodKey === undefined) {
+      next.lastCompletedRolloverPeriodKey = null;
+    }
+    if (next.dismissedRolloverSummaryKey === undefined) {
+      next.dismissedRolloverSummaryKey = null;
+    }
+    if (next.periods && typeof next.periods === 'object') {
+      for (const period of Object.values(next.periods)) {
+        if (period && period.summary === undefined) {
+          period.summary = null;
+        }
+      }
+    }
+    if (next.fixedExpenseInstances && typeof next.fixedExpenseInstances === 'object') {
+      for (const list of Object.values(next.fixedExpenseInstances)) {
+        if (!Array.isArray(list)) continue;
+        for (const inst of list) {
+          if (inst.isSkipped === undefined) inst.isSkipped = false;
+          if (inst.isCarriedOver === undefined) inst.isCarriedOver = false;
+          if (inst.originPeriodKey === undefined) inst.originPeriodKey = null;
+          if (inst.manualSettlement === undefined) inst.manualSettlement = null;
+        }
+      }
+    }
+    return next;
+  },
+});
 
 /**
  * Migrates a parsed AppState document up to SCHEMA_VERSION.

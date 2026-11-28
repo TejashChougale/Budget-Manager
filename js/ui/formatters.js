@@ -2,17 +2,18 @@ import { addDays, parseCivilDate } from '../domain/dates.js';
 import { formatPaiseINR } from '../domain/money.js';
 
 export const CATEGORY_LABELS = Object.freeze({
-  food_mess: 'Mess & Meals',
+  food_mess: 'Food & Mess',
   chai_snacks: 'Chai & Snacks',
-  travel: 'Travel & Auto',
-  academics: 'Books & Print',
+  travel: 'Travel & Pass',
+  academics: 'Printouts & Books',
   groceries: 'Groceries',
   utilities_recharge: 'Mobile & Wi-Fi',
-  entertainment: 'Outings & Fun',
+  entertainment: 'Hangouts',
+  subscriptions: 'Subscriptions',
   shopping: 'Shopping',
   health: 'Health & Meds',
   rent_hostel: 'Hostel & Rent',
-  other: 'Other',
+  other: 'Misc',
 });
 
 export const INCOME_SOURCE_LABELS = Object.freeze({
@@ -112,7 +113,7 @@ export function describeLedgerEntry(entry, { showPaise = true } = {}) {
         walletLabel: BUCKET_LABELS[entry.bucket],
         signedAmount: `-${formattedAmt}`,
         tone: 'negative',
-        icon: 'expense',
+        icon: 'bills',
       };
     case 'transfer': {
       const from = BUCKET_LABELS[entry.fromBucket];
@@ -123,7 +124,7 @@ export function describeLedgerEntry(entry, { showPaise = true } = {}) {
           : entry.transferKind === 'withdraw_savings'
             ? 'Withdrawn from Savings'
             : entry.transferKind === 'rollover_sweep'
-              ? 'Month-End Sweep'
+              ? 'Period Rollover Sweep'
               : 'Wallet Transfer';
       return {
         title: `${from} → ${to}`,
@@ -136,8 +137,10 @@ export function describeLedgerEntry(entry, { showPaise = true } = {}) {
     }
     case 'refund':
       return {
-        title: `Refund · ${CATEGORY_LABELS[entry.category] || 'Expense'}`,
-        typeLabel: 'Refund',
+        title: entry.splitId
+          ? `Repayment · ${CATEGORY_LABELS[entry.category] || 'Split'}`
+          : `Refund · ${CATEGORY_LABELS[entry.category] || 'Expense'}`,
+        typeLabel: entry.splitId ? 'Settle Up' : 'Refund',
         walletLabel: BUCKET_LABELS[entry.bucket],
         signedAmount: `+${formattedAmt}`,
         tone: 'positive',

@@ -588,7 +588,172 @@
 
 .pill--accent { background: var(--color-primary-soft); color: var(--color-primary); }
 .pill--danger { background: var(--color-negative-soft); color: var(--color-negative); }
+.pill--warning { background: var(--color-warning-soft); color: var(--color-warning); }
 .pill--neutral { background: rgba(15, 23, 42, 0.06); color: var(--color-text-muted); }
+
+/* Daily Pace Indicator */
+.hero-card__pace {
+  margin-top: var(--space-2);
+}
+
+.pace-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.28rem 0.7rem;
+  border-radius: var(--radius-pill);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.pace-pill--green { background: var(--color-positive-soft); color: var(--color-positive); }
+.pace-pill--yellow { background: var(--color-warning-soft); color: var(--color-warning); }
+.pace-pill--red { background: var(--color-negative-soft); color: var(--color-negative); }
+
+.pace-dot {
+  width: 0.52rem;
+  height: 0.52rem;
+  border-radius: 50%;
+}
+
+.pace-dot--green { background: var(--color-positive); }
+.pace-dot--yellow { background: #d97706; }
+.pace-dot--red { background: var(--color-negative); }
+
+/* Quick-Add Expense Bar */
+.quick-add-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.card-head--compact {
+  margin-bottom: 0;
+}
+
+.quick-bucket-toggle {
+  display: inline-flex;
+  padding: 0.15rem;
+  border-radius: var(--radius-pill);
+  background: rgba(15, 23, 42, 0.06);
+  gap: 0.15rem;
+}
+
+.quick-bucket-btn {
+  min-height: 30px;
+  padding: 0.2rem 0.7rem;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.quick-bucket-btn--active {
+  background: #ffffff;
+  color: var(--color-text);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.quick-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.quick-add-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: var(--space-2);
+}
+
+/* Category Spending Progress Bars */
+.category-bars {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.category-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.category-bar__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.82rem;
+}
+
+.category-bar__name {
+  font-weight: 600;
+}
+
+.category-bar__val {
+  color: var(--color-text-muted);
+  font-size: 0.78rem;
+}
+
+.category-bar__track {
+  height: 0.48rem;
+  border-radius: var(--radius-pill);
+  background: rgba(15, 23, 42, 0.07);
+  overflow: hidden;
+}
+
+.category-bar__fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, #0f766e, #14b8a6);
+  transition: width var(--transition-fast);
+}
+
+/* Bills, Splits & Rollover Summary Notice */
+.bills-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.bill-row-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.bill-row-wrap + .bill-row-wrap {
+  border-top: 1px solid var(--color-border-hairline);
+  padding-top: var(--space-2);
+}
+
+.split-subcard {
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-glass-subtle);
+  border: 1px solid var(--color-border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.notice-banner--info {
+  background: rgba(240, 253, 250, 0.9);
+  color: var(--color-primary);
+  grid-column: 1 / -1;
+}
+
+.notice-banner__body--row {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
 
 .form-error {
   padding: 0.65rem 0.8rem;

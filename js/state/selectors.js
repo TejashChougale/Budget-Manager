@@ -4,9 +4,11 @@ import {
   getNegativeSpendWarnings,
   sortLedgerChronologically,
 } from '../domain/balances.js';
+import { deriveFixedInstanceState } from '../domain/fixedExpenses.js';
 import { addPaise, subPaise, toSafePaiseNumber } from '../domain/money.js';
-import { getActivePeriod } from '../domain/periods.js';
+import { getActivePeriod, getSortedPeriods } from '../domain/periods.js';
 import { computeSafeToSpend } from '../domain/safeToSpend.js';
+import { selectSplitSummary } from '../domain/splits.js';
 
 /**
  * Determines whether a ledger entry can be edited or deleted under Revision 7 rules.
@@ -37,7 +39,102 @@ export function getEntryPermissions(entry, state) {
       lockReason: 'Closed period transactions cannot be modified.',
     };
   }
+  const hasLinkedRefund = state.ledger.some(
+    (e) => e.type === 'refund' && e.relatedEntryId === entry.id
+  );
+  if (hasLinkedRefund) {
+    return {
+      editable: true,
+      deletable: false,
+      lockReason: 'Delete linked repayments/refunds before deleting this transaction.',
+    };
+  }
   return { editable: true, deletable: true, lockReason: null };
+}
+
+/**
+ * Computes net category spending breakdown for the active period from ledger entries.
+ * Net category totals subtract linked/category refunds and clamp bar display at >= 0.
+ * @param {object[]} ledger
+ * @param {string | null} periodKey
+ * @returns {{ totalNetSpentPaise: number, categories: Array<{ category: string, amountPaise: number, percent: number }> }}
+ */
+export function selectCategoryBreakdown(ledger, periodKey) {
+  if (!periodKey) return { totalNetSpentPaise: 0, categories: [] };
+
+  const sumsByCategory = new Map();
+  for (const e of ledger) {
+    if (e.periodKey !== periodKey) continue;
+    if (e.type === 'expense' || e.type === 'fixed_expense') {
+      const prev = sumsByCategory.get(e.category) ?? 0n;
+      sumsByCategory.set(e.category, prev + BigInt(e.amountPaise));
+    } else if (e.type === 'refund') {
+      const prev = sumsByCategory.get(e.category) ?? 0n;
+      sumsByCategory.set(e.category, prev - BigInt(e.amountPaise));
+    }
+  }
+
+  let totalPositiveBig = 0n;
+  const rows = [];
+  for (const [category, netBig] of sumsByCategory.entries()) {
+    const clampedBig = netBig > 0n ? netBig : 0n;
+    if (clampedBig > 0n) {
+      totalPositiveBig += clampedBig;
+      rows.push({
+        category,
+        amountBig: clampedBig,
+        amountPaise: toSafePaiseNumber(clampedBig, `Category ${category}`),
+      });
+    }
+  }
+
+  rows.sort((a, b) => (a.amountBig > b.amountBig ? -1 : a.amountBig < b.amountBig ? 1 : 0));
+
+  const categories = rows.map((r) => ({
+    category: r.category,
+    amountPaise: r.amountPaise,
+    percent:
+      totalPositiveBig > 0n
+        ? Number((r.amountBig * 100n) / totalPositiveBig)
+        : 0,
+  }));
+
+  return {
+    totalNetSpentPaise: toSafePaiseNumber(totalPositiveBig, 'Total net category spend'),
+    categories,
+  };
+}
+
+/**
+ * Selects enriched fixed-bill instances and rules for the active period.
+ * @param {object} state
+ */
+export function selectFixedBillsViewModel(state) {
+  const activePeriod = getActivePeriod(state);
+  const periodKey = activePeriod?.periodKey ?? null;
+  const rawInstances = periodKey ? state.fixedExpenseInstances?.[periodKey] ?? [] : [];
+
+  const instances = rawInstances.map((inst) => ({
+    instance: inst,
+    derived: deriveFixedInstanceState(inst, state.ledger),
+  }));
+
+  let unpaidCount = 0;
+  let unpaidTotalBig = 0n;
+  for (const item of instances) {
+    if (item.derived.status === 'pending' || item.derived.status === 'partial') {
+      unpaidCount += 1;
+      unpaidTotalBig += BigInt(item.derived.remainingUnpaidPaise);
+    }
+  }
+
+  return {
+    activePeriod,
+    rules: state.fixedExpenseRules || [],
+    instances,
+    unpaidCount,
+    unpaidTotalPaise: toSafePaiseNumber(unpaidTotalBig, 'Unpaid fixed total'),
+  };
 }
 
 /**
@@ -63,17 +160,20 @@ export function selectDashboardViewModel(state, today) {
       };
 
   const expectedAllowancePaise = state.allowancePlan.expectedMonthlyPaise;
-  const totalSpentThisMonthPaise = toSafePaiseNumber(
-    BigInt(cashflow.variableExpensePaise) + BigInt(cashflow.fixedExpensePaise),
-    'Total spent this month'
-  );
+  const grossSpentBig =
+    BigInt(cashflow.variableExpensePaise) + BigInt(cashflow.fixedExpensePaise);
+  const netSpentBig =
+    grossSpentBig > BigInt(cashflow.refundPaise)
+      ? grossSpentBig - BigInt(cashflow.refundPaise)
+      : 0n;
+
+  const totalSpentThisMonthPaise = toSafePaiseNumber(netSpentBig, 'Total spent this month');
   const totalIncomeThisMonthPaise = addPaise(cashflow.allowancePaise, cashflow.extraIncomePaise);
 
   const allowanceBaselinePaise =
     expectedAllowancePaise > 0 ? expectedAllowancePaise : cashflow.allowancePaise;
   const remainingAllowancePaise = subPaise(allowanceBaselinePaise, totalSpentThisMonthPaise);
 
-  // Net saved this active period
   let netSavedBig = 0n;
   if (periodKey) {
     for (const e of state.ledger) {
@@ -94,6 +194,20 @@ export function selectDashboardViewModel(state, today) {
     permissions: getEntryPermissions(entry, state),
   }));
 
+  const categoryBreakdown = selectCategoryBreakdown(state.ledger, periodKey);
+  const fixedBills = selectFixedBillsViewModel(state);
+  const splitSummary = selectSplitSummary(state);
+
+  const rolloverKey = state.lastCompletedRolloverPeriodKey;
+  const previousPeriodSummary =
+    rolloverKey && state.dismissedRolloverSummaryKey !== rolloverKey
+      ? state.periods[rolloverKey]?.summary ?? null
+      : null;
+
+  const closedPeriods = getSortedPeriods(state)
+    .filter((p) => p.status === 'closed' && p.summary)
+    .reverse();
+
   return {
     activePeriod,
     balances,
@@ -109,6 +223,11 @@ export function selectDashboardViewModel(state, today) {
     savingsTargetPaise: state.settings.monthlySavingsTargetPaise,
     netSavedThisPeriodPaise,
     protectedReservePaise: state.settings.protectedReservePaise,
+    categoryBreakdown,
+    fixedBills,
+    splitSummary,
+    previousPeriodSummary,
+    closedPeriods,
     recentTransactions,
   };
 }
@@ -132,6 +251,8 @@ export function selectHistoryGroups(
       if (entry.type !== 'expense' && entry.type !== 'fixed_expense') return false;
     } else if (typeFilter === 'transfer') {
       if (entry.type !== 'transfer') return false;
+    } else if (typeFilter === 'refund') {
+      if (entry.type !== 'refund') return false;
     } else if (typeFilter === 'adjustment') {
       if (entry.type !== 'adjustment') return false;
     }

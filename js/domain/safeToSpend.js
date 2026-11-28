@@ -1,10 +1,42 @@
 import { computeBucketBalances } from './balances.js';
 import { diffDays, parseCivilDate } from './dates.js';
+import { computeUnpaidFixedTotal } from './fixedExpenses.js';
 import { assertSafePaiseInt, toSafePaiseNumber } from './money.js';
 import { getActivePeriod } from './periods.js';
 
 /**
- * Computes Safe-to-Spend Today and related daily budget metrics for the active period.
+ * Pure helper calculating daily safe-to-spend paise for a remaining balance and days count.
+ * Safely handles zero, negative, or invalid day counts without division errors.
+ * Always uses BigInt division and validates safe integer bounds.
+ *
+ * @param {number} remainingBalancePaise
+ * @param {number} daysRemaining
+ * @returns {number}
+ */
+export function calculateSafeDailySpend(remainingBalancePaise, daysRemaining) {
+  assertSafePaiseInt(remainingBalancePaise, {
+    allowZero: true,
+    allowNegative: true,
+    label: 'remainingBalancePaise',
+  });
+  if (
+    typeof daysRemaining !== 'number' ||
+    !Number.isSafeInteger(daysRemaining) ||
+    daysRemaining <= 0
+  ) {
+    return 0;
+  }
+  if (remainingBalancePaise <= 0) {
+    return 0;
+  }
+  return toSafePaiseNumber(
+    BigInt(remainingBalancePaise) / BigInt(daysRemaining),
+    'Safe daily spend'
+  );
+}
+
+/**
+ * Computes Safe-to-Spend Today, daily pace status, and related metrics for the active period.
  * All intermediate arithmetic uses BigInt and validates outputs with toSafePaiseNumber.
  * Outputs safeToSpendTodayPaise, overspentTodayPaise, and deficitPaise are always >= 0.
  *
@@ -21,7 +53,8 @@ import { getActivePeriod } from './periods.js';
  *   dailyCapTodayPaise: number,
  *   safeToSpendTodayPaise: number,
  *   overspentTodayPaise: number,
- *   deficitPaise: number
+ *   deficitPaise: number,
+ *   paceStatus: 'green' | 'yellow' | 'red'
  * }}
  */
 export function computeSafeToSpend(state, today) {
@@ -41,6 +74,7 @@ export function computeSafeToSpend(state, today) {
       safeToSpendTodayPaise: 0,
       overspentTodayPaise: 0,
       deficitPaise: 0,
+      paceStatus: 'green',
     };
   }
 
@@ -50,17 +84,20 @@ export function computeSafeToSpend(state, today) {
   const balances = computeBucketBalances(state.ledger);
   const spendableBig = BigInt(balances.spendableBalance);
 
-  // Phase 1 has no active fixed-expense UI; keep zero-sum hook for Phase 2 compatibility
-  const unpaidFixedBig = 0n;
+  const unpaidFixedPaise = computeUnpaidFixedTotal(state, activePeriod.periodKey);
+  const unpaidFixedBig = BigInt(unpaidFixedPaise);
 
-  // Savings transfers within the active period
   let savedInPeriodBig = 0n;
   let withdrawnFromSavingsBig = 0n;
   let expensesTodayBig = 0n;
   let sameDayRefundsTodayBig = 0n;
 
+  const entriesById = new Map(state.ledger.map((e) => [e.id, e]));
+
   for (const entry of state.ledger) {
-    const amt = BigInt(assertSafePaiseInt(entry.amountPaise, { allowZero: false, allowNegative: false }));
+    const amt = BigInt(
+      assertSafePaiseInt(entry.amountPaise, { allowZero: false, allowNegative: false })
+    );
 
     if (entry.periodKey === activePeriod.periodKey && entry.type === 'transfer') {
       if (entry.transferKind === 'save') {
@@ -78,7 +115,7 @@ export function computeSafeToSpend(state, today) {
         entry.relatedEntryId !== null &&
         entry.relatedEffectiveDate === today
       ) {
-        const linked = state.ledger.find((e) => e.id === entry.relatedEntryId);
+        const linked = entriesById.get(entry.relatedEntryId);
         if (linked && linked.type === 'expense') {
           sameDayRefundsTodayBig += amt;
         }
@@ -107,18 +144,20 @@ export function computeSafeToSpend(state, today) {
 
   const poolTodayBaseBig = poolNowBig + spentTodayBig;
 
-  let dailyCapBig = 0n;
+  let dailyCapTodayPaise = 0;
   let safeToSpendBig = 0n;
   let overspentTodayBig = 0n;
   let deficitBig = 0n;
 
   if (poolTodayBaseBig <= 0n) {
-    dailyCapBig = 0n;
+    dailyCapTodayPaise = 0;
     safeToSpendBig = 0n;
     deficitBig = poolTodayBaseBig < 0n ? -poolTodayBaseBig : 0n;
     overspentTodayBig = spentTodayBig;
   } else {
-    dailyCapBig = poolTodayBaseBig / BigInt(daysRemaining);
+    const poolTodayBasePaise = toSafePaiseNumber(poolTodayBaseBig, 'Start of today pool');
+    dailyCapTodayPaise = calculateSafeDailySpend(poolTodayBasePaise, daysRemaining);
+    const dailyCapBig = BigInt(dailyCapTodayPaise);
     deficitBig = 0n;
     if (spentTodayBig <= dailyCapBig) {
       safeToSpendBig = dailyCapBig - spentTodayBig;
@@ -129,17 +168,31 @@ export function computeSafeToSpend(state, today) {
     }
   }
 
+  let paceStatus = 'green';
+  if (deficitBig > 0n || overspentTodayBig > 0n) {
+    paceStatus = 'red';
+  } else if (dailyCapTodayPaise === 0) {
+    paceStatus = 'yellow';
+  } else {
+    // Yellow when >= 75% of today's daily cap has been spent
+    const dailyCapBig = BigInt(dailyCapTodayPaise);
+    if (spentTodayBig * 100n >= dailyCapBig * 75n) {
+      paceStatus = 'yellow';
+    }
+  }
+
   return {
     hasActivePeriod: true,
     daysRemaining,
     spendableBalancePaise: toSafePaiseNumber(spendableBig, 'Spendable balance'),
-    unpaidFixedPaise: toSafePaiseNumber(unpaidFixedBig, 'Unpaid fixed'),
+    unpaidFixedPaise,
     unfulfilledSavingsPaise: toSafePaiseNumber(unfulfilledSavingsBig, 'Unfulfilled savings'),
     protectedReservePaise: toSafePaiseNumber(protectedReserveBig, 'Protected reserve'),
     spentTodayPaise: toSafePaiseNumber(spentTodayBig, 'Spent today'),
-    dailyCapTodayPaise: toSafePaiseNumber(dailyCapBig, 'Daily cap'),
+    dailyCapTodayPaise,
     safeToSpendTodayPaise: toSafePaiseNumber(safeToSpendBig, 'Safe to spend today'),
     overspentTodayPaise: toSafePaiseNumber(overspentTodayBig, 'Overspent today'),
     deficitPaise: toSafePaiseNumber(deficitBig, 'Deficit'),
+    paceStatus,
   };
 }

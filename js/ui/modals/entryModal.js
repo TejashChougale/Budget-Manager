@@ -19,7 +19,7 @@ function resolveTransferKind(fromBucket, toBucket) {
 }
 
 /**
- * Opens an accessible Liquid Glass modal for adding or editing Income, Expense, or Transfer.
+ * Opens an accessible Liquid Glass modal for adding or editing Income, Expense (with optional Lent/Split), or Transfer.
  * Enforces all store & domain validations cleanly.
  *
  * @param {object} store
@@ -39,6 +39,9 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
   const today = store.getToday();
   const balances = store.getBalances();
   const isEdit = Boolean(editingEntry);
+  const existingSplit = isEdit
+    ? (state.splitRecords || []).find((s) => s.sourceEntryId === editingEntry.id) ?? null
+    : null;
 
   let activeMode = isEdit
     ? editingEntry.type === 'allowance' || editingEntry.type === 'income'
@@ -99,7 +102,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     el('option', { value: 'cash', selected: isEdit && editingEntry.bucket === 'cash' }, 'Cash')
   );
 
-  // Expense fields
+  // Expense fields + Lent / Split with Friend
   const expenseBucketSelect = el(
     'select',
     { id: 'entry-expense-bucket' },
@@ -120,6 +123,44 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
       el('option', { value: cat, selected: isEdit && editingEntry.category === cat }, CATEGORY_LABELS[cat])
     );
   }
+
+  const splitToggle = el('input', {
+    id: 'entry-split-toggle',
+    type: 'checkbox',
+    checked: Boolean(existingSplit),
+  });
+  const splitFriendInput = el('input', {
+    id: 'entry-split-friend',
+    type: 'text',
+    maxLength: 40,
+    placeholder: 'e.g. Aarav',
+    value: existingSplit ? existingSplit.friendName : '',
+  });
+  const splitOwedInput = el('input', {
+    id: 'entry-split-owed',
+    type: 'text',
+    inputMode: 'decimal',
+    placeholder: 'Amount owed by friend (₹)',
+    value: existingSplit ? paiseToEditableString(existingSplit.owedPaise) : '',
+  });
+  const splitFieldsWrap = el(
+    'div',
+    { className: 'split-subcard', hidden: !existingSplit },
+    el(
+      'div',
+      { className: 'form-grid' },
+      el('div', { className: 'field' }, el('label', { for: 'entry-split-friend' }, 'Friend Name'), splitFriendInput),
+      el('div', { className: 'field' }, el('label', { for: 'entry-split-owed' }, 'Amount Owed (₹)'), splitOwedInput)
+    ),
+    el(
+      'span',
+      { className: 'field-hint' },
+      'Full amount paid leaves your wallet now; use Settle Up in Bills & Splits when repaid.'
+    )
+  );
+  splitToggle.addEventListener('change', () => {
+    splitFieldsWrap.hidden = !splitToggle.checked;
+  });
 
   // Transfer fields
   const transferFromSelect = el(
@@ -168,11 +209,25 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     el('div', { className: 'field' }, el('label', { for: 'entry-income-bucket' }, 'Destination Wallet'), incomeBucketSelect)
   );
 
+  const canUseSplit = !isEdit || editingEntry.type === 'expense';
   const expenseSection = el(
     'div',
     { className: 'modal-fields' },
     el('div', { className: 'field' }, el('label', { for: 'entry-expense-bucket' }, 'Payment Source'), expenseBucketSelect),
-    el('div', { className: 'field' }, el('label', { for: 'entry-expense-category' }, 'Category'), expenseCategorySelect)
+    el('div', { className: 'field' }, el('label', { for: 'entry-expense-category' }, 'Category'), expenseCategorySelect),
+    canUseSplit
+      ? el(
+          'div',
+          { className: 'modal-fields' },
+          el(
+            'label',
+            { className: 'checkbox-row' },
+            splitToggle,
+            el('span', {}, 'Lent / Split with Friend')
+          ),
+          splitFieldsWrap
+        )
+      : null
   );
 
   const transferSection = el(
@@ -265,14 +320,28 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     }
 
     if (activeMode === 'expense') {
+      let split = isEdit ? null : undefined;
+      if (canUseSplit && splitToggle.checked) {
+        const friendName = splitFriendInput.value.trim();
+        if (!friendName) {
+          throw new Error('Enter friend name for split expense.');
+        }
+        const owedPaise = parseINRToPaise(splitOwedInput.value, { allowZero: false });
+        if (owedPaise > amountPaise) {
+          throw new Error('Amount owed by friend cannot exceed total expense amount.');
+        }
+        split = { friendName, owedPaise };
+      }
+
       return {
-        type: 'expense',
+        type: isEdit ? editingEntry.type : 'expense',
         bucket: expenseBucketSelect.value,
         category: expenseCategorySelect.value,
         amountPaise,
         effectiveDate,
         periodKey,
         note,
+        ...(split !== undefined ? { split } : {}),
       };
     }
 
@@ -321,9 +390,9 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     try {
       const amountPaise = parseINRToPaise(amountInput.value, { allowZero: false });
       const payload = buildPayload(amountPaise);
+      const { split: _ignoreSplit, ...previewEntry } = payload;
 
-      // Soft confirmation if Cash or UPI becomes negative
-      const negWarnings = checkProjectedSpendNegative({ ...payload, id: editingEntry?.id || 'preview' });
+      const negWarnings = checkProjectedSpendNegative({ ...previewEntry, id: editingEntry?.id || 'preview' });
       if (negWarnings.length > 0 && !pendingNegativeConfirm) {
         pendingNegativeConfirm = true;
         negativeWarningBox.textContent = '';
@@ -363,7 +432,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
         store.editEntry(editingEntry.id, payload);
         showToast('Transaction updated.', 'success');
       } else {
-        store.addEntry(payload);
+        store.logTransaction(payload);
         showToast('Transaction saved.', 'success');
       }
       closeModal();

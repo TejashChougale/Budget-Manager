@@ -1,9 +1,10 @@
-const CACHE_NAME = 'budget-manager-shell-v2';
+const CACHE_NAME = 'budget-manager-shell-v3';
 
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
+  './assets/icons/icon.svg',
   './css/tokens.css',
   './css/base.css',
   './css/layout.css',
@@ -14,6 +15,8 @@ const APP_SHELL_ASSETS = [
   './js/domain/dates.js',
   './js/domain/periods.js',
   './js/domain/balances.js',
+  './js/domain/fixedExpenses.js',
+  './js/domain/splits.js',
   './js/domain/safeToSpend.js',
   './js/domain/validation.js',
   './js/storage/migrations.js',
@@ -27,6 +30,7 @@ const APP_SHELL_ASSETS = [
   './js/ui/modals/entryModal.js',
   './js/ui/views/onboardingView.js',
   './js/ui/views/dashboardView.js',
+  './js/ui/views/billsView.js',
   './js/ui/views/historyView.js',
   './js/ui/views/settingsView.js',
 ];

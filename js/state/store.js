@@ -1,14 +1,34 @@
 import { computeBucketBalances } from '../domain/balances.js';
-import { MAX_NOTE_LENGTH, ROLLOVER_MODES, SPEND_BUCKETS } from '../domain/constants.js';
+import {
+  EXPENSE_CATEGORIES,
+  MAX_FRIEND_NAME_LENGTH,
+  MAX_NOTE_LENGTH,
+  MAX_TITLE_LENGTH,
+  ROLLOVER_MODES,
+  SPEND_BUCKETS,
+} from '../domain/constants.js';
 import { getTodayLocal, isValidCivilDate } from '../domain/dates.js';
+import {
+  createInstanceFromRule,
+  deriveFixedInstanceState,
+  findFixedInstanceById,
+  materializeRulesForPeriod,
+} from '../domain/fixedExpenses.js';
 import { assertSafePaiseInt, toSafePaiseNumber } from '../domain/money.js';
 import {
-  advancePeriodsCarryForward,
+  advancePeriodsWithRollover,
   assertCycleStartDay,
   createInitialPeriod,
+  getActivePeriod,
 } from '../domain/periods.js';
+import { deriveSplitRecordState } from '../domain/splits.js';
 import { validateEntryMutation, validateStateInvariants } from '../domain/validation.js';
-import { exportBackupJSON, parseAndValidateBackup } from '../storage/backup.js';
+import {
+  exportBackupJSON,
+  exportLedgerCSV,
+  parseAndValidateBackup,
+  parseAndValidateCSVImport,
+} from '../storage/backup.js';
 import { createInitialAppState, migrateState } from '../storage/migrations.js';
 import { createStorageAdapter } from '../storage/storageAdapter.js';
 
@@ -117,6 +137,7 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     protectedReservePaise,
     expectedMonthlyAllowancePaise = 0,
     monthlySavingsTargetPaise = 0,
+    rolloverMode = 'carry_forward',
     defaultSpendBucket = 'upi',
   }) {
     return commitMutation(
@@ -135,6 +156,9 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
         assertSafePaiseInt(expectedMonthlyAllowancePaise, { allowZero: true, allowNegative: false, label: 'expectedMonthlyAllowancePaise' });
         assertSafePaiseInt(monthlySavingsTargetPaise, { allowZero: true, allowNegative: false, label: 'monthlySavingsTargetPaise' });
 
+        if (!ROLLOVER_MODES.includes(rolloverMode)) {
+          throw new TypeError('Invalid rolloverMode');
+        }
         if (typeof includeOpeningSpendableInBudget !== 'boolean') {
           throw new TypeError('includeOpeningSpendableInBudget must be boolean');
         }
@@ -159,6 +183,8 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
         draft.fixedExpenseInstances[p0.periodKey] = [];
         draft.settings.cycleStartDay = s;
         draft.settings.pendingCycleStartDay = null;
+        draft.settings.rolloverMode = rolloverMode;
+        draft.settings.carryoverCapPaise = rolloverMode === 'cap_carryover' ? 0 : null;
         draft.settings.includeOpeningSpendableInBudget = includeOpeningSpendableInBudget;
         draft.settings.protectedReservePaise = resolvedProtectedReserve;
         draft.settings.monthlySavingsTargetPaise = monthlySavingsTargetPaise;
@@ -204,39 +230,101 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     if (!currentState.onboardingCompleted) {
       return { changed: false, closedPeriodKeys: [], activePeriodKey: null };
     }
-    const active = Object.values(currentState.periods).find((p) => p.status === 'active');
+    const active = getActivePeriod(currentState);
     if (!active || active.endDate >= targetDate) {
       return { changed: false, closedPeriodKeys: [], activePeriodKey: active?.periodKey ?? null };
     }
     return commitMutation(
-      (draft) => advancePeriodsCarryForward(draft, targetDate),
+      (draft) => advancePeriodsWithRollover(draft, targetDate),
       { saveRecovery: true, todayOverride: targetDate }
     );
   }
 
-  function addEntry(entryInput) {
+  /**
+   * Centralized logTransaction() service supporting income, allowance, expense
+   * (with optional Lent / Split with Friend), transfers, fixed bill payments, and refunds.
+   */
+  function logTransaction(input) {
     return commitMutation((draft, today) => {
       const nowIso = new Date().toISOString();
+      const activePeriod = getActivePeriod(draft);
+      if (!activePeriod) {
+        throw new Error('No active period available');
+      }
+
+      const { split, ...entryFields } = structuredClone(input);
+
       const entry = {
-        ...structuredClone(entryInput),
+        ...entryFields,
         id: generateId('txn'),
-        note: typeof entryInput.note === 'string' ? entryInput.note.trim().slice(0, MAX_NOTE_LENGTH) : '',
+        periodKey: entryFields.periodKey || activePeriod.periodKey,
+        effectiveDate: entryFields.effectiveDate || today,
+        note:
+          typeof entryFields.note === 'string'
+            ? entryFields.note.trim().slice(0, MAX_NOTE_LENGTH)
+            : '',
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+
+      if (entry.type === 'fixed_expense') {
+        const inst = findFixedInstanceById(draft, entry.instanceId);
+        if (!inst) {
+          throw new Error('Target fixed bill instance not found');
+        }
+        inst.isSkipped = false;
+        inst.manualSettlement = null;
+        if (entry.settleOnPayment === undefined) {
+          entry.settleOnPayment = false;
+        }
+      }
+
       validateEntryMutation({ state: draft, action: 'create', entry, today });
       draft.ledger.push(entry);
-      return entry;
+
+      let createdSplit = null;
+      if (split && entry.type === 'expense') {
+        const friendName =
+          typeof split.friendName === 'string' ? split.friendName.trim() : '';
+        if (!friendName || friendName.length > MAX_FRIEND_NAME_LENGTH) {
+          throw new TypeError(`Friend name is required (max ${MAX_FRIEND_NAME_LENGTH} chars)`);
+        }
+        assertSafePaiseInt(split.owedPaise, {
+          allowZero: false,
+          allowNegative: false,
+          label: 'split.owedPaise',
+        });
+        if (split.owedPaise > entry.amountPaise) {
+          throw new RangeError('Amount owed by friend cannot exceed total expense amount');
+        }
+        createdSplit = {
+          id: generateId('split'),
+          sourceEntryId: entry.id,
+          friendName,
+          owedPaise: split.owedPaise,
+          effectiveDate: entry.effectiveDate,
+          createdAt: nowIso,
+        };
+        draft.splitRecords.push(createdSplit);
+      }
+
+      return { entry, split: createdSplit };
     });
+  }
+
+  function addEntry(entryInput) {
+    return logTransaction(entryInput).entry;
   }
 
   function editEntry(entryId, updates) {
     return commitMutation((draft, today) => {
       const idx = draft.ledger.findIndex((e) => e.id === entryId);
       const previousEntry = idx >= 0 ? draft.ledger[idx] : null;
+      const { split: splitUpdate, ...entryUpdates } = structuredClone(updates);
+
       const updated = {
         ...structuredClone(previousEntry),
-        ...structuredClone(updates),
+        ...entryUpdates,
         id: previousEntry?.id,
         createdAt: previousEntry?.createdAt,
         updatedAt: new Date().toISOString(),
@@ -244,6 +332,7 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
       if (typeof updated.note === 'string') {
         updated.note = updated.note.trim().slice(0, MAX_NOTE_LENGTH);
       }
+
       validateEntryMutation({
         state: draft,
         action: 'edit',
@@ -251,7 +340,41 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
         previousEntry,
         today,
       });
+
       draft.ledger[idx] = updated;
+
+      // Keep linked split record consistent on edit if provided or existing
+      const splitIdx = draft.splitRecords.findIndex((s) => s.sourceEntryId === entryId);
+      if (splitUpdate !== undefined && updated.type === 'expense') {
+        if (splitUpdate === null && splitIdx >= 0) {
+          const existingSplit = draft.splitRecords[splitIdx];
+          const derived = deriveSplitRecordState(existingSplit, draft.ledger);
+          if (derived.repaidPaise > 0) {
+            throw new Error('Cannot remove split after repayments have been logged');
+          }
+          draft.splitRecords.splice(splitIdx, 1);
+        } else if (splitUpdate !== null) {
+          const friendName = String(splitUpdate.friendName || '').trim();
+          assertSafePaiseInt(splitUpdate.owedPaise, { allowZero: false, allowNegative: false });
+          if (splitIdx >= 0) {
+            draft.splitRecords[splitIdx].friendName = friendName;
+            draft.splitRecords[splitIdx].owedPaise = splitUpdate.owedPaise;
+            draft.splitRecords[splitIdx].effectiveDate = updated.effectiveDate;
+          } else {
+            draft.splitRecords.push({
+              id: generateId('split'),
+              sourceEntryId: updated.id,
+              friendName,
+              owedPaise: splitUpdate.owedPaise,
+              effectiveDate: updated.effectiveDate,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        }
+      } else if (splitIdx >= 0) {
+        draft.splitRecords[splitIdx].effectiveDate = updated.effectiveDate;
+      }
+
       return updated;
     });
   }
@@ -266,8 +389,228 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
         previousEntry,
         today,
       });
+
       draft.ledger.splice(idx, 1);
+
+      // Remove un-repaid split record attached to deleted expense
+      const splitIdx = draft.splitRecords.findIndex((s) => s.sourceEntryId === entryId);
+      if (splitIdx >= 0) {
+        draft.splitRecords.splice(splitIdx, 1);
+      }
+
       return previousEntry;
+    });
+  }
+
+  /**
+   * Adds a recurring FixedExpenseRule and materializes it in the active period.
+   */
+  function addFixedRule({ title, defaultAmountPaise, category, preferredBucket, dueDay }) {
+    return commitMutation((draft) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      const cleanTitle = typeof title === 'string' ? title.trim() : '';
+      if (!cleanTitle || cleanTitle.length > MAX_TITLE_LENGTH) {
+        throw new TypeError(`Bill title is required (max ${MAX_TITLE_LENGTH} chars)`);
+      }
+      assertSafePaiseInt(defaultAmountPaise, { allowZero: false, allowNegative: false });
+      if (!EXPENSE_CATEGORIES.includes(category)) throw new TypeError('Invalid category');
+      if (!SPEND_BUCKETS.includes(preferredBucket)) throw new TypeError('Invalid preferredBucket');
+      const validDueDay = assertCycleStartDay(dueDay);
+
+      const rule = {
+        id: generateId('fxr'),
+        title: cleanTitle,
+        defaultAmountPaise,
+        category,
+        preferredBucket,
+        dueDay: validDueDay,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      };
+
+      draft.fixedExpenseRules.push(rule);
+      const active = getActivePeriod(draft);
+      if (active) {
+        if (!draft.fixedExpenseInstances[active.periodKey]) {
+          draft.fixedExpenseInstances[active.periodKey] = [];
+        }
+        draft.fixedExpenseInstances[active.periodKey].push(
+          createInstanceFromRule(rule, active.periodKey)
+        );
+      }
+      return rule;
+    });
+  }
+
+  /**
+   * Pays a fixed monthly bill instance (partial, exact, settled-for-less, or overpayment).
+   * Atomically clears skipped state before inserting the fixed_expense ledger entry.
+   */
+  function payFixedBill({
+    instanceId,
+    amountPaise,
+    bucket,
+    effectiveDate = getToday(),
+    settleOnPayment = false,
+    note = '',
+  }) {
+    return commitMutation((draft, today) => {
+      const inst = findFixedInstanceById(draft, instanceId);
+      if (!inst) {
+        throw new Error('Fixed bill instance not found');
+      }
+      const period = draft.periods[inst.periodKey];
+      if (!period || period.status !== 'active') {
+        throw new Error('Cannot pay fixed bill in a closed period');
+      }
+
+      const preState = deriveFixedInstanceState(inst, draft.ledger);
+      if (preState.status === 'paid' || preState.status === 'carried_over') {
+        throw new Error(`Bill "${inst.titleSnapshot}" is already ${preState.status}`);
+      }
+
+      assertSafePaiseInt(amountPaise, { allowZero: false, allowNegative: false });
+
+      // Atomically clear skipped state before recording payment
+      inst.isSkipped = false;
+      inst.manualSettlement = null;
+
+      const nowIso = new Date().toISOString();
+      const entry = {
+        id: generateId('txn'),
+        type: 'fixed_expense',
+        bucket,
+        category: inst.category,
+        instanceId: inst.instanceId,
+        settleOnPayment: Boolean(settleOnPayment),
+        amountPaise,
+        effectiveDate,
+        periodKey: inst.periodKey,
+        note: note.trim() ? note.trim().slice(0, MAX_NOTE_LENGTH) : inst.titleSnapshot,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      validateEntryMutation({ state: draft, action: 'create', entry, today });
+      draft.ledger.push(entry);
+      return entry;
+    });
+  }
+
+  /**
+   * Marks an unpaid active fixed bill instance as skipped for this period.
+   */
+  function skipFixedBill(instanceId) {
+    return commitMutation((draft) => {
+      const inst = findFixedInstanceById(draft, instanceId);
+      if (!inst) throw new Error('Fixed bill instance not found');
+      const period = draft.periods[inst.periodKey];
+      if (!period || period.status !== 'active') {
+        throw new Error('Cannot skip a bill in a closed period');
+      }
+      const derived = deriveFixedInstanceState(inst, draft.ledger);
+      if (derived.netPaidPaise > 0) {
+        throw new Error('Cannot skip a fixed bill that already has payments');
+      }
+      inst.isSkipped = true;
+      inst.manualSettlement = null;
+      return inst;
+    });
+  }
+
+  /**
+   * Deactivates or removes a FixedExpenseRule without breaking closed historical instances.
+   */
+  function removeOrDeactivateFixedRule(ruleId) {
+    return commitMutation((draft) => {
+      const idx = draft.fixedExpenseRules.findIndex((r) => r.id === ruleId);
+      if (idx < 0) throw new Error('Fixed bill rule not found');
+      draft.fixedExpenseRules[idx].isActive = false;
+
+      const active = getActivePeriod(draft);
+      if (active && draft.fixedExpenseInstances[active.periodKey]) {
+        draft.fixedExpenseInstances[active.periodKey] = draft.fixedExpenseInstances[
+          active.periodKey
+        ].filter((inst) => {
+          if (inst.ruleId !== ruleId || inst.originPeriodKey !== null) return true;
+          const derived = deriveFixedInstanceState(inst, draft.ledger);
+          return derived.linkedEntryIds.length > 0;
+        });
+      }
+      materializeRulesForPeriod(draft, active?.periodKey);
+    });
+  }
+
+  /**
+   * Settles up a Lent / Split record by recording a linked refund repayment entry.
+   * Strictly prevents over-settlement and duplicate settlement.
+   */
+  function settleSplit({
+    splitId,
+    amountPaise,
+    bucket,
+    effectiveDate = getToday(),
+    note = '',
+  }) {
+    return commitMutation((draft, today) => {
+      const split = draft.splitRecords.find((s) => s.id === splitId);
+      if (!split) {
+        throw new Error('Split record not found');
+      }
+
+      const derived = deriveSplitRecordState(split, draft.ledger);
+      if (derived.outstandingPaise === 0) {
+        throw new Error('This split has already been fully settled');
+      }
+
+      assertSafePaiseInt(amountPaise, { allowZero: false, allowNegative: false });
+      if (amountPaise > derived.outstandingPaise) {
+        throw new RangeError(
+          `Settlement amount exceeds outstanding balance (${derived.outstandingPaise} paise)`
+        );
+      }
+
+      const orig = draft.ledger.find((e) => e.id === split.sourceEntryId);
+      if (!orig || orig.type !== 'expense') {
+        throw new Error('Original split expense not found');
+      }
+
+      const active = getActivePeriod(draft);
+      if (!active) {
+        throw new Error('No active period available');
+      }
+
+      const nowIso = new Date().toISOString();
+      const entry = {
+        id: generateId('txn'),
+        type: 'refund',
+        bucket,
+        category: orig.category,
+        relatedEntryId: orig.id,
+        relatedEffectiveDate: orig.effectiveDate,
+        splitId: split.id,
+        confirmCrossBucket: bucket !== orig.bucket,
+        amountPaise,
+        effectiveDate,
+        periodKey: active.periodKey,
+        note: note.trim()
+          ? note.trim().slice(0, MAX_NOTE_LENGTH)
+          : `Settled up · ${split.friendName}`,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      validateEntryMutation({ state: draft, action: 'create', entry, today });
+      draft.ledger.push(entry);
+      return entry;
+    });
+  }
+
+  function dismissRolloverSummary(periodKey) {
+    return commitMutation((draft) => {
+      draft.dismissedRolloverSummaryKey = periodKey;
     });
   }
 
@@ -279,6 +622,7 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     defaultSpendBucket,
     showPaiseInSummary,
     rolloverMode,
+    carryoverCapPaise,
   }) {
     return commitMutation((draft) => {
       if (!draft.onboardingCompleted) {
@@ -318,11 +662,23 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
           throw new TypeError('Invalid rolloverMode');
         }
         draft.settings.rolloverMode = rolloverMode;
-        if (rolloverMode !== 'cap_carryover') {
-          draft.settings.carryoverCapPaise = null;
-        } else if (draft.settings.carryoverCapPaise === null) {
-          draft.settings.carryoverCapPaise = 0;
-        }
+      }
+
+      if (draft.settings.rolloverMode !== 'cap_carryover') {
+        draft.settings.carryoverCapPaise = null;
+      } else if (carryoverCapPaise !== undefined) {
+        assertSafePaiseInt(carryoverCapPaise, {
+          allowZero: true,
+          allowNegative: false,
+          label: 'carryoverCapPaise',
+        });
+        draft.settings.carryoverCapPaise = carryoverCapPaise;
+      } else if (
+        typeof draft.settings.carryoverCapPaise !== 'number' ||
+        !Number.isSafeInteger(draft.settings.carryoverCapPaise) ||
+        draft.settings.carryoverCapPaise < 0
+      ) {
+        throw new RangeError('carryoverCapPaise is required when rolloverMode is cap_carryover');
       }
     });
   }
@@ -332,6 +688,25 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
       draft.lastBackupAt = new Date().toISOString();
     });
     return exportBackupJSON(currentState);
+  }
+
+  function exportCSV() {
+    return exportLedgerCSV(currentState);
+  }
+
+  function importTransactionsFromCSV(rawCsv) {
+    return commitMutation(
+      (draft, today) => {
+        const result = parseAndValidateCSVImport(rawCsv, draft, { today });
+        draft.ledger = result.projectedState.ledger;
+        return {
+          importedCount: result.rowCount,
+          dateRange: result.dateRange,
+          deltaBalances: result.deltaBalances,
+        };
+      },
+      { saveRecovery: true }
+    );
   }
 
   function restoreCompleteBackup(rawJson) {
@@ -362,11 +737,20 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     reloadFromStorage,
     completeOnboarding,
     syncPeriodsToDate,
+    logTransaction,
     addEntry,
     editEntry,
     deleteEntry,
+    addFixedRule,
+    payFixedBill,
+    skipFixedBill,
+    removeOrDeactivateFixedRule,
+    settleSplit,
+    dismissRolloverSummary,
     updateSettings,
     exportBackup,
+    exportCSV,
+    importTransactionsFromCSV,
     restoreCompleteBackup,
     resetAllData,
     getToday,

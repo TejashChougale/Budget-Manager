@@ -1,5 +1,5 @@
-export const SCHEMA_VERSION = 1;
-export const APP_VERSION = '0.1.0';
+export const SCHEMA_VERSION = 2;
+export const APP_VERSION = '0.2.0';
 
 export const STORAGE_KEYS = Object.freeze({
   PRIMARY: 'budget_manager_state_v1',
@@ -29,10 +29,20 @@ export const EXPENSE_CATEGORIES = Object.freeze([
   'groceries',
   'utilities_recharge',
   'entertainment',
+  'subscriptions',
   'shopping',
   'health',
   'rent_hostel',
   'other',
+]);
+
+export const QUICK_EXPENSE_SHORTCUTS = Object.freeze([
+  Object.freeze({ category: 'food_mess', label: 'Food' }),
+  Object.freeze({ category: 'travel', label: 'Travel' }),
+  Object.freeze({ category: 'academics', label: 'Printouts' }),
+  Object.freeze({ category: 'entertainment', label: 'Hangouts' }),
+  Object.freeze({ category: 'subscriptions', label: 'Subscriptions' }),
+  Object.freeze({ category: 'other', label: 'Misc' }),
 ]);
 
 export const INCOME_SOURCES = Object.freeze([
@@ -77,4 +87,5 @@ export const MAX_CYCLE_START_DAY = 28;
 export const TRANSITION_MIN_DAYS = 15;
 export const MAX_NOTE_LENGTH = 140;
 export const MAX_TITLE_LENGTH = 60;
+export const MAX_FRIEND_NAME_LENGTH = 40;
 export const MAX_ISO_DATE_LENGTH = 64;

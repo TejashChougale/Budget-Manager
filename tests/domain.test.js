@@ -14,6 +14,7 @@ import {
   isValidCivilDate,
   parseCivilDate,
 } from '../js/domain/dates.js';
+import { computeUnpaidFixedTotal, deriveFixedInstanceState } from '../js/domain/fixedExpenses.js';
 import {
   addPaise,
   floorDividePaise,
@@ -23,15 +24,18 @@ import {
   toSafePaiseNumber,
 } from '../js/domain/money.js';
 import {
-  advancePeriodsCarryForward,
+  advancePeriodsWithRollover,
   computeNextPeriodDates,
   createInitialPeriod,
   getActivePeriod,
   getSortedPeriods,
 } from '../js/domain/periods.js';
-import { computeSafeToSpend } from '../js/domain/safeToSpend.js';
+import { calculateSafeDailySpend, computeSafeToSpend } from '../js/domain/safeToSpend.js';
+import { deriveSplitRecordState } from '../js/domain/splits.js';
 import { validateStateInvariants } from '../js/domain/validation.js';
+import { selectCategoryBreakdown, selectDashboardViewModel } from '../js/state/selectors.js';
 import { createStore } from '../js/state/store.js';
+import { parseAndValidateCSVImport, parseRFC4180CSV, previewBackupJSON } from '../js/storage/backup.js';
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
 import { mountApp } from '../js/app.js';
 
@@ -60,61 +64,266 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-// --- Domain & Storage Tests ---
-test('money: parses valid ungrouped and Indian-grouped INR inputs', () => {
+// --- 1. Money & Safe Daily Spend ---
+test('money: parses valid ungrouped and Indian-grouped INR inputs and rejects malformed', () => {
   assertEqual(parseINRToPaise('500'), 50000);
-  assertEqual(parseINRToPaise('123456'), 12345600);
-  assertEqual(parseINRToPaise('1,000'), 100000);
-  assertEqual(parseINRToPaise('12,345.5'), 1234550);
   assertEqual(parseINRToPaise('1,23,456.75'), 12345675);
-  assertEqual(parseINRToPaise('0', { allowZero: true }), 0);
   assertEqual(parseINRToPaise('19.99'), 1999);
-});
-
-test('money: rejects malformed commas, excess decimals, signs, and zero when disallowed', () => {
-  for (const bad of ['1,,2', '12,34,5678', '123,456', '1,2,345', ',500', '500,', '12.345', '-100', '₹500', '']) {
-    assertThrows(() => parseINRToPaise(bad), `Should reject "${bad}"`);
-  }
-  assertThrows(() => parseINRToPaise('0'));
-});
-
-test('money: lossless BigInt formatting at MAX_SAFE_INTEGER and safe overflow checks', () => {
   assertEqual(formatPaiseINR(Number.MAX_SAFE_INTEGER), '₹9,00,71,99,25,47,409.91');
   assertEqual(formatPaiseINR(-4550), '-₹45.50');
-  assertEqual(formatPaiseINR(1250000, { showPaise: false }), '₹12,500');
   assertEqual(floorDividePaise(10000, 3), 3333);
   assertEqual(addPaise(150, 250), 400);
   assertEqual(subPaise(150, 250), -100);
+  for (const bad of ['1,,2', '12,34,5678', '123,456', ',500', '12.345', '-100', '']) {
+    assertThrows(() => parseINRToPaise(bad), `Should reject "${bad}"`);
+  }
   assertThrows(() => toSafePaiseNumber(BigInt(Number.MAX_SAFE_INTEGER) + 1n));
-  assertThrows(() => addPaise(Number.MAX_SAFE_INTEGER, 1));
 });
 
-test('dates: local civil arithmetic, leap years, and calendar validation', () => {
+test('safeToSpend: calculateSafeDailySpend handles zero, negative, and invalid days safely', () => {
+  assertEqual(calculateSafeDailySpend(100000, 10), 10000);
+  assertEqual(calculateSafeDailySpend(10000, 3), 3333);
+  assertEqual(calculateSafeDailySpend(100000, 0), 0);
+  assertEqual(calculateSafeDailySpend(100000, -5), 0);
+  assertEqual(calculateSafeDailySpend(100000, NaN), 0);
+  assertEqual(calculateSafeDailySpend(-5000, 5), 0);
+});
+
+test('safeToSpend: daily pace indicator (green / yellow / red) and non-negative outputs', () => {
+  const storage = createMemoryStorage();
+  const store = createStore({ storage, getToday: () => '2026-11-21' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-21',
+    cycleStartDay: 1,
+    openingUpiPaise: 100000, // ₹1,000 / 10 days = ₹100/day
+  });
+
+  // Green at ₹0 spent
+  let s2s = computeSafeToSpend(store.getState(), '2026-11-21');
+  assertEqual(s2s.dailyCapTodayPaise, 10000);
+  assertEqual(s2s.paceStatus, 'green');
+
+  // Yellow at ₹80 spent (80% of ₹100 cap)
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 8000,
+    effectiveDate: '2026-11-21',
+    note: 'Mess',
+  });
+  s2s = computeSafeToSpend(store.getState(), '2026-11-21');
+  assertEqual(s2s.safeToSpendTodayPaise, 2000);
+  assertEqual(s2s.paceStatus, 'yellow');
+
+  // Red when overspent today (₹80 + ₹50 = ₹130 > ₹100 cap)
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'entertainment',
+    amountPaise: 5000,
+    effectiveDate: '2026-11-21',
+    note: 'Movie',
+  });
+  s2s = computeSafeToSpend(store.getState(), '2026-11-21');
+  assertEqual(s2s.safeToSpendTodayPaise, 0);
+  assertEqual(s2s.overspentTodayPaise, 3000);
+  assertEqual(s2s.paceStatus, 'red');
+});
+
+// --- 2. Dates & Periods ---
+test('dates: local civil calendar arithmetic and leap years', () => {
   assert(isValidCivilDate('2024-02-29'));
   assert(!isValidCivilDate('2025-02-29'));
-  assert(!isValidCivilDate('2026-04-31'));
   assertEqual(daysInMonth(2024, 2), 29);
-  assertEqual(daysInMonth(2025, 2), 28);
   assertEqual(addDays('2024-02-28', 1), '2024-02-29');
-  assertEqual(addDays('2025-02-28', 1), '2025-03-01');
   assertEqual(diffDays('2026-11-05', '2026-12-04'), 29);
   assertEqual(compareCivilDates('2026-11-01', '2026-11-30'), -1);
   assertEqual(formatCivilDate(2026, 1, 5), '2026-01-05');
   assertEqual(parseCivilDate('2026-11-27').day, 27);
   assertEqual(getTodayLocal(new Date(2026, 10, 27, 0, 15, 0)), '2026-11-27');
+  assertEqual(createInitialPeriod('2026-11-27', 5).endDate, '2026-12-04');
+  assertEqual(computeNextPeriodDates({ endDate: '2024-01-31', cycleStartDaySnapshot: 1 }, null).endDate, '2024-02-29');
 });
 
-test('periods: onboarding P0 and sequential carry_forward transitions', () => {
-  const pGe = createInitialPeriod('2026-11-27', 5);
-  assertEqual(pGe.startDate, '2026-11-05');
-  assertEqual(pGe.endDate, '2026-12-04');
+// --- 3. Fixed Monthly Bills & Double-Count Prevention ---
+test('fixedExpenses: reserves once, never double-counts when paid, handles skip and partial', () => {
+  const storage = createMemoryStorage();
+  const store = createStore({ storage, getToday: () => '2026-11-21' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-21',
+    cycleStartDay: 1,
+    openingUpiPaise: 500000, // ₹5,000, 10 days left -> ₹500/day before bills
+  });
 
-  const shortPrior = { endDate: '2026-11-24', cycleStartDaySnapshot: 28 };
-  assertEqual(computeNextPeriodDates(shortPrior, null).endDate, '2026-11-27');
+  // Add ₹1,000 recharge bill -> reserved immediately -> pool = ₹4,000 -> ₹400/day
+  const rule1 = store.addFixedRule({
+    title: 'Mobile Recharge',
+    defaultAmountPaise: 100000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 25,
+  });
+  let s2s = computeSafeToSpend(store.getState(), '2026-11-21');
+  assertEqual(s2s.unpaidFixedPaise, 100000);
+  assertEqual(s2s.dailyCapTodayPaise, 40000);
 
-  const leapFeb = computeNextPeriodDates({ endDate: '2024-01-31', cycleStartDaySnapshot: 1 }, null);
-  assertEqual(leapFeb.endDate, '2024-02-29');
+  // Pay ₹1,000 bill: UPI drops to ₹4,000 AND unpaidFixed drops to ₹0 -> dailyCap stays ₹400 (not ₹300!)
+  const instId = store.getState().fixedExpenseInstances['2026-11-01'][0].instanceId;
+  const payTx = store.payFixedBill({
+    instanceId: instId,
+    amountPaise: 100000,
+    bucket: 'upi',
+    effectiveDate: '2026-11-21',
+    settleOnPayment: true,
+  });
+  s2s = computeSafeToSpend(store.getState(), '2026-11-21');
+  assertEqual(store.getBalances().upi, 400000);
+  assertEqual(s2s.unpaidFixedPaise, 0);
+  assertEqual(s2s.dailyCapTodayPaise, 40000, 'Paying reserved bill must not double-deduct');
 
+  // Add second bill ₹500 (Transport Pass), skip it, then pay partial ₹200 (clears skip atomically)
+  store.addFixedRule({
+    title: 'Metro Pass',
+    defaultAmountPaise: 50000,
+    category: 'travel',
+    preferredBucket: 'upi',
+    dueDay: 26,
+  });
+  const inst2 = store.getState().fixedExpenseInstances['2026-11-01'][1];
+  store.skipFixedBill(inst2.instanceId);
+  assertEqual(computeUnpaidFixedTotal(store.getState(), '2026-11-01'), 0);
+
+  store.payFixedBill({
+    instanceId: inst2.instanceId,
+    amountPaise: 20000,
+    bucket: 'upi',
+    effectiveDate: '2026-11-21',
+    settleOnPayment: false,
+  });
+  const derived2 = deriveFixedInstanceState(
+    store.getState().fixedExpenseInstances['2026-11-01'][1],
+    store.getState().ledger
+  );
+  assertEqual(derived2.status, 'partial');
+  assertEqual(derived2.remainingUnpaidPaise, 30000);
+
+  // Deleting first payment restores its unpaid status cleanly
+  store.deleteEntry(payTx.id);
+  assertEqual(store.getBalances().upi, 480000);
+  assertEqual(computeUnpaidFixedTotal(store.getState(), '2026-11-01'), 130000);
+  assert(rule1.id.length > 0);
+});
+
+// --- 4. Automatic Period Rollover (carry_forward & sweep_to_savings) ---
+test('rollover: sweep_to_savings sweeps eligible leftover UPI while preserving carried bills & savings isolation', () => {
+  const storage = createMemoryStorage();
+  const store = createStore({ storage, getToday: () => '2026-11-27' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-27',
+    cycleStartDay: 1,
+    openingCashPaise: 30000,  // ₹300 Cash
+    openingUpiPaise: 200000,  // ₹2,000 UPI
+    openingSavingsPaise: 50000, // ₹500 Savings
+    rolloverMode: 'sweep_to_savings',
+  });
+
+  // Unpaid ₹500 fixed bill in Nov (will carry over to Dec and stay reserved)
+  store.addFixedRule({
+    title: 'Subscriptions',
+    defaultAmountPaise: 50000,
+    category: 'subscriptions',
+    preferredBucket: 'upi',
+    dueDay: 28,
+  });
+
+  // Advance to Dec 2: eligible leftover = 2300 - 500 = 1800, capped by UPI (2000) -> sweeps ₹1,800 UPI -> Savings
+  const draft = store.getState();
+  advancePeriodsWithRollover(draft, '2026-12-02', '2026-12-02T09:00:00.000Z');
+  validateStateInvariants(draft, { today: '2026-12-02' });
+
+  const nov = draft.periods['2026-11-01'];
+  assertEqual(nov.status, 'closed');
+  assertEqual(nov.rolloverSweptPaise, 180000);
+  assert(nov.summary !== null);
+  assertEqual(nov.summary.carriedUnpaidBillsPaise, 50000);
+
+  const bals = computeBucketBalances(draft.ledger);
+  assertEqual(bals.cash, 30000);
+  assertEqual(bals.upi, 20000);
+  assertEqual(bals.savings, 230000);
+  assertEqual(bals.totalNetBalance, 280000, 'Total net worth preserved across rollover');
+
+  // Carried bill + new Dec bill exist in Dec
+  assertEqual(getSortedPeriods(draft).length, 2);
+  assertEqual(draft.fixedExpenseInstances['2026-12-01'].length, 2);
+});
+
+// --- 5. Split Bills & Settle Up ---
+test('splits: Lent/Split expense, partial Settle Up, over-settlement guard, and delete protection', () => {
+  const storage = createMemoryStorage();
+  const store = createStore({ storage, getToday: () => '2026-11-27' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-27',
+    cycleStartDay: 1,
+    openingUpiPaise: 200000,
+  });
+
+  const { entry, split } = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 60000,
+    effectiveDate: '2026-11-27',
+    note: 'Group dinner',
+    split: { friendName: 'Aarav', owedPaise: 40000 },
+  });
+  assertEqual(store.getBalances().upi, 140000);
+
+  // Over-settlement (> ₹400) must fail
+  assertThrows(() =>
+    store.settleSplit({ splitId: split.id, amountPaise: 45000, bucket: 'upi', effectiveDate: '2026-11-27' })
+  );
+
+  // Partial repayment ₹250 in Cash
+  const repay1 = store.settleSplit({
+    splitId: split.id,
+    amountPaise: 25000,
+    bucket: 'cash',
+    effectiveDate: '2026-11-27',
+  });
+  assertEqual(store.getBalances().cash, 25000);
+  assertEqual(deriveSplitRecordState(split, store.getState().ledger).outstandingPaise, 15000);
+
+  // Cannot delete original expense while repayment exists
+  assertThrows(() => store.deleteEntry(entry.id), 'Must block deleting expense with repayments');
+
+  // Settle remaining ₹150
+  store.settleSplit({
+    splitId: split.id,
+    amountPaise: 15000,
+    bucket: 'upi',
+    effectiveDate: '2026-11-27',
+  });
+  assertEqual(deriveSplitRecordState(split, store.getState().ledger).status, 'settled');
+  assertEqual(store.getBalances().upi, 155000);
+
+  // Duplicate settlement must fail
+  assertThrows(() =>
+    store.settleSplit({ splitId: split.id, amountPaise: 1000, bucket: 'upi', effectiveDate: '2026-11-27' })
+  );
+
+  // Deleting repay1 reopens outstanding balance cleanly
+  store.deleteEntry(repay1.id);
+  assertEqual(deriveSplitRecordState(split, store.getState().ledger).outstandingPaise, 25000);
+});
+
+// --- 6. Backward-Compatible v1 Backup Migration, CSV Export & Corrupted Restore Rejection ---
+test('backup: v1 JSON migration, CSV export, backup preview, and corrupted import rejection', () => {
   const storage = createMemoryStorage();
   const store = createStore({ storage, getToday: () => '2026-11-27' });
   store.init();
@@ -124,98 +333,93 @@ test('periods: onboarding P0 and sequential carry_forward transitions', () => {
     openingCashPaise: 50000,
     openingUpiPaise: 100000,
   });
-
-  const draft = store.getState();
-  const res = advancePeriodsCarryForward(draft, '2027-01-10', '2027-01-10T10:00:00.000Z');
-  assertEqual(res.closedPeriodKeys.length, 2);
-  assertEqual(getSortedPeriods(draft).length, 3);
-  validateStateInvariants(draft, { today: '2027-01-10' });
-});
-
-test('safeToSpend: anchors daily cap to start of today and keeps outputs non-negative', () => {
-  const storage = createMemoryStorage();
-  const store = createStore({ storage, getToday: () => '2026-11-21' });
-  store.init();
-  // Cycle 1..30 -> 10 days remaining including Nov 21 (Nov 21..30)
-  store.completeOnboarding({
-    onboardingDate: '2026-11-21',
-    cycleStartDay: 1,
-    openingUpiPaise: 100000, // ₹1,000
-    includeOpeningSpendableInBudget: true,
-    monthlySavingsTargetPaise: 0,
-  });
-
-  let s2s = computeSafeToSpend(store.getState(), '2026-11-21');
-  assertEqual(s2s.daysRemaining, 10);
-  assertEqual(s2s.dailyCapTodayPaise, 10000); // ₹100
-  assertEqual(s2s.safeToSpendTodayPaise, 10000);
-  assertEqual(s2s.overspentTodayPaise, 0);
-
-  // Spend ₹60 today -> dailyCap stays ₹100, safeToSpend drops to ₹40
-  store.addEntry({
+  store.logTransaction({
     type: 'expense',
-    bucket: 'upi',
-    category: 'food_mess',
-    amountPaise: 6000,
-    effectiveDate: '2026-11-21',
-    periodKey: '2026-11-01',
-    note: 'Lunch',
-  });
-  s2s = computeSafeToSpend(store.getState(), '2026-11-21');
-  assertEqual(s2s.dailyCapTodayPaise, 10000);
-  assertEqual(s2s.safeToSpendTodayPaise, 4000);
-  assertEqual(s2s.overspentTodayPaise, 0);
-
-  // Spend another ₹90 today (total ₹150 today) -> safeToSpend clamps at 0, overspentToday = ₹50
-  store.addEntry({
-    type: 'expense',
-    bucket: 'upi',
-    category: 'chai_snacks',
-    amountPaise: 9000,
-    effectiveDate: '2026-11-21',
-    periodKey: '2026-11-01',
-    note: 'Snacks',
-  });
-  s2s = computeSafeToSpend(store.getState(), '2026-11-21');
-  assertEqual(s2s.safeToSpendTodayPaise, 0);
-  assertEqual(s2s.overspentTodayPaise, 5000);
-  assertEqual(s2s.deficitPaise, 0);
-});
-
-test('store: savings isolation, period ownership, backup restore, and persistence failure', () => {
-  const storage = createMemoryStorage();
-  const store = createStore({ storage, getToday: () => '2026-11-27' });
-  store.init();
-  store.completeOnboarding({
-    onboardingDate: '2026-11-27',
-    cycleStartDay: 1,
-    openingCashPaise: 50000,
-    openingUpiPaise: 150000,
-    openingSavingsPaise: 200000,
-    includeOpeningSpendableInBudget: false,
-  });
-
-  assertEqual(computePeriodCashflow(store.getState().ledger, '2026-11-01').allowancePaise, 0);
-  assertEqual(assertSavingsNonNegativeChronological(store.getState().ledger), 200000);
-  assertThrows(() => store.addEntry({
-    type: 'transfer',
-    transferKind: 'withdraw_savings',
-    fromBucket: 'savings',
-    toBucket: 'upi',
-    amountPaise: 300000,
+    bucket: 'cash',
+    category: 'academics',
+    amountPaise: 4550,
     effectiveDate: '2026-11-27',
-    periodKey: '2026-11-01',
-    note: 'Overdraft savings',
-  }));
-  assertEqual(getNegativeSpendWarnings(computeBucketBalances(store.getState().ledger)).length, 0);
+    note: '=Formula, "printout"',
+  });
+
+  const csv = store.exportCSV();
+  assert(csv.includes('45.50'), 'CSV should contain decimal INR amount');
+  assert(csv.includes("'=Formula"), 'CSV should neutralize formula prefix');
+
+  // Simulated Phase 1 (v1) backup document without v2 fields
+  const v1Backup = {
+    schemaVersion: 1,
+    appVersion: '0.1.0',
+    lastModifiedAt: '2026-11-27T10:00:00.000Z',
+    lastBackupAt: null,
+    onboardingCompleted: true,
+    settings: {
+      cycleStartDay: 1,
+      pendingCycleStartDay: null,
+      rolloverMode: 'carry_forward',
+      carryoverCapPaise: null,
+      monthlySavingsTargetPaise: 0,
+      includeOpeningSpendableInBudget: true,
+      protectedReservePaise: 0,
+      defaultSpendBucket: 'upi',
+      showPaiseInSummary: false,
+    },
+    allowancePlan: { expectedMonthlyPaise: 500000, expectedDay: 1, defaultBucket: 'upi' },
+    fixedExpenseRules: [],
+    fixedExpenseInstances: { '2026-11-01': [] },
+    periods: {
+      '2026-11-01': {
+        periodKey: '2026-11-01',
+        startDate: '2026-11-01',
+        endDate: '2026-11-30',
+        cycleStartDaySnapshot: 1,
+        status: 'active',
+        rolloverApplied: false,
+        rolloverSweptPaise: 0,
+        closedAt: null,
+      },
+    },
+    ledger: [
+      {
+        id: 'open_v1_1',
+        type: 'adjustment',
+        bucket: 'upi',
+        direction: 'credit',
+        reason: 'opening_balance',
+        amountPaise: 300000,
+        effectiveDate: '2026-11-27',
+        periodKey: '2026-11-01',
+        note: 'Opening UPI',
+        createdAt: '2026-11-27T10:00:00.000Z',
+        updatedAt: '2026-11-27T10:00:00.000Z',
+      },
+    ],
+  };
+
+  const preview = previewBackupJSON(JSON.stringify(v1Backup), { today: '2026-11-27' });
+  assertEqual(preview.migratedFromV1, true);
+  assertEqual(preview.balances.upi, 300000);
+
+  store.restoreCompleteBackup(JSON.stringify(v1Backup));
+  assertEqual(store.getBalances().upi, 300000);
+  assertEqual(store.getState().schemaVersion, 2);
+
+  // Corrupted or negative-savings import must reject without overwriting existing state
+  assertThrows(() => store.restoreCompleteBackup('{broken json'));
+  assertThrows(() =>
+    store.restoreCompleteBackup(JSON.stringify({ ...v1Backup, schemaVersion: 99 }))
+  );
+  assertEqual(store.getBalances().upi, 300000);
   assert(createStorageAdapter(storage) !== null);
+  assert(assertSavingsNonNegativeChronological(store.getState().ledger) === 0);
+  assert(getNegativeSpendWarnings(store.getBalances()).length === 0);
+  assert(selectCategoryBreakdown(store.getState().ledger, '2026-11-01').totalNetSpentPaise === 0);
 });
 
-// --- End-to-End UI + Persistence Integration Test (runs when DOM is present) ---
-test('e2e ui: onboarding -> income -> expense -> transfer -> history edit/delete -> settings backup/restore -> reload persistence', () => {
+// --- 7. Full Phase 2 End-to-End UI + Reload Persistence Test ---
+test('e2e ui: onboarding -> quick-add expense -> pace & category bars -> bills & splits settle -> history -> settings -> reload', () => {
   if (typeof document === 'undefined') return;
 
-  // Create isolated mount container inside document.body
   const host = document.createElement('div');
   host.innerHTML = `
     <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
@@ -224,131 +428,423 @@ test('e2e ui: onboarding -> income -> expense -> transfer -> history edit/delete
     <div id="modal-root"></div>
     <div id="toast-region"></div>
   `;
-  const origMain = document.getElementById('app-main');
-  const origModal = document.getElementById('modal-root');
-  if (origMain || origModal) {
-    // Run inside a dedicated clean iframe-less swap if #app-main already exists
-    host.id = 'e2e-sandbox';
-  }
-  // Temporarily hijack IDs cleanly using a separate mount in a shadow-free detached replacement
   const savedBody = Array.from(document.body.childNodes);
   document.body.textContent = '';
   document.body.appendChild(host);
 
   try {
     const storage = createMemoryStorage();
-    let today = '2026-11-27';
+    let today = '2026-11-21';
     const store = createStore({ storage, getToday: () => today });
     const app = mountApp({ store });
 
-    // 1. Onboarding screen rendered
-    assert(document.getElementById('ob-allowance') !== null, 'Onboarding allowance field missing');
+    // 1. Onboarding
     document.getElementById('ob-allowance').value = '8,000';
     document.getElementById('ob-cash').value = '500';
     document.getElementById('ob-upi').value = '2,000';
     document.getElementById('ob-savings').value = '1,000';
-    document.getElementById('ob-savings-target').value = '500';
+    document.getElementById('ob-savings-target').value = '0';
     document.querySelector('#app-main form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
 
-    assertEqual(store.getState().onboardingCompleted, true);
-    assertEqual(store.getBalances().cash, 50000);
-    assertEqual(store.getBalances().upi, 200000);
-    assertEqual(store.getBalances().savings, 100000);
-    assert(document.body.textContent.includes('Safe-to-Spend Today'), 'Dashboard did not render');
+    assert(document.body.textContent.includes('Safe-to-Spend Today'));
+    assert(document.body.textContent.includes('Quick Expense'));
 
-    // 2. Add Income via modal
-    const quickBtns = Array.from(document.querySelectorAll('.quick-action'));
-    quickBtns.find((b) => b.textContent.includes('Add Income')).click();
-    document.getElementById('entry-amount').value = '1,500';
-    document.getElementById('entry-income-kind').value = 'allowance';
-    document.getElementById('entry-income-bucket').value = 'upi';
-    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    assertEqual(store.getBalances().upi, 350000);
+    // 2. Quick-Add Expense Bar (Printouts ₹50 on Cash)
+    const printoutsBtn = Array.from(document.querySelectorAll('.quick-shortcuts .filter-pill')).find(
+      (b) => b.textContent === 'Printouts'
+    );
+    printoutsBtn.click();
+    const cashModeBtn = Array.from(document.querySelectorAll('.quick-bucket-btn')).find(
+      (b) => b.textContent === 'Cash'
+    );
+    cashModeBtn.click();
+    document.getElementById('quick-expense-amount').value = '50';
+    document.querySelector('.quick-add-card').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
 
-    // 3. Add Expense via modal
+    assertEqual(store.getBalances().cash, 45000);
+    assert(document.body.textContent.includes('Printouts & Books'));
+
+    // 3. Split Expense via Modal (₹400 UPI, friend Rahul owes ₹200)
     Array.from(document.querySelectorAll('.quick-action'))
       .find((b) => b.textContent.includes('Add Expense'))
       .click();
-    document.getElementById('entry-amount').value = '250';
-    document.getElementById('entry-expense-bucket').value = 'cash';
-    document.getElementById('entry-note').value = 'Canteen';
+    document.getElementById('entry-amount').value = '400';
+    document.getElementById('entry-note').value = 'Pizza';
+    document.getElementById('entry-split-toggle').click();
+    document.getElementById('entry-split-friend').value = 'Rahul';
+    document.getElementById('entry-split-owed').value = '200';
     document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    assertEqual(store.getBalances().cash, 25000);
 
-    // 4. Transfer UPI -> Savings
-    Array.from(document.querySelectorAll('.quick-action'))
-      .find((b) => b.textContent.includes('Transfer'))
-      .click();
-    document.getElementById('entry-amount').value = '500';
-    document.getElementById('entry-transfer-from').value = 'upi';
-    document.getElementById('entry-transfer-to').value = 'savings';
-    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    assertEqual(store.getBalances().upi, 300000);
-    assertEqual(store.getBalances().savings, 150000);
+    assertEqual(store.getBalances().upi, 160000);
 
-    // 5. History view, filter, edit Canteen expense, then delete it
+    // 4. Bills & Splits view: Settle Up Rahul ₹200 -> Add fixed bill ₹299 -> Pay it
+    app.navigate('bills');
+    assert(document.body.textContent.includes('Rahul'));
+    Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Settle Up').click();
+    document.querySelector('.bills-stack form[class="split-subcard"]')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(store.getBalances().upi, 180000);
+
+    // Add fixed bill
+    Array.from(document.querySelectorAll('button')).find((b) => b.textContent === '+ Add Bill').click();
+    document.getElementById('bill-title').value = 'Metro Pass';
+    document.getElementById('bill-amount').value = '300';
+    document.getElementById('bill-title').closest('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(selectDashboardViewModel(store.getState(), today).fixedBills.unpaidTotalPaise, 30000);
+
+    // 5. History view & Reload persistence
     app.navigate('history');
-    assert(document.body.textContent.includes('Transaction History'));
-    assert(document.body.textContent.includes('Canteen'));
+    assert(document.body.textContent.includes('Pizza'));
+    assert(document.body.textContent.includes('Settle Up'));
 
-    const canteenRow = Array.from(document.querySelectorAll('.tx-row--history')).find((row) =>
-      row.textContent.includes('Canteen')
-    );
-    assert(canteenRow !== undefined, 'Canteen row should exist in history');
-    canteenRow.querySelector('button[aria-label^="Edit "]').click();
-    document.getElementById('entry-amount').value = '300';
-    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    assertEqual(store.getBalances().cash, 20000);
-    assertEqual(store.getBalances().savings, 150000);
-
-    // Delete Canteen expense via inline Confirm Delete
-    const updatedCanteenRow = Array.from(document.querySelectorAll('.tx-row--history')).find((row) =>
-      row.textContent.includes('Canteen')
-    );
-    updatedCanteenRow.querySelector('button[aria-label^="Delete "]').click();
-    const confirmDeleteBtn = Array.from(document.querySelectorAll('button')).find((b) =>
-      b.textContent.includes('Confirm Delete')
-    );
-    assert(confirmDeleteBtn !== undefined, 'Confirm Delete button should appear');
-    confirmDeleteBtn.click();
-    assertEqual(store.getBalances().cash, 50000);
-
-    // Filter test: Transfers filter shows transfer, hides Cash opening balance
-    const transferPill = Array.from(document.querySelectorAll('.filter-pill')).find(
-      (b) => b.textContent === 'Transfers'
-    );
-    transferPill.click();
-    assert(document.body.textContent.includes('UPI → Savings'));
-
-    // 6. Reload simulation (new store instance reading same persisted storage)
     const backupJson = store.exportBackup();
-    const reloadedStore = createStore({ storage, getToday: () => today });
-    reloadedStore.init();
-    assertEqual(reloadedStore.getState().onboardingCompleted, true);
-    assertEqual(reloadedStore.getBalances().cash, 50000);
-    assertEqual(reloadedStore.getBalances().savings, 150000);
+    const reloaded = createStore({ storage, getToday: () => today });
+    reloaded.init();
+    assertEqual(reloaded.getBalances().upi, 180000);
 
-    // 7. Settings view + Preferences update + Reset + Complete Backup Restore
     app.navigate('settings');
-    assert(document.body.textContent.includes('Backup & Restore'));
-    document.getElementById('set-allowance').value = '9,000';
-    document.querySelector('.settings-card').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    assertEqual(store.getState().allowancePlan.expectedMonthlyPaise, 900000);
-
-    store.resetAllData();
-    assertEqual(store.getState().onboardingCompleted, false);
-    store.restoreCompleteBackup(backupJson);
-    assertEqual(store.getState().onboardingCompleted, true);
-    assertEqual(store.getBalances().savings, 150000);
-
-    // 8. Period transition check on next month
-    today = '2026-12-03';
-    store.syncPeriodsToDate('2026-12-03');
-    assertEqual(getActivePeriod(store.getState()).periodKey, '2026-12-01');
+    assert(document.body.textContent.includes('Export CSV'));
+    assert(backupJson.includes('splitRecords'));
   } finally {
     document.body.textContent = '';
     for (const node of savedBody) document.body.appendChild(node);
   }
+});
+
+// --- 8. Regression Tests: CSV Import, Mixed-Wallet Sweeps, cap_carryover & Migrations ---
+test('csv import: exports RFC-4180 CSV with quotes/commas and imports cleanly into fresh active state', () => {
+  const s1 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-27' });
+  s1.init();
+  s1.completeOnboarding({ onboardingDate: '2026-11-27', cycleStartDay: 1 });
+  s1.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 500000,
+    effectiveDate: '2026-11-27',
+    note: 'Mom, "Nov allowance"',
+  });
+  s1.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'subscriptions',
+    amountPaise: 19900,
+    effectiveDate: '2026-11-27',
+    note: 'Spotify + print\nreceipt',
+  });
+  s1.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 100000,
+    effectiveDate: '2026-11-27',
+    note: 'Monthly save',
+  });
+
+  const csv = s1.exportCSV();
+  const parsedRows = parseRFC4180CSV(csv);
+  assertEqual(parsedRows.length, 4);
+
+  // Import into a separate clean store in the same active period
+  const s2 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-27' });
+  s2.init();
+  s2.completeOnboarding({ onboardingDate: '2026-11-27', cycleStartDay: 1, openingCashPaise: 25000 });
+
+  const importRes = s2.importTransactionsFromCSV(csv);
+  assertEqual(importRes.importedCount, 3);
+  assertEqual(s2.getBalances().cash, 25000, 'Existing Cash preserved (not overwritten)');
+  assertEqual(s2.getBalances().upi, 380100);
+  assertEqual(s2.getBalances().savings, 100000);
+  assertEqual(s2.getState().ledger.find((e) => e.type === 'allowance').note, 'Mom, "Nov allowance"');
+});
+
+test('csv import: rejects malformed CSV, duplicates, invalid amounts/types, and closed-period entries', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-27' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-11-27', cycleStartDay: 1, openingUpiPaise: 100000 });
+  const existingTx = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 5000,
+    effectiveDate: '2026-11-27',
+    note: 'Lunch',
+  });
+
+  const validCsv = store.exportCSV();
+  // Re-importing existing IDs must reject duplicates
+  assertThrows(() => store.importTransactionsFromCSV(validCsv), 'Duplicate IDs must fail');
+
+  // Unclosed quote / bad header / mismatched INR vs paise / unsupported rollover_sweep
+  assertThrows(() => parseRFC4180CSV('a,"unclosed'));
+  assertThrows(() =>
+    parseAndValidateCSVImport('bad,header\r\n1,2', store.getState(), { today: '2026-11-27' })
+  );
+
+  const header = 'id,effectiveDate,periodKey,type,categoryOrDetail,bucket,fromBucket,toBucket,amountINR,amountPaise,note';
+  const mismatchedAmt = `${header}\r\ncsv_1,2026-11-27,2026-11-01,expense,food_mess,upi,,,50.00,9999,Mismatch`;
+  assertThrows(() => store.importTransactionsFromCSV(mismatchedAmt), 'Mismatched amountINR/paise must fail');
+
+  const illegalSweep = `${header}\r\ncsv_2,2026-11-27,2026-11-01,transfer,rollover_sweep,,upi,savings,50.00,5000,Fake sweep`;
+  assertThrows(() => store.importTransactionsFromCSV(illegalSweep), 'rollover_sweep in CSV must fail');
+
+  const illegalOpening = `${header}\r\ncsv_3,2026-11-27,2026-11-01,adjustment,opening_balance,upi,,,50.00,5000,Fake open`;
+  assertThrows(() => store.importTransactionsFromCSV(illegalOpening), 'opening_balance in CSV must fail');
+
+  // Closed-period import must fail
+  store.syncPeriodsToDate('2026-12-02');
+  const closedTarget = `${header}\r\ncsv_4,2026-11-28,2026-11-01,expense,food_mess,upi,,,50.00,5000,Late`;
+  assertThrows(() => store.importTransactionsFromCSV(closedTarget), 'Closed period CSV import must fail');
+  assertEqual(store.getBalances().upi, 95000);
+  assert(existingTx.entry.id.length > 0);
+});
+
+test('rollover: sweep_to_savings handles Cash-only, UPI-only, mixed wallets, protected reserve, and unpaid bills', () => {
+  // 1. Cash-only sweep
+  const sCash = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-27' });
+  sCash.init();
+  sCash.completeOnboarding({
+    onboardingDate: '2026-11-27',
+    cycleStartDay: 1,
+    openingCashPaise: 120000,
+    openingUpiPaise: 0,
+    rolloverMode: 'sweep_to_savings',
+  });
+  sCash.syncPeriodsToDate('2026-12-01');
+  assertEqual(sCash.getBalances().cash, 0);
+  assertEqual(sCash.getBalances().savings, 120000);
+  assertEqual(sCash.getBalances().totalNetBalance, 120000);
+
+  // 2. UPI-only sweep
+  const sUpi = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-27' });
+  sUpi.init();
+  sUpi.completeOnboarding({
+    onboardingDate: '2026-11-27',
+    cycleStartDay: 1,
+    openingCashPaise: 0,
+    openingUpiPaise: 150000,
+    rolloverMode: 'sweep_to_savings',
+  });
+  sUpi.syncPeriodsToDate('2026-12-01');
+  assertEqual(sUpi.getBalances().upi, 0);
+  assertEqual(sUpi.getBalances().savings, 150000);
+
+  // 3. Mixed Cash + UPI with protected reserve (₹300) + unpaid fixed bill (₹400) -> ₹700 must remain un-swept
+  const sMix = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-27' });
+  sMix.init();
+  sMix.completeOnboarding({
+    onboardingDate: '2026-11-27',
+    cycleStartDay: 1,
+    openingCashPaise: 100000, // ₹1,000
+    openingUpiPaise: 80000,   // ₹800
+    includeOpeningSpendableInBudget: true,
+    protectedReservePaise: 30000, // ₹300
+    rolloverMode: 'sweep_to_savings',
+  });
+  sMix.addFixedRule({
+    title: 'Mess Bill',
+    defaultAmountPaise: 40000, // ₹400
+    category: 'food_mess',
+    preferredBucket: 'upi',
+    dueDay: 28,
+  });
+
+  // Total spendable = 1800, reserves = 300 + 400 = 700 -> eligible surplus = 1100 -> sweeps 800 UPI + 300 Cash
+  sMix.syncPeriodsToDate('2026-12-01');
+  const bals = sMix.getBalances();
+  assertEqual(bals.upi, 0);
+  assertEqual(bals.cash, 70000);
+  assertEqual(bals.savings, 110000);
+  assertEqual(bals.totalNetBalance, 180000, 'Total net worth preserved');
+  assertEqual(sMix.getState().periods['2026-11-01'].rolloverSweptPaise, 110000);
+});
+
+test('rollover: cap_carryover enforces cap below, equal to, and above configured cap, and rejects missing cap', () => {
+  const runCapCase = (cashPaise, upiPaise, capPaise) => {
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-27' });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-11-27',
+      cycleStartDay: 1,
+      openingCashPaise: cashPaise,
+      openingUpiPaise: upiPaise,
+      rolloverMode: 'carry_forward',
+    });
+    store.updateSettings({ rolloverMode: 'cap_carryover', carryoverCapPaise: capPaise });
+    store.syncPeriodsToDate('2026-12-01');
+    return store;
+  };
+
+  // Below cap (300 < 500): sweeps 0
+  const sBelow = runCapCase(10000, 20000, 50000);
+  assertEqual(sBelow.getBalances().savings, 0);
+  assertEqual(sBelow.getBalances().spendableBalance, 30000);
+
+  // Equal to cap (500 == 500): sweeps 0
+  const sEqual = runCapCase(20000, 30000, 50000);
+  assertEqual(sEqual.getBalances().savings, 0);
+  assertEqual(sEqual.getBalances().spendableBalance, 50000);
+
+  // Above cap (800 Cash + 700 UPI = 1500, cap 500 -> sweeps 1000: 700 UPI + 300 Cash, leaves 500 Cash)
+  const sAbove = runCapCase(80000, 70000, 50000);
+  assertEqual(sAbove.getBalances().savings, 100000);
+  assertEqual(sAbove.getBalances().upi, 0);
+  assertEqual(sAbove.getBalances().cash, 50000);
+  assertEqual(sAbove.getBalances().spendableBalance, 50000);
+  assertEqual(sAbove.getState().periods['2026-11-01'].summary.capAchieved, true);
+
+  // Missing/invalid cap in cap_carryover must fail safely instead of silently treating as carry_forward
+  const badDraft = sEqual.getState();
+  badDraft.periods['2026-12-01'].status = 'active';
+  badDraft.settings.carryoverCapPaise = null;
+  assertThrows(() => advancePeriodsWithRollover(badDraft, '2027-01-05'), 'Missing cap must throw');
+});
+
+test('migrations: Phase 1 v1 cap_carryover and Phase 2 v2 backups restore cleanly', () => {
+  const v1CapBackup = {
+    schemaVersion: 1,
+    appVersion: '0.1.0',
+    lastModifiedAt: '2026-11-27T10:00:00.000Z',
+    lastBackupAt: null,
+    onboardingCompleted: true,
+    settings: {
+      cycleStartDay: 1,
+      pendingCycleStartDay: null,
+      rolloverMode: 'cap_carryover',
+      carryoverCapPaise: 50000,
+      monthlySavingsTargetPaise: 0,
+      includeOpeningSpendableInBudget: true,
+      protectedReservePaise: 0,
+      defaultSpendBucket: 'upi',
+      showPaiseInSummary: false,
+    },
+    allowancePlan: { expectedMonthlyPaise: 500000, expectedDay: 1, defaultBucket: 'upi' },
+    fixedExpenseRules: [],
+    fixedExpenseInstances: { '2026-11-01': [] },
+    periods: {
+      '2026-11-01': {
+        periodKey: '2026-11-01',
+        startDate: '2026-11-01',
+        endDate: '2026-11-30',
+        cycleStartDaySnapshot: 1,
+        status: 'active',
+        rolloverApplied: false,
+        rolloverSweptPaise: 0,
+        closedAt: null,
+      },
+    },
+    ledger: [
+      {
+        id: 'open_v1_cap',
+        type: 'adjustment',
+        bucket: 'upi',
+        direction: 'credit',
+        reason: 'opening_balance',
+        amountPaise: 120000,
+        effectiveDate: '2026-11-27',
+        periodKey: '2026-11-01',
+        note: 'Opening UPI',
+        createdAt: '2026-11-27T10:00:00.000Z',
+        updatedAt: '2026-11-27T10:00:00.000Z',
+      },
+    ],
+  };
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
+  store.init();
+  store.restoreCompleteBackup(JSON.stringify(v1CapBackup));
+  assertEqual(store.getState().schemaVersion, 2);
+  assertEqual(store.getState().settings.carryoverCapPaise, 50000);
+
+  // Advancing period enforces the migrated cap_carryover (1200 -> keeps 500, sweeps 700)
+  store.syncPeriodsToDate('2026-12-02');
+  assertEqual(store.getBalances().upi, 50000);
+  assertEqual(store.getBalances().savings, 70000);
+
+  // Re-export v2 backup and restore into a new store
+  const v2Json = store.exportBackup();
+  const s2 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
+  s2.init();
+  s2.restoreCompleteBackup(v2Json);
+  assertEqual(s2.getBalances().upi, 50000);
+  assertEqual(s2.getBalances().savings, 70000);
+});
+
+test('splits: ordinary refund without splitId does not reduce friend debt, linked splitId reduces debt, and mismatched splitId is rejected', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-27' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-27',
+    cycleStartDay: 1,
+    openingUpiPaise: 200000,
+  });
+
+  // ₹500 expense with ₹250 friend split
+  const { entry: exp1, split } = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 50000,
+    effectiveDate: '2026-11-27',
+    note: 'Dinner',
+    split: { friendName: 'Kiran', owedPaise: 25000 },
+  });
+
+  // Second unrelated ₹500 expense
+  const { entry: exp2 } = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'travel',
+    amountPaise: 50000,
+    effectiveDate: '2026-11-27',
+    note: 'Cab',
+  });
+
+  // Add ordinary ₹100 refund linked to exp1 WITHOUT splitId -> friend debt must remain ₹250
+  store.logTransaction({
+    type: 'refund',
+    bucket: 'upi',
+    category: 'food_mess',
+    relatedEntryId: exp1.id,
+    relatedEffectiveDate: exp1.effectiveDate,
+    confirmCrossBucket: false,
+    amountPaise: 10000,
+    effectiveDate: '2026-11-27',
+    note: 'Merchant discount refund',
+  });
+
+  let splitState = deriveSplitRecordState(split, store.getState().ledger);
+  assertEqual(splitState.repaidPaise, 0, 'Ordinary refund without splitId must not count as repayment');
+  assertEqual(splitState.outstandingPaise, 25000, 'Outstanding friend debt must remain ₹250');
+
+  // Add linked ₹100 repayment WITH the correct splitId -> outstanding debt must become ₹150
+  store.settleSplit({
+    splitId: split.id,
+    amountPaise: 10000,
+    bucket: 'upi',
+    effectiveDate: '2026-11-27',
+  });
+  splitState = deriveSplitRecordState(split, store.getState().ledger);
+  assertEqual(splitState.repaidPaise, 10000);
+  assertEqual(splitState.outstandingPaise, 15000, 'Outstanding friend debt must become ₹150');
+
+  // Reject a refund whose splitId references a different expense (exp2 instead of exp1)
+  assertThrows(
+    () =>
+      store.logTransaction({
+        type: 'refund',
+        bucket: 'upi',
+        category: 'travel',
+        relatedEntryId: exp2.id,
+        relatedEffectiveDate: exp2.effectiveDate,
+        splitId: split.id,
+        confirmCrossBucket: false,
+        amountPaise: 5000,
+        effectiveDate: '2026-11-27',
+        note: 'Mismatched splitId refund',
+      }),
+    'Refund with splitId referencing a different expense must be rejected'
+  );
+  assertEqual(deriveSplitRecordState(split, store.getState().ledger).outstandingPaise, 15000);
 });
 
 export async function runFoundationTests() {

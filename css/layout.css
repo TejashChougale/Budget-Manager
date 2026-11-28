@@ -78,11 +78,11 @@
   bottom: max(0.65rem, env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
-  width: calc(100% - 1.5rem);
-  max-width: 26rem;
+  width: calc(100% - 1.25rem);
+  max-width: 28rem;
   z-index: 30;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   padding: 0.25rem;
   border-radius: var(--radius-pill);
   background: var(--color-glass-strong);
@@ -125,6 +125,10 @@
     grid-template-columns: 1.15fr 0.85fr;
     align-items: start;
     gap: var(--space-5);
+  }
+
+  .dashboard-grid > .notice-banner {
+    grid-column: 1 / -1;
   }
 
   .toast-region {

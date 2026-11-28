@@ -13,7 +13,6 @@ import { createIcon } from '../icons.js';
  * }} opts
  */
 export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilterChange }) {
-  const state = store.getState();
   const today = store.getToday();
   const filters = filterState ?? { typeFilter: 'all', bucketFilter: 'all', query: '' };
   let confirmDeleteId = null;
@@ -66,8 +65,8 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
         const isConfirming = confirmDeleteId === entry.id;
 
         const actionsEl = el('div', { className: 'tx-actions' });
-        if (permissions.editable) {
-          if (isConfirming) {
+        if (permissions.editable || permissions.deletable) {
+          if (isConfirming && permissions.deletable) {
             actionsEl.append(
               el(
                 'button',
@@ -100,36 +99,54 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
               )
             );
           } else {
-            actionsEl.append(
-              el(
-                'button',
-                {
-                  type: 'button',
-                  className: 'icon-btn',
-                  'aria-label': `Edit ${info.title}`,
-                  title: 'Edit transaction',
-                  onClick: () => onOpenEntryModal({ editingEntry: entry }),
-                },
-                createIcon('edit', 15)
-              ),
-              el(
-                'button',
-                {
-                  type: 'button',
-                  className: 'icon-btn icon-btn--danger',
-                  'aria-label': `Delete ${info.title}`,
-                  title: 'Delete transaction',
-                  onClick: () => {
-                    confirmDeleteId = entry.id;
-                    renderGroups();
+            if (permissions.editable) {
+              actionsEl.appendChild(
+                el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'icon-btn',
+                    'aria-label': `Edit ${info.title}`,
+                    title: 'Edit transaction',
+                    onClick: () => onOpenEntryModal({ editingEntry: entry }),
                   },
-                },
-                createIcon('trash', 15)
-              )
-            );
+                  createIcon('edit', 15)
+                )
+              );
+            }
+            if (permissions.deletable) {
+              actionsEl.appendChild(
+                el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'icon-btn icon-btn--danger',
+                    'aria-label': `Delete ${info.title}`,
+                    title: 'Delete transaction',
+                    onClick: () => {
+                      confirmDeleteId = entry.id;
+                      renderGroups();
+                    },
+                  },
+                  createIcon('trash', 15)
+                )
+              );
+            } else {
+              actionsEl.appendChild(
+                el(
+                  'span',
+                  {
+                    className: 'lock-tag',
+                    title: permissions.lockReason || 'Linked repayments exist',
+                    'aria-label': permissions.lockReason || 'Delete locked',
+                  },
+                  createIcon('lock', 14)
+                )
+              );
+            }
           }
         } else {
-          actionsEl.append(
+          actionsEl.appendChild(
             el(
               'span',
               {
@@ -170,12 +187,12 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     }
   }
 
-  // Filter Bar
   const typeTabs = [
     ['all', 'All'],
     ['income', 'Income'],
     ['expense', 'Expenses'],
     ['transfer', 'Transfers'],
+    ['refund', 'Repayments'],
   ];
 
   const pillsRow = el('div', { className: 'filter-pills', role: 'group', 'aria-label': 'Filter by transaction type' });

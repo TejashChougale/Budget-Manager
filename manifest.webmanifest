@@ -3,8 +3,17 @@
   "short_name": "BudgetMgr",
   "description": "Offline-first student pocket-money tracker for Indian college students.",
   "start_url": "./index.html",
+  "scope": "./",
   "display": "standalone",
-  "background_color": "#f8fafc",
+  "orientation": "portrait-primary",
+  "background_color": "#f4f7fb",
   "theme_color": "#0f766e",
-  "icons": []
+  "icons": [
+    {
+      "src": "./assets/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
 }

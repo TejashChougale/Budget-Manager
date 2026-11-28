@@ -1,11 +1,18 @@
-import { formatPaiseINR } from '../../domain/money.js';
+import { QUICK_EXPENSE_SHORTCUTS } from '../../domain/constants.js';
+import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
 import { selectDashboardViewModel } from '../../state/selectors.js';
-import { el } from '../dom.js';
-import { describeLedgerEntry, formatCivilDateHuman } from '../formatters.js';
+import { el, showToast } from '../dom.js';
+import { CATEGORY_LABELS, describeLedgerEntry, formatCivilDateHuman } from '../formatters.js';
 import { createIcon } from '../icons.js';
 
+const PACE_TEXT = Object.freeze({
+  green: 'On track · Comfortably within daily limit',
+  yellow: 'Careful · Approaching today’s limit',
+  red: 'Over limit · Slow down today',
+});
+
 /**
- * Renders the Dashboard view from live store selectors.
+ * Renders the student-focused Dashboard view strictly from ledger-derived selectors.
  * @param {object} store
  * @param {{
  *   onOpenEntryModal: (opts: object) => void,
@@ -22,6 +29,49 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
 
   const container = el('div', { className: 'dashboard-grid' });
 
+  // Previous-Period Rollover Summary banner (shown after an automatic rollover)
+  if (vm.previousPeriodSummary) {
+    const sum = vm.previousPeriodSummary;
+    const rolloverNote =
+      sum.sweptToSavingsPaise > 0
+        ? `Moved ${fmtExact(sum.sweptToSavingsPaise)} leftover to Savings.`
+        : `Carried ${fmtExact(sum.carriedForwardPaise)} leftover forward.`;
+
+    const summaryBanner = el(
+      'div',
+      { className: 'glass-card notice-banner notice-banner--info', role: 'status' },
+      createIcon('check', 18),
+      el(
+        'div',
+        { className: 'notice-banner__body notice-banner__body--row' },
+        el(
+          'div',
+          {},
+          el(
+            'strong',
+            {},
+            `Previous Period Summary (${formatCivilDateHuman(sum.startDate)} – ${formatCivilDateHuman(sum.endDate)})`
+          ),
+          el(
+            'p',
+            {},
+            `Spent ${fmt(sum.variableExpensePaise + sum.fixedExpensePaise)} · ${rolloverNote}${sum.carriedUnpaidBillsPaise > 0 ? ` · ${fmt(sum.carriedUnpaidBillsPaise)} unpaid bills carried` : ''}`
+          )
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn--xs btn--ghost',
+            onClick: () => store.dismissRolloverSummary(sum.periodKey),
+          },
+          'Dismiss'
+        )
+      )
+    );
+    container.appendChild(summaryBanner);
+  }
+
   // Negative balance warnings (non-blocking)
   if (vm.warnings.length > 0) {
     const warnCard = el(
@@ -37,19 +87,26 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
     container.appendChild(warnCard);
   }
 
-  // Hero Safe-to-Spend Today card
+  // Hero Safe-to-Spend Today + Daily Pace Indicator
   const s2s = vm.safeToSpend;
   let heroMeta = `${s2s.daysRemaining} ${s2s.daysRemaining === 1 ? 'day' : 'days'} left in period · Daily cap ${fmt(s2s.dailyCapTodayPaise)}`;
   let statusBadge = null;
 
   if (s2s.deficitPaise > 0) {
     statusBadge = el('span', { className: 'pill pill--danger' }, `Reserve shortfall ${fmt(s2s.deficitPaise)}`);
-    heroMeta = `Available Cash + UPI is below your reserved buffer or savings target.`;
+    heroMeta = `Available Cash + UPI is below your unpaid bills, savings target, or reserve.`;
   } else if (s2s.overspentTodayPaise > 0) {
     statusBadge = el('span', { className: 'pill pill--danger' }, `Overspent today by ${fmt(s2s.overspentTodayPaise)}`);
   } else if (s2s.spentTodayPaise > 0) {
     statusBadge = el('span', { className: 'pill pill--neutral' }, `Spent today ${fmt(s2s.spentTodayPaise)}`);
   }
+
+  const pacePill = el(
+    'span',
+    { className: `pace-pill pace-pill--${s2s.paceStatus}` },
+    el('span', { className: `pace-dot pace-dot--${s2s.paceStatus}`, 'aria-hidden': 'true' }),
+    PACE_TEXT[s2s.paceStatus]
+  );
 
   const periodRangeText = vm.activePeriod
     ? `${formatCivilDateHuman(vm.activePeriod.startDate)} – ${formatCivilDateHuman(vm.activePeriod.endDate)}`
@@ -70,6 +127,7 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
       el('div', { className: 'hero-card__amount tabular' }, fmt(s2s.safeToSpendTodayPaise)),
       statusBadge
     ),
+    el('div', { className: 'hero-card__pace' }, pacePill),
     el('p', { className: 'hero-card__meta' }, heroMeta),
     el(
       'div',
@@ -80,6 +138,14 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
         el('span', { className: 'stat-inline__label' }, 'Total Available (Cash + UPI)'),
         el('strong', { className: 'tabular' }, fmtExact(vm.balances.spendableBalance))
       ),
+      s2s.unpaidFixedPaise > 0
+        ? el(
+            'div',
+            { className: 'stat-inline' },
+            el('span', { className: 'stat-inline__label' }, 'Reserved for Fixed Bills'),
+            el('span', { className: 'tabular text-muted' }, fmt(s2s.unpaidFixedPaise))
+          )
+        : null,
       vm.protectedReservePaise > 0
         ? el(
             'div',
@@ -88,6 +154,107 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
             el('span', { className: 'tabular text-muted' }, fmt(vm.protectedReservePaise))
           )
         : null
+    )
+  );
+
+  // Student Quick-Add Expense Bar (1-2 taps on mobile)
+  let quickCategory = QUICK_EXPENSE_SHORTCUTS[0].category;
+  let quickBucket = state.settings.defaultSpendBucket;
+  const quickErr = el('div', { className: 'form-error', role: 'alert', hidden: true });
+  const quickAmountInput = el('input', {
+    id: 'quick-expense-amount',
+    type: 'text',
+    inputMode: 'decimal',
+    placeholder: 'Amount ₹',
+    'aria-label': 'Quick expense amount in rupees',
+  });
+
+  const shortcutBtns = [];
+  const shortcutsRow = el('div', {
+    className: 'quick-shortcuts',
+    role: 'group',
+    'aria-label': 'Expense category shortcuts',
+  });
+  for (const item of QUICK_EXPENSE_SHORTCUTS) {
+    const btn = el(
+      'button',
+      {
+        type: 'button',
+        className: `filter-pill ${quickCategory === item.category ? 'filter-pill--active' : ''}`,
+        onClick: () => {
+          quickCategory = item.category;
+          for (const b of shortcutBtns) {
+            b.classList.toggle('filter-pill--active', b.dataset.cat === quickCategory);
+          }
+        },
+      },
+      item.label
+    );
+    btn.dataset.cat = item.category;
+    shortcutBtns.push(btn);
+    shortcutsRow.appendChild(btn);
+  }
+
+  const bucketBtns = {};
+  const bucketToggle = el('div', { className: 'quick-bucket-toggle', role: 'group', 'aria-label': 'Payment mode' });
+  for (const b of ['upi', 'cash']) {
+    const btn = el(
+      'button',
+      {
+        type: 'button',
+        className: `quick-bucket-btn ${quickBucket === b ? 'quick-bucket-btn--active' : ''}`,
+        onClick: () => {
+          quickBucket = b;
+          bucketBtns.upi.classList.toggle('quick-bucket-btn--active', quickBucket === 'upi');
+          bucketBtns.cash.classList.toggle('quick-bucket-btn--active', quickBucket === 'cash');
+        },
+      },
+      b === 'upi' ? 'UPI' : 'Cash'
+    );
+    bucketBtns[b] = btn;
+    bucketToggle.appendChild(btn);
+  }
+
+  const quickAddCard = el(
+    'form',
+    {
+      className: 'glass-card quick-add-card',
+      noValidate: true,
+      onSubmit: (e) => {
+        e.preventDefault();
+        quickErr.hidden = true;
+        try {
+          const amountPaise = parseINRToPaise(quickAmountInput.value, { allowZero: false });
+          const label = QUICK_EXPENSE_SHORTCUTS.find((s) => s.category === quickCategory)?.label || '';
+          store.logTransaction({
+            type: 'expense',
+            bucket: quickBucket,
+            category: quickCategory,
+            amountPaise,
+            effectiveDate: today,
+            periodKey: vm.activePeriod.periodKey,
+            note: label,
+          });
+          showToast(`Logged ${formatPaiseINR(amountPaise)} (${label}).`, 'success');
+        } catch (err) {
+          quickErr.textContent = err.message || 'Enter a valid amount.';
+          quickErr.hidden = false;
+        }
+      },
+    },
+    el(
+      'div',
+      { className: 'card-head card-head--compact' },
+      el('h2', { className: 'card-title' }, 'Quick Expense'),
+      bucketToggle
+    ),
+    quickErr,
+    shortcutsRow,
+    el(
+      'div',
+      { className: 'quick-add-row' },
+      quickAmountInput,
+      el('button', { type: 'submit', className: 'btn btn--primary' }, 'Add Expense')
     )
   );
 
@@ -144,31 +311,19 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
     el(
       'div',
       { className: 'glass-card wallet-card' },
-      el(
-        'div',
-        { className: 'wallet-card__head' },
-        el('span', { className: 'wallet-badge wallet-badge--cash' }, createIcon('cash', 16), 'Cash')
-      ),
+      el('div', { className: 'wallet-card__head' }, el('span', { className: 'wallet-badge wallet-badge--cash' }, createIcon('cash', 16), 'Cash')),
       el('div', { className: `wallet-card__amount tabular ${vm.balances.cash < 0 ? 'text-danger' : ''}` }, fmtExact(vm.balances.cash))
     ),
     el(
       'div',
       { className: 'glass-card wallet-card' },
-      el(
-        'div',
-        { className: 'wallet-card__head' },
-        el('span', { className: 'wallet-badge wallet-badge--upi' }, createIcon('upi', 16), 'UPI')
-      ),
+      el('div', { className: 'wallet-card__head' }, el('span', { className: 'wallet-badge wallet-badge--upi' }, createIcon('upi', 16), 'UPI')),
       el('div', { className: `wallet-card__amount tabular ${vm.balances.upi < 0 ? 'text-danger' : ''}` }, fmtExact(vm.balances.upi))
     ),
     el(
       'div',
       { className: 'glass-card wallet-card' },
-      el(
-        'div',
-        { className: 'wallet-card__head' },
-        el('span', { className: 'wallet-badge wallet-badge--savings' }, createIcon('savings', 16), 'Savings')
-      ),
+      el('div', { className: 'wallet-card__head' }, el('span', { className: 'wallet-badge wallet-badge--savings' }, createIcon('savings', 16), 'Savings')),
       el('div', { className: 'wallet-card__amount tabular' }, fmtExact(vm.balances.savings))
     )
   );
@@ -187,7 +342,18 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
   const overviewCard = el(
     'section',
     { className: 'glass-card summary-card' },
-    el('h2', { className: 'card-title' }, 'This Period'),
+    el(
+      'div',
+      { className: 'card-head' },
+      el('h2', { className: 'card-title' }, 'This Period'),
+      el(
+        'button',
+        { type: 'button', className: 'link-btn', onClick: () => onNavigate('bills') },
+        vm.fixedBills.unpaidCount > 0 || vm.splitSummary.totalOutstandingPaise > 0
+          ? `${vm.fixedBills.unpaidCount} Bills · ${fmt(vm.splitSummary.totalOutstandingPaise)} Owed`
+          : 'Bills & Splits'
+      )
+    ),
     el(
       'div',
       { className: 'summary-metrics' },
@@ -203,7 +369,7 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
         { className: 'metric-box' },
         el('span', { className: 'metric-box__label' }, 'Spent This Month'),
         el('strong', { className: 'metric-box__val tabular' }, fmt(vm.totalSpentThisMonthPaise)),
-        el('span', { className: 'metric-box__sub' }, 'Excludes transfers & opening')
+        el('span', { className: 'metric-box__sub' }, 'Net of refunds')
       ),
       el(
         'div',
@@ -225,6 +391,45 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
     )
   );
 
+  // Category-Wise Spending Progress Bars
+  const catCard = el(
+    'section',
+    { className: 'glass-card' },
+    el(
+      'div',
+      { className: 'card-head' },
+      el('h2', { className: 'card-title' }, 'Category Breakdown'),
+      el('span', { className: 'field-hint tabular' }, fmt(vm.categoryBreakdown.totalNetSpentPaise))
+    )
+  );
+  if (vm.categoryBreakdown.categories.length === 0) {
+    catCard.appendChild(
+      el('p', { className: 'empty-hint' }, 'Category bars appear once you log expenses in this period.')
+    );
+  } else {
+    const barsList = el('div', { className: 'category-bars' });
+    for (const item of vm.categoryBreakdown.categories.slice(0, 6)) {
+      const pct = Math.max(4, Math.min(100, item.percent));
+      const fill = el('div', { className: 'category-bar__fill' });
+      fill.style.width = `${pct}%`;
+
+      barsList.appendChild(
+        el(
+          'div',
+          { className: 'category-bar' },
+          el(
+            'div',
+            { className: 'category-bar__meta' },
+            el('span', { className: 'category-bar__name' }, CATEGORY_LABELS[item.category] || item.category),
+            el('span', { className: 'category-bar__val tabular' }, `${fmt(item.amountPaise)} (${item.percent}%)`)
+          ),
+          el('div', { className: 'category-bar__track', role: 'progressbar', 'aria-valuenow': String(item.percent), 'aria-valuemin': '0', 'aria-valuemax': '100' }, fill)
+        )
+      );
+    }
+    catCard.appendChild(barsList);
+  }
+
   // Recent Transactions Card
   const recentList = el('div', { className: 'tx-list' });
   if (vm.recentTransactions.length === 0) {
@@ -232,7 +437,7 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
       el(
         'p',
         { className: 'empty-hint' },
-        'No transactions recorded yet. Use Add Income, Add Expense, or Transfer above.'
+        'No transactions recorded yet. Use Quick Expense or the buttons above.'
       )
     );
   } else {
@@ -278,21 +483,13 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
       'div',
       { className: 'card-head' },
       el('h2', { className: 'card-title' }, 'Recent Transactions'),
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'link-btn',
-          onClick: () => onNavigate('history'),
-        },
-        'View all'
-      )
+      el('button', { type: 'button', className: 'link-btn', onClick: () => onNavigate('history') }, 'View all')
     ),
     recentList
   );
 
-  const leftCol = el('div', { className: 'dashboard-col' }, heroCard, quickActions, walletsRow);
-  const rightCol = el('div', { className: 'dashboard-col' }, overviewCard, recentCard);
+  const leftCol = el('div', { className: 'dashboard-col' }, heroCard, quickAddCard, quickActions, walletsRow);
+  const rightCol = el('div', { className: 'dashboard-col' }, overviewCard, catCard, recentCard);
   container.append(leftCol, rightCol);
   return container;
 }

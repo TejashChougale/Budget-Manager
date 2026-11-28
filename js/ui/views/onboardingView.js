@@ -92,6 +92,13 @@ export function renderOnboardingView(store) {
     el('option', { value: 'custom' }, 'Protect a custom buffer amount')
   );
 
+  const rolloverSelect = el(
+    'select',
+    { id: 'ob-rollover-mode' },
+    el('option', { value: 'carry_forward', selected: true }, 'Carry leftover Cash & UPI into next period'),
+    el('option', { value: 'sweep_to_savings' }, 'Auto-move eligible leftover Cash & UPI to Savings')
+  );
+
   const form = el(
     'form',
     {
@@ -137,6 +144,7 @@ export function renderOnboardingView(store) {
             protectedReservePaise,
             expectedMonthlyAllowancePaise,
             monthlySavingsTargetPaise,
+            rolloverMode: rolloverSelect.value,
             defaultSpendBucket: 'upi',
           });
 
@@ -170,7 +178,7 @@ export function renderOnboardingView(store) {
         { className: 'field' },
         el('label', { for: 'ob-allowance' }, 'Monthly Allowance (₹)'),
         allowanceInput,
-        el('span', { className: 'field-hint' }, 'Your expected pocket money per cycle (informational target).')
+        el('span', { className: 'field-hint' }, 'Your expected pocket money per cycle.')
       ),
       el(
         'div',
@@ -179,24 +187,9 @@ export function renderOnboardingView(store) {
         cycleSelect,
         periodPreviewEl
       ),
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { for: 'ob-cash' }, 'Opening Cash Balance (₹)'),
-        cashInput
-      ),
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { for: 'ob-upi' }, 'Opening UPI Balance (₹)'),
-        upiInput
-      ),
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { for: 'ob-savings' }, 'Opening Savings Balance (₹, optional)'),
-        savingsInput
-      ),
+      el('div', { className: 'field' }, el('label', { for: 'ob-cash' }, 'Opening Cash Balance (₹)'), cashInput),
+      el('div', { className: 'field' }, el('label', { for: 'ob-upi' }, 'Opening UPI Balance (₹)'), upiInput),
+      el('div', { className: 'field' }, el('label', { for: 'ob-savings' }, 'Opening Savings Balance (₹, optional)'), savingsInput),
       el(
         'div',
         { className: 'field' },
@@ -205,13 +198,9 @@ export function renderOnboardingView(store) {
         el('span', { className: 'field-hint' }, 'Reserved from Safe-to-Spend until transferred to Savings.')
       )
     ),
-    el(
-      'div',
-      { className: 'field' },
-      el('label', { for: 'ob-reserve-mode' }, 'Opening Cash & UPI Budget Rule'),
-      reserveSelect
-    ),
+    el('div', { className: 'field' }, el('label', { for: 'ob-reserve-mode' }, 'Opening Cash & UPI Budget Rule'), reserveSelect),
     customReserveWrap,
+    el('div', { className: 'field' }, el('label', { for: 'ob-rollover-mode' }, 'Month-End Rollover Rule'), rolloverSelect),
     el(
       'div',
       { className: 'form-actions' },
