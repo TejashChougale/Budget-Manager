@@ -412,11 +412,14 @@ export function previewBackupJSON(rawJson, { today } = {}) {
 
   return {
     sourceSchemaVersion,
-    migratedFromV1: sourceSchemaVersion !== validatedState.schemaVersion,
+    migratedFromV1: sourceSchemaVersion === 1,
+    migratedFromOlder: sourceSchemaVersion !== validatedState.schemaVersion,
     entryCount: validatedState.ledger.length,
     periodCount: Object.keys(validatedState.periods).length,
     fixedRuleCount: validatedState.fixedExpenseRules.length,
     splitCount: validatedState.splitRecords.length,
+    goalCount: (validatedState.savingsGoals || []).length,
+    shortcutCount: (validatedState.quickSpendShortcuts || []).length,
     balances,
     validatedState,
   };

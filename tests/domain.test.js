@@ -1,4 +1,9 @@
 import {
+  computeHistoricalDailyCapForDate,
+  computeMonthlySummary,
+  computeStreaks,
+} from '../js/domain/analytics.js';
+import {
   assertSavingsNonNegativeChronological,
   computeBucketBalances,
   computePeriodCashflow,
@@ -11,10 +16,13 @@ import {
   diffDays,
   formatCivilDate,
   getTodayLocal,
+  getWeekdayIndex,
   isValidCivilDate,
   parseCivilDate,
 } from '../js/domain/dates.js';
 import { computeUnpaidFixedTotal, deriveFixedInstanceState } from '../js/domain/fixedExpenses.js';
+import { SCHEMA_VERSION } from '../js/domain/constants.js';
+import { computeGoalProgress } from '../js/domain/goals.js';
 import {
   addPaise,
   floorDividePaise,
@@ -36,6 +44,7 @@ import { validateStateInvariants } from '../js/domain/validation.js';
 import { selectCategoryBreakdown, selectDashboardViewModel } from '../js/state/selectors.js';
 import { createStore } from '../js/state/store.js';
 import { parseAndValidateCSVImport, parseRFC4180CSV, previewBackupJSON } from '../js/storage/backup.js';
+import { migrateState } from '../js/storage/migrations.js';
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
 import { mountApp } from '../js/app.js';
 
@@ -402,7 +411,7 @@ test('backup: v1 JSON migration, CSV export, backup preview, and corrupted impor
 
   store.restoreCompleteBackup(JSON.stringify(v1Backup));
   assertEqual(store.getBalances().upi, 300000);
-  assertEqual(store.getState().schemaVersion, 2);
+  assertEqual(store.getState().schemaVersion, SCHEMA_VERSION);
 
   // Corrupted or negative-savings import must reject without overwriting existing state
   assertThrows(() => store.restoreCompleteBackup('{broken json'));
@@ -477,10 +486,10 @@ test('e2e ui: onboarding -> quick-add expense -> pace & category bars -> bills &
 
     assertEqual(store.getBalances().upi, 160000);
 
-    // 4. Bills & Splits view: Settle Up Rahul ₹200 -> Add fixed bill ₹299 -> Pay it
+    // 4. Bills & Splits view: Settle Rahul ₹200 -> Add fixed bill ₹300
     app.navigate('bills');
     assert(document.body.textContent.includes('Rahul'));
-    Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Settle Up').click();
+    Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Partial').click();
     document.querySelector('.bills-stack form[class="split-subcard"]')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     assertEqual(store.getBalances().upi, 180000);
 
@@ -752,7 +761,7 @@ test('migrations: Phase 1 v1 cap_carryover and Phase 2 v2 backups restore cleanl
   const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
   store.init();
   store.restoreCompleteBackup(JSON.stringify(v1CapBackup));
-  assertEqual(store.getState().schemaVersion, 2);
+  assertEqual(store.getState().schemaVersion, SCHEMA_VERSION);
   assertEqual(store.getState().settings.carryoverCapPaise, 50000);
 
   // Advancing period enforces the migrated cap_carryover (1200 -> keeps 500, sweeps 700)
@@ -845,6 +854,579 @@ test('splits: ordinary refund without splitId does not reduce friend debt, linke
     'Refund with splitId referencing a different expense must be rejected'
   );
   assertEqual(deriveSplitRecordState(split, store.getState().ledger).outstandingPaise, 15000);
+});
+
+// --- 14. Feature 1: One-Tap Frequent Spend Chips ---
+test('quickSpend: shortcut CRUD, one-tap UPI/Cash logging, validation, and duplicate-tap protection', () => {
+  let today = '2026-11-10';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 100000,
+  });
+
+  // Defaults present
+  assertEqual(store.getState().quickSpendShortcuts.length, 4);
+
+  // Reject invalid shortcut data
+  assertThrows(() => store.addQuickSpendShortcut({ name: '', amountPaise: 2000, category: 'chai_snacks' }));
+  assertThrows(() => store.addQuickSpendShortcut({ name: 'Zero', amountPaise: 0, category: 'chai_snacks' }));
+  assertThrows(() => store.addQuickSpendShortcut({ name: 'Bad', amountPaise: 1000, category: 'invalid_cat' }));
+
+  // Create, edit, reorder, delete
+  const created = store.addQuickSpendShortcut({ name: 'Metro', amountPaise: 3500, category: 'travel' });
+  assertEqual(store.getState().quickSpendShortcuts.length, 5);
+  store.updateQuickSpendShortcut(created.id, { name: 'Metro Pass', amountPaise: 4500 });
+  assertEqual(store.getState().quickSpendShortcuts[4].amountPaise, 4500);
+  store.moveQuickSpendShortcut(created.id, 'up');
+  assertEqual(store.getState().quickSpendShortcuts[3].id, created.id);
+
+  // One-tap UPI + Cash
+  const tap1 = store.logQuickSpendShortcut(created.id, 'upi', { nowMs: 10000 });
+  assertEqual(tap1.duplicateBlocked, false);
+  assertEqual(store.getBalances().upi, 95500);
+
+  // Rapid duplicate tap within cooldown is blocked
+  const dupTap = store.logQuickSpendShortcut(created.id, 'upi', { nowMs: 10400 });
+  assertEqual(dupTap.duplicateBlocked, true);
+  assertEqual(store.getBalances().upi, 95500);
+
+  // Different wallet tap or tap after cooldown succeeds
+  const cashTap = store.logQuickSpendShortcut('qs_chai', 'cash', { nowMs: 10500 });
+  assertEqual(cashTap.duplicateBlocked, false);
+  assertEqual(store.getBalances().cash, 48000);
+
+  store.deleteQuickSpendShortcut(created.id);
+  assertEqual(store.getState().quickSpendShortcuts.length, 4);
+});
+
+// --- 15. Feature 2: Friend Splits Wallet & Income Isolation ---
+test('splits: partial and full settlement update wallet & spendable balances without inflating income', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-12' });
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 20000,
+    openingUpiPaise: 100000,
+  });
+
+  const { split } = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 60000,
+    effectiveDate: '2026-11-10',
+    note: 'Team pizza',
+    split: { friendName: 'Riya', owedPaise: 30000 },
+  });
+
+  assertEqual(store.getBalances().upi, 40000);
+  store.settleSplit({ splitId: split.id, amountPaise: 10000, bucket: 'cash', effectiveDate: '2026-11-11' });
+  assertEqual(store.getBalances().cash, 30000);
+
+  // Full settle remaining ₹200
+  store.settleSplit({ splitId: split.id, amountPaise: 20000, bucket: 'upi', effectiveDate: '2026-11-12' });
+  assertEqual(store.getBalances().upi, 60000);
+  assertEqual(store.getBalances().spendableBalance, 90000);
+
+  // Repayments must NOT count as new income
+  const dash = selectDashboardViewModel(store.getState(), '2026-11-12');
+  assertEqual(dash.totalIncomeThisMonthPaise, 0);
+  assertEqual(dash.splitSummary.totalOutstandingPaise, 0);
+
+  // Prevent duplicate settlement
+  assertThrows(() =>
+    store.settleSplit({ splitId: split.id, amountPaise: 1000, bucket: 'upi', effectiveDate: '2026-11-12' })
+  );
+});
+
+// --- 16. Feature 3: No-Spend & Within-Budget Streaks ---
+test('streaks: tracks completed days, excludes today/transfers, honors refunds & period transitions, and seals past limits', () => {
+  let today = '2026-11-28';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.completeOnboarding({
+    onboardingDate: '2026-11-25',
+    cycleStartDay: 1,
+    openingUpiPaise: 60000, // ₹600 across 6 remaining days = ₹100/day cap on Nov 25
+  });
+
+  // Nov 25: ₹50 expense (within ₹100 cap, breaks no-spend)
+  // Nov 26: ₹0 spend + transfer to savings (excluded!) -> no-spend & within-budget
+  // Nov 27: ₹200 expense refunded ₹200 -> net ₹0 spend -> no-spend & within-budget
+  // Nov 28 (today): ₹500 expense (unfinished current day MUST NOT break yesterday's streak)
+  const { entry: nov27Exp } = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 20000,
+    effectiveDate: '2026-11-27',
+    note: 'Returned item',
+  });
+  store.logTransaction({
+    type: 'refund',
+    bucket: 'upi',
+    category: 'shopping',
+    relatedEntryId: nov27Exp.id,
+    relatedEffectiveDate: nov27Exp.effectiveDate,
+    confirmCrossBucket: false,
+    amountPaise: 20000,
+    effectiveDate: '2026-11-27',
+    note: 'Full refund',
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'chai_snacks',
+    amountPaise: 5000,
+    effectiveDate: '2026-11-25',
+    note: 'Chai',
+  });
+  store.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 10000,
+    effectiveDate: '2026-11-26',
+    note: 'Save on Nov 26',
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 25000,
+    effectiveDate: '2026-11-28',
+    note: 'Current day unfinished spend',
+  });
+
+  // Seal historical day snapshots cleanly and verify streaks through Nov 27
+  store.syncPeriodsToDate('2026-11-28');
+  let streaks = computeStreaks(store.getState(), '2026-11-28');
+  assertEqual(streaks.noSpendStreak, 2, 'Nov 26 + Nov 27 had ₹0 eligible net spend');
+  assertEqual(streaks.withinBudgetStreak, 3, 'Nov 25, 26, 27 stayed within daily cap');
+
+  // Changing reserve on Nov 28 must NOT break Nov 25..27 sealed snapshots
+  store.updateSettings({ protectedReservePaise: 25000 });
+  streaks = computeStreaks(store.getState(), '2026-11-28');
+  assertEqual(streaks.withinBudgetStreak, 3, 'Historical daily caps must not shrink retroactively');
+
+  // Advance across month/period rollover to Dec 2 without expenses -> Dec 1 counts too
+  today = '2026-12-02';
+  store.syncPeriodsToDate('2026-12-02');
+  const afterRolloverStreaks = computeStreaks(store.getState(), '2026-12-02');
+  assert(afterRolloverStreaks.noSpendStreak >= 3, 'Streak carries across period/month boundary cleanly');
+});
+
+// --- 17. Feature 4: Savings Goals Pots ---
+test('goals: create, edit, contribute, withdraw, leftover surplus move without wallet inflation', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-20' });
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 20000,
+    openingUpiPaise: 80000,
+    openingSavingsPaise: 50000,
+    protectedReservePaise: 20000,
+  });
+
+  // Reject invalid goal inputs
+  assertThrows(() => store.addSavingsGoal({ name: '', targetPaise: 10000 }));
+  assertThrows(() => store.addSavingsGoal({ name: 'Zero', targetPaise: 0 }));
+
+  const g1 = store.addSavingsGoal({ name: 'New Headphones', targetPaise: 100000, targetDate: '2026-12-31' });
+  store.updateSavingsGoal(g1.id, { name: 'Headphones Pro', targetPaise: 120000 });
+
+  const initialNet = store.getBalances().totalNetBalance; // ₹1,500
+  // Allocate ₹300 from existing unallocated savings -> zero change to wallet balances!
+  store.contributeToGoal({ goalId: g1.id, amountPaise: 30000, source: 'savings' });
+  assertEqual(store.getBalances().savings, 50000);
+  assertEqual(store.getBalances().totalNetBalance, initialNet);
+
+  // Over-allocating beyond unallocated ₹200 savings must reject
+  assertThrows(() => store.contributeToGoal({ goalId: g1.id, amountPaise: 30000, source: 'savings' }));
+
+  // Contribute ₹300 from UPI -> creates 'save' transfer and preserves net worth
+  store.contributeToGoal({ goalId: g1.id, amountPaise: 30000, source: 'upi' });
+  assertEqual(store.getBalances().upi, 50000);
+  assertEqual(store.getBalances().savings, 80000);
+  assertEqual(store.getBalances().totalNetBalance, initialNet);
+
+  const prog = computeGoalProgress(store.getState().savingsGoals[0]);
+  assertEqual(prog.percent, 50);
+  assertEqual(prog.remainingPaise, 60000);
+  assertEqual(prog.isCompleted, false);
+
+  // Withdraw ₹100 to Cash -> creates 'withdraw_savings' transfer
+  store.withdrawFromGoal({ goalId: g1.id, amountPaise: 10000, destination: 'cash' });
+  assertEqual(store.getBalances().cash, 30000);
+  assertEqual(store.getBalances().savings, 70000);
+
+  // Move eligible leftover surplus (UPI + Cash minus ₹200 reserve = ₹600) to goal
+  store.moveLeftoverToGoal({ goalId: g1.id, upiAmountPaise: 40000, cashAmountPaise: 20000 });
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 110000);
+  assertEqual(store.getBalances().totalNetBalance, initialNet, 'Leftover move must never inflate net worth');
+});
+
+// --- 18. Feature 5: Smart Monthly Summary Card ---
+test('monthlySummary: top category, 100% Cash/UPI split, weekday, fixed bills, refunds & empty month', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 100000,
+  });
+
+  const periodKey = '2026-11-01';
+  // Empty month check
+  const emptyMs = computeMonthlySummary(store.getState(), periodKey);
+  assertEqual(emptyMs.hasExpenses, false);
+  assertEqual(emptyMs.cashPercent, 0);
+  assertEqual(emptyMs.upiPercent, 0);
+
+  // Excluded transfer
+  store.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 50000,
+    effectiveDate: '2026-11-25',
+  });
+
+  // Fixed expense ₹300 UPI on Friday 2026-11-27
+  const rule = store.addFixedRule({
+    title: 'Wi-Fi',
+    defaultAmountPaise: 30000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 10,
+  });
+  store.payFixedBill({
+    instanceId: `fxi_${periodKey}_${rule.id}`,
+    amountPaise: 30000,
+    bucket: 'upi',
+    effectiveDate: '2026-11-27',
+  });
+
+  // Normal expense ₹200 Cash with ₹100 friend repayment on Saturday 2026-11-28 -> net ₹100 Cash
+  const { split } = store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'food_mess',
+    amountPaise: 20000,
+    effectiveDate: '2026-11-28',
+    split: { friendName: 'Amit', owedPaise: 10000 },
+  });
+  store.settleSplit({ splitId: split.id, amountPaise: 10000, bucket: 'upi', effectiveDate: '2026-11-29' });
+
+  assertEqual(getWeekdayIndex('2026-11-27'), 5, '2026-11-27 must be Friday');
+  const ms = computeMonthlySummary(store.getState(), periodKey);
+  assertEqual(ms.hasExpenses, true);
+  assertEqual(ms.totalSpentPaise, 40000);
+  assertEqual(ms.topCategory.category, 'utilities_recharge');
+  assertEqual(ms.cashSpentPaise, 10000);
+  assertEqual(ms.upiSpentPaise, 30000);
+  assertEqual(ms.cashPercent, 25);
+  assertEqual(ms.upiPercent, 75);
+  assertEqual(ms.cashPercent + ms.upiPercent, 100);
+  assertEqual(ms.highestWeekday.weekdayName, 'Friday');
+});
+
+// --- 19. Migration v2 -> v3 & JSON Backup Round-Trip ---
+test('migration & backup: upgrades v2 state cleanly and round-trips v3 JSON with goals & shortcuts', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
+  store.completeOnboarding({
+    onboardingDate: '2026-11-15',
+    cycleStartDay: 1,
+    openingCashPaise: 10000,
+    openingUpiPaise: 20000,
+    openingSavingsPaise: 30000,
+  });
+  store.addQuickSpendShortcut({ name: 'Coffee', amountPaise: 2500, category: 'chai_snacks' });
+  const g = store.addSavingsGoal({ name: 'Trip', targetPaise: 50000, targetDate: '2027-01-15' });
+  store.contributeToGoal({ goalId: g.id, amountPaise: 15000, source: 'savings' });
+
+  const exported = store.exportBackup();
+  const store2 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
+  store2.restoreCompleteBackup(exported);
+  assertEqual(store2.getState().quickSpendShortcuts.length, 5);
+  assertEqual(store2.getState().savingsGoals[0].savedPaise, 15000);
+
+  // Legacy v2 JSON upgrade check
+  const v2State = store.getState();
+  v2State.schemaVersion = 2;
+  delete v2State.quickSpendShortcuts;
+  delete v2State.dailyCapSnapshots;
+  delete v2State.savingsGoals;
+  delete v2State.onboardingDate;
+
+  const { state: upgraded, migratedFromVersion } = migrateState(v2State);
+  assertEqual(migratedFromVersion, 2);
+  assertEqual(upgraded.schemaVersion, 3);
+  assertEqual(upgraded.onboardingDate, '2026-11-15');
+  assertEqual(upgraded.quickSpendShortcuts.length, 4);
+  assertEqual(upgraded.savingsGoals.length, 0);
+  validateStateInvariants(upgraded, { today: '2026-11-29' });
+});
+
+// --- 20. E2E UI Verification for All 5 Upgrade Cards ---
+test('e2e ui upgrades: quick chips, streaks, pending paybacks, goals, monthly summary, and shortcut customization', () => {
+  if (typeof document === 'undefined') return;
+
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
+    <main id="app-main"></main>
+    <nav id="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region"></div>
+  `;
+  const savedBody = Array.from(document.body.childNodes);
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  try {
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
+    const app = mountApp({ store });
+    store.completeOnboarding({
+      onboardingDate: '2026-11-25',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 100000,
+      openingSavingsPaise: 40000,
+    });
+
+    // Dashboard renders One-Tap chips, Streaks, Pending Paybacks, Savings Goals, Monthly Summary
+    const text1 = document.body.textContent;
+    assert(text1.includes('One-Tap Spend') && text1.includes('Chai'));
+    assert(text1.includes('Within-Budget') && text1.includes('No-Spend'));
+    assert(text1.includes('Pending Paybacks'));
+    assert(text1.includes('Savings Goals'));
+    assert(text1.includes('Monthly Summary'));
+
+    // Click first quick chip (₹20 Chai on UPI)
+    document.querySelector('.quick-chip').click();
+    assertEqual(store.getBalances().upi, 98000);
+    assert(document.body.textContent.includes('Top Category'));
+
+    // Create split & verify one-tap Settle in Bills & Splits
+    store.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 40000,
+      effectiveDate: '2026-11-29',
+      note: 'Lunch split',
+      split: { friendName: 'Meera', owedPaise: 20000 },
+    });
+    assert(document.body.textContent.includes('Meera'));
+    app.navigate('bills');
+    Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Settle').click();
+    assertEqual(store.getBalances().upi, 78000);
+
+    // Navigate to settings & verify Quick Spend Shortcuts section renders
+    app.navigate('settings');
+    assert(document.body.textContent.includes('Quick Spend Shortcuts'));
+  } finally {
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+// --- 21. Audit Regression Tests (H-1, H-2, M-1, M-2) ---
+test('streaks H-1: spending on period endDate followed by sweep_to_savings & cap_carryover preserves withinBudgetStreak', () => {
+  for (const mode of ['sweep_to_savings', 'cap_carryover']) {
+    let today = '2026-11-30';
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+    store.completeOnboarding({
+      onboardingDate: '2026-11-30',
+      cycleStartDay: 1,
+      openingUpiPaise: 100000, // ₹1,000
+      monthlySavingsTargetPaise: 50000, // ₹500 target -> ₹500 cap on Nov 30
+      rolloverMode: mode === 'sweep_to_savings' ? 'sweep_to_savings' : 'carry_forward',
+    });
+    if (mode === 'cap_carryover') {
+      store.updateSettings({ rolloverMode: 'cap_carryover', carryoverCapPaise: 10000 });
+    }
+
+    // Spend ₹100 on Nov 30 (well within ₹500 cap)
+    store.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 10000,
+      effectiveDate: '2026-11-30',
+      note: 'End-of-period dinner',
+    });
+
+    // Clear Nov 30 snapshot to simulate offline rollover on Dec 1 without prior seal
+    const raw = JSON.parse(store.exportBackup());
+    delete raw.dailyCapSnapshots['2026-11-30'];
+    const storeNext = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-01' });
+    storeNext.restoreCompleteBackup(JSON.stringify(raw));
+
+    // Rollover sweeps excess UPI on Dec 1 -> must NOT retroactively shrink Nov 30 cap to 0
+    storeNext.syncPeriodsToDate('2026-12-01');
+    const streaks = computeStreaks(storeNext.getState(), '2026-12-01');
+    assertEqual(streaks.withinBudgetStreak, 1, `${mode}: Nov 30 within-budget streak must be preserved`);
+    assert(storeNext.getState().dailyCapSnapshots['2026-11-30'] >= 10000, `${mode}: Nov 30 sealed cap must remain >= ₹100`);
+
+    // Direct H-1 verification: on an unsealed rolled-over state, computeHistoricalDailyCapForDate
+    // and computeStreaks must still compute the true ₹500 cap (ignoring rollover_sweep & isCarriedOver)
+    const rolledOverUnsealed = storeNext.getState();
+    delete rolledOverUnsealed.dailyCapSnapshots['2026-11-30'];
+    assertEqual(
+      computeHistoricalDailyCapForDate(rolledOverUnsealed, '2026-11-30'),
+      50000,
+      `${mode}: unsealed historical cap on Nov 30 must remain ₹500 after rollover`
+    );
+    assertEqual(
+      computeStreaks(rolledOverUnsealed, '2026-12-01').withinBudgetStreak,
+      1,
+      `${mode}: unsealed rolled-over state must preserve withinBudgetStreak`
+    );
+  }
+});
+
+test('streaks H-2: restoreCompleteBackup seals missing past caps before subsequent settings change and never overwrites sealed caps', () => {
+  const sOrig = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-28' });
+  sOrig.completeOnboarding({
+    onboardingDate: '2026-11-25',
+    cycleStartDay: 1,
+    openingUpiPaise: 60000, // ₹600 over 6 days = ₹100/day on Nov 25
+  });
+  sOrig.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'chai_snacks',
+    amountPaise: 9000, // ₹90 <= ₹100 cap on Nov 27
+    effectiveDate: '2026-11-27',
+  });
+
+  // Simulate unsealed v2 backup missing dailyCapSnapshots
+  const unsealedBackup = JSON.parse(sOrig.exportBackup());
+  unsealedBackup.schemaVersion = 2;
+  delete unsealedBackup.dailyCapSnapshots;
+  delete unsealedBackup.quickSpendShortcuts;
+  delete unsealedBackup.savingsGoals;
+  delete unsealedBackup.onboardingDate;
+
+  const restored = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
+  restored.restoreCompleteBackup(JSON.stringify(unsealedBackup));
+  const sealedBeforeChange = restored.getState().dailyCapSnapshots['2026-11-27'];
+  assert(sealedBeforeChange >= 9000, 'Nov 27 snapshot must be sealed immediately on restore');
+
+  // Changing reserve on Nov 29 must NOT alter already-sealed Nov 27 snapshot
+  restored.updateSettings({ protectedReservePaise: 50000 });
+  assertEqual(
+    restored.getState().dailyCapSnapshots['2026-11-27'],
+    sealedBeforeChange,
+    'Sealed snapshot must never be overwritten by settings changes'
+  );
+  assert(computeStreaks(restored.getState(), '2026-11-29').withinBudgetStreak >= 2);
+});
+
+test('monthlySummary M-1: cross-wallet unlinked refund keeps category, weekday, Cash and UPI totals consistent', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 50000,
+  });
+
+  // ₹200 Cash shopping on Monday 2026-11-23
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'shopping',
+    amountPaise: 20000,
+    effectiveDate: '2026-11-23',
+  });
+  // Unlinked ₹100 refund credited to UPI on Monday 2026-11-23
+  store.logTransaction({
+    type: 'refund',
+    bucket: 'upi',
+    category: 'shopping',
+    relatedEntryId: null,
+    relatedEffectiveDate: null,
+    confirmCrossBucket: false,
+    amountPaise: 10000,
+    effectiveDate: '2026-11-23',
+    note: 'Cashback voucher',
+  });
+
+  const ms = computeMonthlySummary(store.getState(), '2026-11-01');
+  assertEqual(ms.hasExpenses, true);
+  assertEqual(ms.totalSpentPaise, 10000);
+  assertEqual(ms.cashSpentPaise + ms.upiSpentPaise, ms.totalSpentPaise);
+  assertEqual(ms.topCategory.amountPaise, ms.totalSpentPaise);
+  assertEqual(ms.highestWeekday.amountPaise, ms.totalSpentPaise);
+  assertEqual(ms.cashPercent + ms.upiPercent, 100);
+});
+
+test('quickSpend M-2: preserves selected Cash/UPI wallet across multiple consecutive Quick Spend taps', () => {
+  if (typeof document === 'undefined') return;
+
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
+    <main id="app-main"></main>
+    <nav id="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region"></div>
+  `;
+  const savedBody = Array.from(document.body.childNodes);
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  try {
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
+    mountApp({ store });
+    store.completeOnboarding({
+      onboardingDate: '2026-11-25',
+      cycleStartDay: 1,
+      openingCashPaise: 50000, // ₹500
+      openingUpiPaise: 100000, // ₹1,000
+      defaultSpendBucket: 'upi',
+    });
+
+    // Switch wallet toggle to Cash
+    const cashBtn = Array.from(document.querySelectorAll('.quick-bucket-btn')).find((b) => b.textContent === 'Cash');
+    cashBtn.click();
+
+    // Tap two different shortcuts consecutively without re-toggling Cash
+    document.querySelectorAll('.quick-chip')[0].click(); // ₹20 Chai
+    document.querySelectorAll('.quick-chip')[1].click(); // ₹40 Auto/Bus
+
+    assertEqual(store.getBalances().cash, 44000, 'Both taps must deduct from selected Cash wallet');
+    assertEqual(store.getBalances().upi, 100000, 'Default UPI wallet must remain untouched');
+
+    // Changing defaultSpendBucket in Settings clears temporary Dashboard selection
+    store.updateSettings({ defaultSpendBucket: 'cash' });
+    store.updateSettings({ defaultSpendBucket: 'upi' });
+    document.querySelectorAll('.quick-chip')[0].click(); // logs ₹20 using new default (UPI)
+    assertEqual(store.getBalances().upi, 98000, 'Updating defaultSpendBucket in Settings must take effect');
+
+    // Resetting all data clears temporary selection
+    Array.from(document.querySelectorAll('.quick-bucket-btn')).find((b) => b.textContent === 'Cash').click();
+    store.resetAllData();
+    store.completeOnboarding({
+      onboardingDate: '2026-11-25',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 100000,
+      defaultSpendBucket: 'upi',
+    });
+    document.querySelectorAll('.quick-chip')[0].click();
+    assertEqual(store.getBalances().upi, 98000, 'resetAllData must clear temporary quick bucket selection');
+  } finally {
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
 });
 
 export async function runFoundationTests() {

@@ -1,8 +1,13 @@
-import { QUICK_EXPENSE_SHORTCUTS } from '../../domain/constants.js';
+import { MAX_GOAL_NAME_LENGTH, QUICK_EXPENSE_SHORTCUTS } from '../../domain/constants.js';
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
 import { selectDashboardViewModel } from '../../state/selectors.js';
 import { el, showToast } from '../dom.js';
-import { CATEGORY_LABELS, describeLedgerEntry, formatCivilDateHuman } from '../formatters.js';
+import {
+  CATEGORY_LABELS,
+  describeLedgerEntry,
+  formatCivilDateHuman,
+  paiseToEditableString,
+} from '../formatters.js';
 import { createIcon } from '../icons.js';
 
 const PACE_TEXT = Object.freeze({
@@ -19,10 +24,20 @@ const PACE_TEXT = Object.freeze({
  *   onNavigate: (route: string) => void
  * }} actions
  */
-export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
+export function renderDashboardView(
+  store,
+  {
+    onOpenEntryModal,
+    onNavigate,
+    summaryPeriodKey = null,
+    onSelectSummaryPeriod,
+    selectedQuickBucket = null,
+    onSelectQuickBucket,
+  } = {}
+) {
   const state = store.getState();
   const today = store.getToday();
-  const vm = selectDashboardViewModel(state, today);
+  const vm = selectDashboardViewModel(state, today, { summaryPeriodKey });
   const showPaise = state.settings.showPaiseInSummary;
   const fmt = (p) => formatPaiseINR(p, { showPaise });
   const fmtExact = (p) => formatPaiseINR(p, { showPaise: true });
@@ -154,12 +169,35 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
             el('span', { className: 'tabular text-muted' }, fmt(vm.protectedReservePaise))
           )
         : null
+    ),
+    el(
+      'div',
+      { className: 'streak-strip' },
+      el(
+        'span',
+        {
+          className: 'streak-badge',
+          title: 'Consecutive completed days up to yesterday with net eligible spending within that day’s safe daily limit.',
+        },
+        el('strong', { className: 'tabular' }, `${vm.streaks.withinBudgetStreak}d`),
+        ' Within-Budget'
+      ),
+      el(
+        'span',
+        {
+          className: 'streak-badge',
+          title: 'Consecutive completed days up to yesterday with ₹0 net eligible spending (excludes transfers & savings).',
+        },
+        el('strong', { className: 'tabular' }, `${vm.streaks.noSpendStreak}d`),
+        ' No-Spend'
+      ),
+      el('span', { className: 'streak-strip__hint' }, 'Completed days (excludes today)')
     )
   );
 
   // Student Quick-Add Expense Bar (1-2 taps on mobile)
   let quickCategory = QUICK_EXPENSE_SHORTCUTS[0].category;
-  let quickBucket = state.settings.defaultSpendBucket;
+  let quickBucket = selectedQuickBucket || state.settings.defaultSpendBucket;
   const quickErr = el('div', { className: 'form-error', role: 'alert', hidden: true });
   const quickAmountInput = el('input', {
     id: 'quick-expense-amount',
@@ -205,6 +243,7 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
         className: `quick-bucket-btn ${quickBucket === b ? 'quick-bucket-btn--active' : ''}`,
         onClick: () => {
           quickBucket = b;
+          onSelectQuickBucket?.(b);
           bucketBtns.upi.classList.toggle('quick-bucket-btn--active', quickBucket === 'upi');
           bucketBtns.cash.classList.toggle('quick-bucket-btn--active', quickBucket === 'cash');
         },
@@ -213,6 +252,61 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
     );
     bucketBtns[b] = btn;
     bucketToggle.appendChild(btn);
+  }
+
+  let quickChipBusy = false;
+  const oneTapChipsEl = el('div', { className: 'quick-chips-wrap' });
+  if (vm.quickSpendShortcuts.length > 0) {
+    const chipsHead = el(
+      'div',
+      { className: 'quick-chips-head' },
+      el('span', { className: 'field-hint' }, 'One-Tap Spend'),
+      el(
+        'button',
+        { type: 'button', className: 'link-btn link-btn--xs', onClick: () => onNavigate('settings') },
+        'Customize'
+      )
+    );
+    const chipsRow = el('div', {
+      className: 'quick-chips-row',
+      role: 'group',
+      'aria-label': 'One-tap frequent spend chips',
+    });
+    for (const sc of vm.quickSpendShortcuts) {
+      const chipBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'quick-chip',
+          onClick: () => {
+            if (quickChipBusy) return;
+            quickChipBusy = true;
+            try {
+              const res = store.logQuickSpendShortcut(sc.id, quickBucket);
+              if (res.duplicateBlocked) {
+                showToast(`Already logged ${sc.name} — tap again in a moment.`, 'info');
+              } else {
+                showToast(
+                  `Logged ${formatPaiseINR(sc.amountPaise, { showPaise: false })} ${sc.name} (${quickBucket.toUpperCase()}).`,
+                  'success'
+                );
+              }
+            } catch (err) {
+              quickErr.textContent = err.message || 'Unable to log shortcut.';
+              quickErr.hidden = false;
+            } finally {
+              window.setTimeout(() => {
+                quickChipBusy = false;
+              }, 300);
+            }
+          },
+        },
+        el('strong', { className: 'tabular' }, formatPaiseINR(sc.amountPaise, { showPaise: false })),
+        el('span', {}, sc.name)
+      );
+      chipsRow.appendChild(chipBtn);
+    }
+    oneTapChipsEl.append(chipsHead, chipsRow);
   }
 
   const quickAddCard = el(
@@ -249,6 +343,7 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
       bucketToggle
     ),
     quickErr,
+    oneTapChipsEl,
     shortcutsRow,
     el(
       'div',
@@ -327,6 +422,488 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
       el('div', { className: 'wallet-card__amount tabular' }, fmtExact(vm.balances.savings))
     )
   );
+
+  // Compact Pending Paybacks Card
+  const openSplits = vm.splitSummary.items.filter((i) => i.derived.outstandingPaise > 0);
+  const paybacksCard = el(
+    'section',
+    { className: 'glass-card summary-card' },
+    el(
+      'div',
+      { className: 'card-head card-head--compact' },
+      el('h2', { className: 'card-title' }, 'Pending Paybacks'),
+      el('button', { type: 'button', className: 'link-btn', onClick: () => onNavigate('bills') }, 'Settle in Bills')
+    ),
+    openSplits.length === 0
+      ? el('p', { className: 'empty-hint' }, 'No pending friend paybacks right now.')
+      : el(
+          'div',
+          { className: 'payback-summary' },
+          el(
+            'div',
+            { className: 'payback-summary__total' },
+            el('span', { className: 'text-muted' }, `${openSplits.length} ${openSplits.length === 1 ? 'friend owes' : 'friends owe'} you`),
+            el('strong', { className: 'tabular' }, fmtExact(vm.splitSummary.totalOutstandingPaise))
+          ),
+          el(
+            'div',
+            { className: 'payback-chips' },
+            ...openSplits.slice(0, 4).map(({ split, derived }) =>
+              el('span', { className: 'pill pill--warning tabular' }, `${split.friendName}: ${fmt(derived.outstandingPaise)}`)
+            )
+          )
+        )
+  );
+
+  // Compact Savings Goals Card (Wishlist / Goal Pots inside existing Savings wallet)
+  const goalsCard = el('section', { className: 'glass-card summary-card' });
+  let showAddGoalForm = false;
+  let showLeftoverConfirm = false;
+  let activeGoalAction = null; // { goalId, mode: 'add' | 'withdraw' | 'edit' | 'delete' }
+
+  function renderGoalsCard() {
+    goalsCard.textContent = '';
+    const latestState = store.getState();
+    const gVm = selectDashboardViewModel(latestState, today).savingsGoals;
+    const goalErr = el('div', { className: 'form-error', role: 'alert', hidden: true });
+
+    const headActions = el(
+      'div',
+      { className: 'tx-actions' },
+      gVm.leftoverSurplus.totalSurplusPaise > 0 && gVm.items.length > 0
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--xs btn--secondary',
+              onClick: () => {
+                showLeftoverConfirm = !showLeftoverConfirm;
+                showAddGoalForm = false;
+                renderGoalsCard();
+              },
+            },
+            showLeftoverConfirm ? 'Close' : 'Move Leftover'
+          )
+        : null,
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn--xs btn--primary',
+          onClick: () => {
+            showAddGoalForm = !showAddGoalForm;
+            showLeftoverConfirm = false;
+            renderGoalsCard();
+          },
+        },
+        showAddGoalForm ? 'Close' : '+ Goal'
+      )
+    );
+
+    goalsCard.append(
+      el(
+        'div',
+        { className: 'card-head card-head--compact' },
+        el('h2', { className: 'card-title' }, 'Savings Goals'),
+        headActions
+      ),
+      el(
+        'p',
+        { className: 'field-hint tabular' },
+        `Unallocated Savings: ${fmtExact(gVm.unallocatedSavingsPaise)} (allocations stay inside your Savings wallet)`
+      ),
+      goalErr
+    );
+
+    if (showAddGoalForm) {
+      const gName = el('input', { type: 'text', maxLength: MAX_GOAL_NAME_LENGTH, placeholder: 'e.g. New headphones' });
+      const gTarget = el('input', { type: 'text', inputMode: 'decimal', placeholder: 'Target ₹' });
+      const gDate = el('input', { type: 'date', min: today, 'aria-label': 'Optional target date' });
+      goalsCard.appendChild(
+        el(
+          'form',
+          {
+            className: 'split-subcard',
+            noValidate: true,
+            onSubmit: (e) => {
+              e.preventDefault();
+              goalErr.hidden = true;
+              try {
+                const targetPaise = parseINRToPaise(gTarget.value, { allowZero: false });
+                store.addSavingsGoal({
+                  name: gName.value,
+                  targetPaise,
+                  targetDate: gDate.value || null,
+                });
+                showAddGoalForm = false;
+                showToast('Savings goal created.', 'success');
+              } catch (err) {
+                goalErr.textContent = err.message;
+                goalErr.hidden = false;
+              }
+            },
+          },
+          el(
+            'div',
+            { className: 'form-grid' },
+            el('div', { className: 'field' }, el('label', {}, 'Goal Name'), gName),
+            el('div', { className: 'field' }, el('label', {}, 'Target Amount (₹)'), gTarget),
+            el('div', { className: 'field' }, el('label', {}, 'Target Date (Optional)'), gDate)
+          ),
+          el('div', { className: 'form-actions' }, el('button', { type: 'submit', className: 'btn btn--sm btn--primary' }, 'Save Goal'))
+        )
+      );
+    }
+
+    if (showLeftoverConfirm && gVm.leftoverSurplus.totalSurplusPaise > 0 && gVm.items.length > 0) {
+      const targetGoalSelect = el('select', { 'aria-label': 'Destination savings goal' });
+      for (const { goal } of gVm.items) {
+        targetGoalSelect.appendChild(el('option', { value: goal.id }, goal.name));
+      }
+      const s = gVm.leftoverSurplus;
+      goalsCard.appendChild(
+        el(
+          'div',
+          { className: 'confirm-box' },
+          el(
+            'p',
+            {},
+            `Move ${fmtExact(s.totalSurplusPaise)} eligible surplus (${fmt(s.upiEligiblePaise)} UPI + ${fmt(s.cashEligiblePaise)} Cash above unpaid bills & protected reserve) to Savings and allocate to:`
+          ),
+          targetGoalSelect,
+          el(
+            'div',
+            { className: 'confirm-box__actions' },
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn--sm btn--primary',
+                onClick: () => {
+                  goalErr.hidden = true;
+                  try {
+                    store.moveLeftoverToGoal({
+                      goalId: targetGoalSelect.value,
+                      upiAmountPaise: s.upiEligiblePaise,
+                      cashAmountPaise: s.cashEligiblePaise,
+                      effectiveDate: today,
+                    });
+                    showLeftoverConfirm = false;
+                    showToast(`Moved ${fmtExact(s.totalSurplusPaise)} surplus to Savings Goal.`, 'success');
+                  } catch (err) {
+                    goalErr.textContent = err.message;
+                    goalErr.hidden = false;
+                  }
+                },
+              },
+              'Confirm Move Leftover'
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn--sm btn--ghost',
+                onClick: () => {
+                  showLeftoverConfirm = false;
+                  renderGoalsCard();
+                },
+              },
+              'Cancel'
+            )
+          )
+        )
+      );
+    }
+
+    if (gVm.items.length === 0) {
+      goalsCard.appendChild(
+        el('p', { className: 'empty-hint' }, 'Create a goal (e.g. Headphones, Emergency fund, College trip) to track progress.')
+      );
+      return;
+    }
+
+    const goalsList = el('div', { className: 'goal-list' });
+    for (const { goal, progress } of gVm.items) {
+      const fill = el('div', { className: 'category-bar__fill' });
+      fill.style.width = `${progress.percent}%`;
+
+      const row = el(
+        'div',
+        { className: 'goal-item' },
+        el(
+          'div',
+          { className: 'goal-item__head' },
+          el(
+            'div',
+            {},
+            el('strong', { className: 'goal-item__name' }, goal.name),
+            goal.targetDate
+              ? el('span', { className: 'field-hint' }, ` · Due ${formatCivilDateHuman(goal.targetDate)}`)
+              : null
+          ),
+          progress.isCompleted
+            ? el('span', { className: 'pill pill--accent' }, 'Goal Reached')
+            : el('span', { className: 'pill pill--neutral tabular' }, `${progress.percent}%`)
+        ),
+        el(
+          'div',
+          { className: 'goal-item__meta tabular' },
+          el('span', {}, `${fmt(goal.savedPaise)} of ${fmt(goal.targetPaise)}`),
+          !progress.isCompleted
+            ? el('span', { className: 'text-muted' }, `${fmt(progress.remainingPaise)} left`)
+            : null
+        ),
+        el(
+          'div',
+          {
+            className: 'category-bar__track',
+            role: 'progressbar',
+            'aria-valuenow': String(progress.percent),
+            'aria-valuemin': '0',
+            'aria-valuemax': '100',
+          },
+          fill
+        ),
+        el(
+          'div',
+          { className: 'tx-actions' },
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--xs btn--secondary',
+              onClick: () => {
+                activeGoalAction =
+                  activeGoalAction?.goalId === goal.id && activeGoalAction.mode === 'add'
+                    ? null
+                    : { goalId: goal.id, mode: 'add' };
+                renderGoalsCard();
+              },
+            },
+            '+ Add'
+          ),
+          goal.savedPaise > 0
+            ? el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn--xs btn--ghost',
+                  onClick: () => {
+                    activeGoalAction =
+                      activeGoalAction?.goalId === goal.id && activeGoalAction.mode === 'withdraw'
+                        ? null
+                        : { goalId: goal.id, mode: 'withdraw' };
+                    renderGoalsCard();
+                  },
+                },
+                'Withdraw'
+              )
+            : null,
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'icon-btn',
+              'aria-label': `Edit ${goal.name}`,
+              onClick: () => {
+                activeGoalAction =
+                  activeGoalAction?.goalId === goal.id && activeGoalAction.mode === 'edit'
+                    ? null
+                    : { goalId: goal.id, mode: 'edit' };
+                renderGoalsCard();
+              },
+            },
+            createIcon('edit', 14)
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'icon-btn icon-btn--danger',
+              'aria-label': `Delete ${goal.name}`,
+              onClick: () => {
+                store.deleteSavingsGoal(goal.id);
+                showToast(`Deleted goal "${goal.name}". Savings wallet unchanged.`, 'info');
+              },
+            },
+            createIcon('trash', 14)
+          )
+        )
+      );
+
+      if (activeGoalAction?.goalId === goal.id) {
+        if (activeGoalAction.mode === 'add' || activeGoalAction.mode === 'withdraw') {
+          const isAdd = activeGoalAction.mode === 'add';
+          const amtInput = el('input', { type: 'text', inputMode: 'decimal', placeholder: 'Amount ₹' });
+          const walletSel = el(
+            'select',
+            {},
+            el('option', { value: 'savings' }, isAdd ? 'From Unallocated Savings' : 'To Unallocated Savings'),
+            el('option', { value: 'upi' }, isAdd ? 'Transfer from UPI' : 'Withdraw to UPI'),
+            el('option', { value: 'cash' }, isAdd ? 'Transfer from Cash' : 'Withdraw to Cash')
+          );
+          row.appendChild(
+            el(
+              'form',
+              {
+                className: 'split-subcard',
+                noValidate: true,
+                onSubmit: (e) => {
+                  e.preventDefault();
+                  goalErr.hidden = true;
+                  try {
+                    const amountPaise = parseINRToPaise(amtInput.value, { allowZero: false });
+                    if (isAdd) {
+                      store.contributeToGoal({
+                        goalId: goal.id,
+                        amountPaise,
+                        source: walletSel.value,
+                        effectiveDate: today,
+                      });
+                      showToast(`Added ${fmtExact(amountPaise)} to "${goal.name}".`, 'success');
+                    } else {
+                      store.withdrawFromGoal({
+                        goalId: goal.id,
+                        amountPaise,
+                        destination: walletSel.value,
+                        effectiveDate: today,
+                      });
+                      showToast(`Withdrew ${fmtExact(amountPaise)} from "${goal.name}".`, 'info');
+                    }
+                    activeGoalAction = null;
+                  } catch (err) {
+                    goalErr.textContent = err.message;
+                    goalErr.hidden = false;
+                  }
+                },
+              },
+              el('div', { className: 'form-grid' }, amtInput, walletSel),
+              el(
+                'div',
+                { className: 'form-actions' },
+                el('button', { type: 'submit', className: 'btn btn--sm btn--primary' }, isAdd ? 'Confirm Add' : 'Confirm Withdraw')
+              )
+            )
+          );
+        } else if (activeGoalAction.mode === 'edit') {
+          const eName = el('input', { type: 'text', maxLength: MAX_GOAL_NAME_LENGTH, value: goal.name });
+          const eTarget = el('input', { type: 'text', inputMode: 'decimal', value: paiseToEditableString(goal.targetPaise) });
+          const eDate = el('input', { type: 'date', value: goal.targetDate || '' });
+          row.appendChild(
+            el(
+              'form',
+              {
+                className: 'split-subcard',
+                noValidate: true,
+                onSubmit: (e) => {
+                  e.preventDefault();
+                  goalErr.hidden = true;
+                  try {
+                    const targetPaise = parseINRToPaise(eTarget.value, { allowZero: false });
+                    store.updateSavingsGoal(goal.id, {
+                      name: eName.value,
+                      targetPaise,
+                      targetDate: eDate.value || null,
+                    });
+                    activeGoalAction = null;
+                    showToast('Goal updated.', 'success');
+                  } catch (err) {
+                    goalErr.textContent = err.message;
+                    goalErr.hidden = false;
+                  }
+                },
+              },
+              el('div', { className: 'form-grid' }, eName, eTarget, eDate),
+              el('div', { className: 'form-actions' }, el('button', { type: 'submit', className: 'btn btn--sm btn--primary' }, 'Save Changes'))
+            )
+          );
+        }
+      }
+
+      goalsList.appendChild(row);
+    }
+    goalsCard.appendChild(goalsList);
+  }
+  renderGoalsCard();
+
+  // Smart Monthly Summary Card (Top Category, Cash vs UPI %, Highest Weekday)
+  const ms = vm.monthlySummary;
+  let summaryPeriodControl = el('span', { className: 'period-chip' }, periodRangeText);
+  if (vm.availablePeriods.length > 1 && onSelectSummaryPeriod) {
+    const sel = el('select', {
+      className: 'summary-period-select',
+      'aria-label': 'Select period for monthly summary',
+      onChange: () => onSelectSummaryPeriod(sel.value),
+    });
+    for (const p of vm.availablePeriods) {
+      sel.appendChild(
+        el(
+          'option',
+          { value: p.periodKey, selected: p.periodKey === vm.summaryPeriodKey },
+          `${formatCivilDateHuman(p.startDate)} – ${formatCivilDateHuman(p.endDate)}`
+        )
+      );
+    }
+    summaryPeriodControl = sel;
+  }
+
+  const monthlySummaryCard = el(
+    'section',
+    { className: 'glass-card summary-card' },
+    el(
+      'div',
+      { className: 'card-head' },
+      el('h2', { className: 'card-title' }, 'Monthly Summary'),
+      summaryPeriodControl
+    )
+  );
+
+  if (!ms.hasExpenses) {
+    monthlySummaryCard.appendChild(
+      el('p', { className: 'empty-hint' }, 'No eligible expenses logged in this period yet.')
+    );
+  } else {
+    const cashBar = el('div', { className: 'split-bar__cash' });
+    cashBar.style.width = `${ms.cashPercent}%`;
+    const upiBar = el('div', { className: 'split-bar__upi' });
+    upiBar.style.width = `${ms.upiPercent}%`;
+
+    monthlySummaryCard.append(
+      el(
+        'div',
+        { className: 'summary-highlights' },
+        el(
+          'div',
+          { className: 'metric-box' },
+          el('span', { className: 'metric-box__label' }, 'Top Category'),
+          el('strong', { className: 'metric-box__val' }, CATEGORY_LABELS[ms.topCategory.category] || ms.topCategory.category),
+          el('span', { className: 'metric-box__sub tabular' }, fmt(ms.topCategory.amountPaise))
+        ),
+        el(
+          'div',
+          { className: 'metric-box' },
+          el('span', { className: 'metric-box__label' }, 'Highest Weekday'),
+          el('strong', { className: 'metric-box__val' }, ms.highestWeekday ? ms.highestWeekday.weekdayName : '—'),
+          el(
+            'span',
+            { className: 'metric-box__sub tabular' },
+            ms.highestWeekday ? fmt(ms.highestWeekday.amountPaise) : ''
+          )
+        )
+      ),
+      el(
+        'div',
+        { className: 'split-ratio' },
+        el(
+          'div',
+          { className: 'category-bar__meta tabular' },
+          el('span', {}, `Cash ${fmt(ms.cashSpentPaise)} (${ms.cashPercent}%)`),
+          el('span', {}, `UPI ${fmt(ms.upiSpentPaise)} (${ms.upiPercent}%)`)
+        ),
+        el('div', { className: 'split-bar', role: 'img', 'aria-label': `Cash ${ms.cashPercent} percent, UPI ${ms.upiPercent} percent` }, cashBar, upiBar)
+      )
+    );
+  }
 
   // Monthly Overview Card
   const allowanceDisplay =
@@ -488,8 +1065,24 @@ export function renderDashboardView(store, { onOpenEntryModal, onNavigate }) {
     recentList
   );
 
-  const leftCol = el('div', { className: 'dashboard-col' }, heroCard, quickAddCard, quickActions, walletsRow);
-  const rightCol = el('div', { className: 'dashboard-col' }, overviewCard, catCard, recentCard);
+  const leftCol = el(
+    'div',
+    { className: 'dashboard-col' },
+    heroCard,
+    quickAddCard,
+    quickActions,
+    walletsRow,
+    paybacksCard,
+    goalsCard
+  );
+  const rightCol = el(
+    'div',
+    { className: 'dashboard-col' },
+    overviewCard,
+    monthlySummaryCard,
+    catCard,
+    recentCard
+  );
   container.append(leftCol, rightCol);
   return container;
 }

@@ -1,4 +1,12 @@
-import { APP_VERSION, SCHEMA_VERSION } from '../domain/constants.js';
+import {
+  APP_VERSION,
+  DEFAULT_QUICK_SPEND_SHORTCUTS,
+  SCHEMA_VERSION,
+} from '../domain/constants.js';
+
+function cloneDefaultShortcuts() {
+  return DEFAULT_QUICK_SPEND_SHORTCUTS.map((item) => ({ ...item }));
+}
 
 /**
  * Returns a clean pre-onboarding AppState at SCHEMA_VERSION.
@@ -12,6 +20,7 @@ export function createInitialAppState(nowIso = new Date().toISOString()) {
     lastModifiedAt: nowIso,
     lastBackupAt: null,
     onboardingCompleted: false,
+    onboardingDate: null,
     lastCompletedRolloverPeriodKey: null,
     dismissedRolloverSummaryKey: null,
     settings: {
@@ -30,6 +39,9 @@ export function createInitialAppState(nowIso = new Date().toISOString()) {
       expectedDay: 1,
       defaultBucket: 'upi',
     },
+    quickSpendShortcuts: cloneDefaultShortcuts(),
+    dailyCapSnapshots: {},
+    savingsGoals: [],
     fixedExpenseRules: [],
     fixedExpenseInstances: {},
     splitRecords: [],
@@ -73,6 +85,44 @@ export const MIGRATIONS = Object.freeze({
           if (inst.manualSettlement === undefined) inst.manualSettlement = null;
         }
       }
+    }
+    return next;
+  },
+  2: (state) => {
+    const next = structuredClone(state);
+    next.appVersion = APP_VERSION;
+
+    if (next.onboardingDate === undefined) {
+      if (!next.onboardingCompleted) {
+        next.onboardingDate = null;
+      } else {
+        const ledger = Array.isArray(next.ledger) ? next.ledger : [];
+        const openingDates = ledger
+          .filter((e) => e.type === 'adjustment' && e.reason === 'opening_balance')
+          .map((e) => e.effectiveDate)
+          .sort();
+        if (openingDates.length > 0) {
+          next.onboardingDate = openingDates[0];
+        } else if (ledger.length > 0) {
+          next.onboardingDate = [...ledger].map((e) => e.effectiveDate).sort()[0];
+        } else {
+          const periodStarts = Object.values(next.periods || {})
+            .map((p) => p?.startDate)
+            .filter(Boolean)
+            .sort();
+          next.onboardingDate = periodStarts[0] ?? null;
+        }
+      }
+    }
+
+    if (!Array.isArray(next.quickSpendShortcuts)) {
+      next.quickSpendShortcuts = cloneDefaultShortcuts();
+    }
+    if (!next.dailyCapSnapshots || typeof next.dailyCapSnapshots !== 'object' || Array.isArray(next.dailyCapSnapshots)) {
+      next.dailyCapSnapshots = {};
+    }
+    if (!Array.isArray(next.savingsGoals)) {
+      next.savingsGoals = [];
     }
     return next;
   },

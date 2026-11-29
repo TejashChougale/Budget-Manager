@@ -348,6 +348,7 @@ export function renderBillsView(store) {
     const vm = selectSplitSummary(latestState);
     const activePeriod = selectFixedBillsViewModel(latestState).activePeriod;
 
+    const openFriendsCount = vm.items.filter((i) => i.derived.outstandingPaise > 0).length;
     splitsContainer.appendChild(
       el(
         'div',
@@ -355,13 +356,13 @@ export function renderBillsView(store) {
         el(
           'div',
           {},
-          el('h2', { className: 'page-title' }, 'Lent / Split with Friends'),
+          el('h2', { className: 'page-title' }, 'Pending Paybacks & Splits'),
           el(
             'span',
             { className: 'field-hint' },
             vm.totalOutstandingPaise > 0
-              ? `Friends owe you ${formatPaiseINR(vm.totalOutstandingPaise)}`
-              : 'No pending friend balances.'
+              ? `${openFriendsCount} pending · ${formatPaiseINR(vm.totalOutstandingPaise)} owed to you`
+              : 'All friend splits are settled.'
           )
         )
       )
@@ -414,16 +415,47 @@ export function renderBillsView(store) {
             statusBadge,
             !isSettled
               ? el(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'btn btn--xs btn--primary',
-                    onClick: () => {
-                      settlingSplitId = isSettling ? null : split.id;
-                      renderSplitsCard();
+                  'div',
+                  { className: 'tx-actions' },
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn--xs btn--primary',
+                      title: `Settle full ${formatPaiseINR(derived.outstandingPaise)} into ${BUCKET_LABELS[sourceEntry?.bucket || latestState.settings.defaultSpendBucket]}`,
+                      onClick: () => {
+                        try {
+                          const targetBucket = sourceEntry?.bucket || latestState.settings.defaultSpendBucket;
+                          store.settleSplit({
+                            splitId: split.id,
+                            amountPaise: derived.outstandingPaise,
+                            bucket: targetBucket,
+                            effectiveDate: today,
+                          });
+                          settlingSplitId = null;
+                          showToast(
+                            `Settled ${formatPaiseINR(derived.outstandingPaise)} from ${split.friendName} (${BUCKET_LABELS[targetBucket]}).`,
+                            'success'
+                          );
+                        } catch (err) {
+                          showToast(err.message || 'Unable to settle split.', 'danger');
+                        }
+                      },
                     },
-                  },
-                  isSettling ? 'Close' : 'Settle Up'
+                    'Settle'
+                  ),
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn--xs btn--secondary',
+                      onClick: () => {
+                        settlingSplitId = isSettling ? null : split.id;
+                        renderSplitsCard();
+                      },
+                    },
+                    isSettling ? 'Close' : 'Partial'
+                  )
                 )
               : null
           )

@@ -39,6 +39,10 @@ export function mountApp({ store = createStore() } = {}) {
 
   let activeRoute = 'dashboard';
   let deferredInstallPrompt = null;
+  let summaryPeriodKey = null;
+  let selectedQuickBucket = null;
+  let prevDefaultSpendBucket = store.getState().settings.defaultSpendBucket;
+  let prevOnboardingCompleted = store.getState().onboardingCompleted;
   const historyFilters = { typeFilter: 'all', bucketFilter: 'all', query: '' };
 
   const mainEl = document.getElementById('app-main');
@@ -159,6 +163,14 @@ export function mountApp({ store = createStore() } = {}) {
     const state = store.getState();
     const notice = store.getStartupNotice();
 
+    if (!state.onboardingCompleted && prevOnboardingCompleted) {
+      selectedQuickBucket = null;
+    } else if (state.settings.defaultSpendBucket !== prevDefaultSpendBucket) {
+      selectedQuickBucket = null;
+    }
+    prevOnboardingCompleted = state.onboardingCompleted;
+    prevDefaultSpendBucket = state.settings.defaultSpendBucket;
+
     renderNav(state.onboardingCompleted);
     mainEl.textContent = '';
 
@@ -200,6 +212,15 @@ export function mountApp({ store = createStore() } = {}) {
       renderDashboardView(store, {
         onOpenEntryModal: handleOpenEntryModal,
         onNavigate: navigate,
+        summaryPeriodKey,
+        onSelectSummaryPeriod: (key) => {
+          summaryPeriodKey = key || null;
+          render();
+        },
+        selectedQuickBucket,
+        onSelectQuickBucket: (bucket) => {
+          selectedQuickBucket = bucket;
+        },
       })
     );
   }

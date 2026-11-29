@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 export const APP_VERSION = '0.2.0';
 
 export const STORAGE_KEYS = Object.freeze({
@@ -87,5 +87,15 @@ export const MAX_CYCLE_START_DAY = 28;
 export const TRANSITION_MIN_DAYS = 15;
 export const MAX_NOTE_LENGTH = 140;
 export const MAX_TITLE_LENGTH = 60;
+export const MAX_SHORTCUT_NAME_LENGTH = 30;
+export const MAX_GOAL_NAME_LENGTH = 50;
 export const MAX_FRIEND_NAME_LENGTH = 40;
 export const MAX_ISO_DATE_LENGTH = 64;
+export const MAX_QUICK_SPEND_SHORTCUTS = 8;
+
+export const DEFAULT_QUICK_SPEND_SHORTCUTS = Object.freeze([
+  Object.freeze({ id: 'qs_chai', name: 'Chai', amountPaise: 2000, category: 'chai_snacks' }),
+  Object.freeze({ id: 'qs_travel', name: 'Auto/Bus', amountPaise: 4000, category: 'travel' }),
+  Object.freeze({ id: 'qs_lunch', name: 'Lunch', amountPaise: 8000, category: 'food_mess' }),
+  Object.freeze({ id: 'qs_snacks', name: 'Snacks', amountPaise: 3000, category: 'chai_snacks' }),
+]);

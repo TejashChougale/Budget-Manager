@@ -1,4 +1,4 @@
-const CACHE_NAME = 'budget-manager-shell-v3';
+const CACHE_NAME = 'budget-manager-shell-v4';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -18,6 +18,8 @@ const APP_SHELL_ASSETS = [
   './js/domain/fixedExpenses.js',
   './js/domain/splits.js',
   './js/domain/safeToSpend.js',
+  './js/domain/analytics.js',
+  './js/domain/goals.js',
   './js/domain/validation.js',
   './js/storage/migrations.js',
   './js/storage/storageAdapter.js',

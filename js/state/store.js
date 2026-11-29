@@ -1,26 +1,40 @@
+import {
+  computeHistoricalDailyCapForDate,
+  resolveTrackingStartDate,
+} from '../domain/analytics.js';
 import { computeBucketBalances } from '../domain/balances.js';
 import {
   EXPENSE_CATEGORIES,
   MAX_FRIEND_NAME_LENGTH,
+  MAX_GOAL_NAME_LENGTH,
   MAX_NOTE_LENGTH,
+  MAX_QUICK_SPEND_SHORTCUTS,
+  MAX_SHORTCUT_NAME_LENGTH,
   MAX_TITLE_LENGTH,
   ROLLOVER_MODES,
   SPEND_BUCKETS,
 } from '../domain/constants.js';
-import { getTodayLocal, isValidCivilDate } from '../domain/dates.js';
+import { addDays, getTodayLocal, isValidCivilDate } from '../domain/dates.js';
 import {
   createInstanceFromRule,
   deriveFixedInstanceState,
   findFixedInstanceById,
   materializeRulesForPeriod,
 } from '../domain/fixedExpenses.js';
+import {
+  computeLeftoverForGoalTransfer,
+  computeTotalAllocatedGoalsPaise,
+  createSavingsGoalRecord,
+} from '../domain/goals.js';
 import { assertSafePaiseInt, toSafePaiseNumber } from '../domain/money.js';
 import {
   advancePeriodsWithRollover,
   assertCycleStartDay,
   createInitialPeriod,
+  findPeriodForDate,
   getActivePeriod,
 } from '../domain/periods.js';
+import { computeSafeToSpend } from '../domain/safeToSpend.js';
 import { deriveSplitRecordState } from '../domain/splits.js';
 import { validateEntryMutation, validateStateInvariants } from '../domain/validation.js';
 import {
@@ -53,6 +67,65 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
 
   let currentState = createInitialAppState();
   let startupNotice = null;
+  let lastQuickSpendTap = null;
+
+  /**
+   * Seals missing completed-day caps up to yesterday without ever overwriting
+   * previously sealed past dates.
+   * @param {object} draft
+   * @param {string} today
+   * @returns {boolean} True if any past snapshot was added
+   */
+  function sealMissingPastDailyCaps(draft, today) {
+    if (!draft?.onboardingCompleted) return false;
+    if (!draft.dailyCapSnapshots || typeof draft.dailyCapSnapshots !== 'object') {
+      draft.dailyCapSnapshots = {};
+    }
+    let changed = false;
+    const startDate = resolveTrackingStartDate(draft);
+    if (startDate && startDate < today) {
+      const yesterday = addDays(today, -1);
+      for (let d = yesterday; d >= startDate; d = addDays(d, -1)) {
+        if (Object.prototype.hasOwnProperty.call(draft.dailyCapSnapshots, d)) {
+          continue;
+        }
+        if (!findPeriodForDate(draft, d)) {
+          break;
+        }
+        const historicalCap = computeHistoricalDailyCapForDate(draft, d);
+        if (historicalCap !== null) {
+          draft.dailyCapSnapshots[d] = historicalCap;
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Updates today's active cap snapshot without touching any completed past days.
+   * @param {object} draft
+   * @param {string} today
+   * @returns {boolean}
+   */
+  function refreshTodayDailyCap(draft, today) {
+    if (!draft?.onboardingCompleted) return false;
+    if (!draft.dailyCapSnapshots || typeof draft.dailyCapSnapshots !== 'object') {
+      draft.dailyCapSnapshots = {};
+    }
+    const todayCap = computeSafeToSpend(draft, today).dailyCapTodayPaise;
+    if (draft.dailyCapSnapshots[today] !== todayCap) {
+      draft.dailyCapSnapshots[today] = todayCap;
+      return true;
+    }
+    return false;
+  }
+
+  function syncDailyCapSnapshots(draft, today) {
+    const pastChanged = sealMissingPastDailyCaps(draft, today);
+    const todayChanged = refreshTodayDailyCap(draft, today);
+    return pastChanged || todayChanged;
+  }
 
   function notify() {
     const snapshot = structuredClone(currentState);
@@ -82,10 +155,13 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
 
     try {
       const { state: migrated, migratedFromVersion } = migrateState(rawResult.data);
+      const sealedOnInit = syncDailyCapSnapshots(migrated, today);
       validateStateInvariants(migrated, { today });
 
       if (migratedFromVersion !== null) {
         adapter.saveMigrationBackup(migratedFromVersion, rawResult.raw);
+        adapter.savePrimaryState(migrated);
+      } else if (sealedOnInit) {
         adapter.savePrimaryState(migrated);
       }
 
@@ -106,8 +182,20 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
   function commitMutation(mutatorFn, { saveRecovery = false, todayOverride } = {}) {
     const today = todayOverride ?? getToday();
     const draft = structuredClone(currentState);
+    const wasOnboarded = Boolean(draft.onboardingCompleted);
+
+    // Seal any unsealed completed days (< today) BEFORE applying the new mutation
+    if (wasOnboarded) {
+      sealMissingPastDailyCaps(draft, today);
+    }
+
     const result = mutatorFn(draft, today);
     draft.lastModifiedAt = new Date().toISOString();
+
+    if (!wasOnboarded && draft.onboardingCompleted) {
+      sealMissingPastDailyCaps(draft, today);
+    }
+    refreshTodayDailyCap(draft, today);
 
     validateStateInvariants(draft, { today });
 
@@ -220,6 +308,7 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
         }
 
         draft.onboardingCompleted = true;
+        draft.onboardingDate = onboardingDate;
         return { initialPeriodKey: p0.periodKey };
       },
       { saveRecovery: false }
@@ -713,6 +802,8 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     const today = getToday();
     const validatedBackup = parseAndValidateBackup(rawJson, { today });
     validatedBackup.lastModifiedAt = new Date().toISOString();
+    syncDailyCapSnapshots(validatedBackup, today);
+    validateStateInvariants(validatedBackup, { today });
 
     adapter.saveRecoverySnapshot(currentState);
     adapter.savePrimaryState(validatedBackup);
@@ -728,8 +819,366 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     adapter.savePrimaryState(fresh);
     currentState = fresh;
     startupNotice = null;
+    lastQuickSpendTap = null;
     notify();
     return structuredClone(currentState);
+  }
+
+  /**
+   * One-tap logging for a configured Quick Spend shortcut chip, with rapid duplicate-tap guard.
+   */
+  function logQuickSpendShortcut(
+    shortcutId,
+    bucket,
+    { effectiveDate, nowMs = Date.now(), cooldownMs = 1200 } = {}
+  ) {
+    if (!currentState.onboardingCompleted) {
+      throw new Error('Complete onboarding first');
+    }
+    const activePeriod = getActivePeriod(currentState);
+    if (!activePeriod) {
+      throw new Error('No active period available');
+    }
+    const shortcut = (currentState.quickSpendShortcuts || []).find((s) => s.id === shortcutId);
+    if (!shortcut) {
+      throw new Error('Quick spend shortcut not found');
+    }
+    if (!SPEND_BUCKETS.includes(bucket)) {
+      throw new TypeError(`Invalid spend wallet "${bucket}"`);
+    }
+    const targetDate = effectiveDate || getToday();
+    const tapKey = `${shortcut.id}:${bucket}:${targetDate}`;
+    if (
+      lastQuickSpendTap &&
+      lastQuickSpendTap.key === tapKey &&
+      nowMs - lastQuickSpendTap.atMs < cooldownMs
+    ) {
+      return { duplicateBlocked: true, entry: null, shortcut };
+    }
+
+    const { entry } = logTransaction({
+      type: 'expense',
+      bucket,
+      category: shortcut.category,
+      amountPaise: shortcut.amountPaise,
+      effectiveDate: targetDate,
+      periodKey: activePeriod.periodKey,
+      note: shortcut.name,
+    });
+    lastQuickSpendTap = { key: tapKey, atMs: nowMs };
+    return { duplicateBlocked: false, entry, shortcut };
+  }
+
+  function addQuickSpendShortcut({ name, amountPaise, category }) {
+    return commitMutation((draft) => {
+      if ((draft.quickSpendShortcuts || []).length >= MAX_QUICK_SPEND_SHORTCUTS) {
+        throw new RangeError(`You can save at most ${MAX_QUICK_SPEND_SHORTCUTS} quick shortcuts`);
+      }
+      const cleanName = typeof name === 'string' ? name.trim() : '';
+      if (!cleanName || cleanName.length > MAX_SHORTCUT_NAME_LENGTH) {
+        throw new TypeError(`Shortcut name must be 1–${MAX_SHORTCUT_NAME_LENGTH} characters`);
+      }
+      assertSafePaiseInt(amountPaise, { allowZero: false, allowNegative: false, label: 'shortcut.amountPaise' });
+      if (!EXPENSE_CATEGORIES.includes(category)) {
+        throw new TypeError('Invalid expense category');
+      }
+      const shortcut = {
+        id: generateId('qs'),
+        name: cleanName,
+        amountPaise,
+        category,
+      };
+      draft.quickSpendShortcuts.push(shortcut);
+      return shortcut;
+    });
+  }
+
+  function updateQuickSpendShortcut(shortcutId, { name, amountPaise, category }) {
+    return commitMutation((draft) => {
+      const sc = (draft.quickSpendShortcuts || []).find((item) => item.id === shortcutId);
+      if (!sc) throw new Error('Quick spend shortcut not found');
+      if (name !== undefined) {
+        const cleanName = typeof name === 'string' ? name.trim() : '';
+        if (!cleanName || cleanName.length > MAX_SHORTCUT_NAME_LENGTH) {
+          throw new TypeError(`Shortcut name must be 1–${MAX_SHORTCUT_NAME_LENGTH} characters`);
+        }
+        sc.name = cleanName;
+      }
+      if (amountPaise !== undefined) {
+        assertSafePaiseInt(amountPaise, { allowZero: false, allowNegative: false, label: 'shortcut.amountPaise' });
+        sc.amountPaise = amountPaise;
+      }
+      if (category !== undefined) {
+        if (!EXPENSE_CATEGORIES.includes(category)) {
+          throw new TypeError('Invalid expense category');
+        }
+        sc.category = category;
+      }
+      return sc;
+    });
+  }
+
+  function deleteQuickSpendShortcut(shortcutId) {
+    return commitMutation((draft) => {
+      const idx = (draft.quickSpendShortcuts || []).findIndex((item) => item.id === shortcutId);
+      if (idx < 0) throw new Error('Quick spend shortcut not found');
+      const [removed] = draft.quickSpendShortcuts.splice(idx, 1);
+      return removed;
+    });
+  }
+
+  function moveQuickSpendShortcut(shortcutId, direction) {
+    return commitMutation((draft) => {
+      const list = draft.quickSpendShortcuts || [];
+      const idx = list.findIndex((item) => item.id === shortcutId);
+      if (idx < 0) throw new Error('Quick spend shortcut not found');
+      const targetIdx = direction === 'up' ? idx - 1 : direction === 'down' ? idx + 1 : -1;
+      if (targetIdx < 0 || targetIdx >= list.length) {
+        return list;
+      }
+      const [item] = list.splice(idx, 1);
+      list.splice(targetIdx, 0, item);
+      return list;
+    });
+  }
+
+  function addSavingsGoal({ name, targetPaise, targetDate = null }) {
+    return commitMutation((draft, today) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      const goal = createSavingsGoalRecord({
+        id: generateId('goal'),
+        name,
+        targetPaise,
+        savedPaise: 0,
+        createdDate: today,
+        targetDate: targetDate || null,
+      });
+      draft.savingsGoals.push(goal);
+      return goal;
+    });
+  }
+
+  function updateSavingsGoal(goalId, { name, targetPaise, targetDate }) {
+    return commitMutation((draft) => {
+      const goal = (draft.savingsGoals || []).find((g) => g.id === goalId);
+      if (!goal) throw new Error('Savings goal not found');
+
+      if (name !== undefined) {
+        const cleanName = typeof name === 'string' ? name.trim() : '';
+        if (!cleanName || cleanName.length > MAX_GOAL_NAME_LENGTH) {
+          throw new TypeError(`Goal name must be 1–${MAX_GOAL_NAME_LENGTH} characters`);
+        }
+        goal.name = cleanName;
+      }
+      if (targetPaise !== undefined) {
+        assertSafePaiseInt(targetPaise, { allowZero: false, allowNegative: false, label: 'goal.targetPaise' });
+        goal.targetPaise = targetPaise;
+      }
+      if (targetDate !== undefined) {
+        if (targetDate !== null && targetDate !== '' && !isValidCivilDate(targetDate)) {
+          throw new TypeError('Invalid targetDate');
+        }
+        goal.targetDate = targetDate || null;
+      }
+      return goal;
+    });
+  }
+
+  function deleteSavingsGoal(goalId) {
+    return commitMutation((draft) => {
+      const idx = (draft.savingsGoals || []).findIndex((g) => g.id === goalId);
+      if (idx < 0) throw new Error('Savings goal not found');
+      const [removed] = draft.savingsGoals.splice(idx, 1);
+      return removed;
+    });
+  }
+
+  function contributeToGoal({
+    goalId,
+    amountPaise,
+    source = 'savings',
+    effectiveDate = getToday(),
+    note = '',
+  }) {
+    return commitMutation((draft, today) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      const goal = (draft.savingsGoals || []).find((g) => g.id === goalId);
+      if (!goal) throw new Error('Savings goal not found');
+      assertSafePaiseInt(amountPaise, { allowZero: false, allowNegative: false, label: 'Contribution amount' });
+
+      if (source === 'savings') {
+        const balances = computeBucketBalances(draft.ledger);
+        const allocated = computeTotalAllocatedGoalsPaise(draft.savingsGoals);
+        const unallocated = toSafePaiseNumber(
+          BigInt(balances.savings) - BigInt(allocated),
+          'Unallocated savings'
+        );
+        if (amountPaise > unallocated) {
+          throw new RangeError(
+            `Only ${unallocated} paise of unallocated Savings is available. Add from Cash/UPI or free up another goal.`
+          );
+        }
+        goal.savedPaise = toSafePaiseNumber(
+          BigInt(goal.savedPaise) + BigInt(amountPaise),
+          'Goal saved amount'
+        );
+        return { goal, transferEntry: null };
+      }
+
+      if (!SPEND_BUCKETS.includes(source)) {
+        throw new TypeError(`Invalid contribution source "${source}"`);
+      }
+
+      const activePeriod = getActivePeriod(draft);
+      if (!activePeriod) throw new Error('No active period available');
+      const nowIso = new Date().toISOString();
+      const entry = {
+        id: generateId('txn'),
+        type: 'transfer',
+        transferKind: 'save',
+        fromBucket: source,
+        toBucket: 'savings',
+        amountPaise,
+        effectiveDate,
+        periodKey: activePeriod.periodKey,
+        note: note.trim() ? note.trim().slice(0, MAX_NOTE_LENGTH) : `Goal: ${goal.name}`.slice(0, MAX_NOTE_LENGTH),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      validateEntryMutation({ state: draft, action: 'create', entry, today });
+      draft.ledger.push(entry);
+      goal.savedPaise = toSafePaiseNumber(
+        BigInt(goal.savedPaise) + BigInt(amountPaise),
+        'Goal saved amount'
+      );
+      return { goal, transferEntry: entry };
+    });
+  }
+
+  function withdrawFromGoal({
+    goalId,
+    amountPaise,
+    destination = 'savings',
+    effectiveDate = getToday(),
+    note = '',
+  }) {
+    return commitMutation((draft, today) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      const goal = (draft.savingsGoals || []).find((g) => g.id === goalId);
+      if (!goal) throw new Error('Savings goal not found');
+      assertSafePaiseInt(amountPaise, { allowZero: false, allowNegative: false, label: 'Withdrawal amount' });
+      if (amountPaise > goal.savedPaise) {
+        throw new RangeError('Withdrawal exceeds goal saved amount');
+      }
+
+      if (destination === 'savings') {
+        goal.savedPaise = toSafePaiseNumber(
+          BigInt(goal.savedPaise) - BigInt(amountPaise),
+          'Goal saved amount'
+        );
+        return { goal, transferEntry: null };
+      }
+
+      if (!SPEND_BUCKETS.includes(destination)) {
+        throw new TypeError(`Invalid withdrawal destination "${destination}"`);
+      }
+
+      const activePeriod = getActivePeriod(draft);
+      if (!activePeriod) throw new Error('No active period available');
+      const nowIso = new Date().toISOString();
+      const entry = {
+        id: generateId('txn'),
+        type: 'transfer',
+        transferKind: 'withdraw_savings',
+        fromBucket: 'savings',
+        toBucket: destination,
+        amountPaise,
+        effectiveDate,
+        periodKey: activePeriod.periodKey,
+        note: note.trim()
+          ? note.trim().slice(0, MAX_NOTE_LENGTH)
+          : `Goal withdrawal: ${goal.name}`.slice(0, MAX_NOTE_LENGTH),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      validateEntryMutation({ state: draft, action: 'create', entry, today });
+      draft.ledger.push(entry);
+      goal.savedPaise = toSafePaiseNumber(
+        BigInt(goal.savedPaise) - BigInt(amountPaise),
+        'Goal saved amount'
+      );
+      return { goal, transferEntry: entry };
+    });
+  }
+
+  function moveLeftoverToGoal({
+    goalId,
+    upiAmountPaise = 0,
+    cashAmountPaise = 0,
+    effectiveDate = getToday(),
+  }) {
+    return commitMutation((draft, today) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      const goal = (draft.savingsGoals || []).find((g) => g.id === goalId);
+      if (!goal) throw new Error('Savings goal not found');
+      assertSafePaiseInt(upiAmountPaise, { allowZero: true, allowNegative: false, label: 'upiAmountPaise' });
+      assertSafePaiseInt(cashAmountPaise, { allowZero: true, allowNegative: false, label: 'cashAmountPaise' });
+      const totalBig = BigInt(upiAmountPaise) + BigInt(cashAmountPaise);
+      if (totalBig <= 0n) {
+        throw new RangeError('Select a positive leftover amount to move');
+      }
+      const surplus = computeLeftoverForGoalTransfer(draft);
+      const totalPaise = toSafePaiseNumber(totalBig, 'Leftover goal transfer');
+      if (totalPaise > surplus.totalSurplusPaise) {
+        throw new RangeError('Selected amount exceeds eligible leftover surplus after reserves and unpaid bills');
+      }
+      const balances = computeBucketBalances(draft.ledger);
+      if (upiAmountPaise > Math.max(0, balances.upi) || cashAmountPaise > Math.max(0, balances.cash)) {
+        throw new RangeError('Requested wallet transfer exceeds available Cash or UPI balance');
+      }
+
+      const activePeriod = getActivePeriod(draft);
+      if (!activePeriod) throw new Error('No active period available');
+      const nowIso = new Date().toISOString();
+      const createdEntries = [];
+      for (const [fromBucket, amt] of [
+        ['upi', upiAmountPaise],
+        ['cash', cashAmountPaise],
+      ]) {
+        if (amt > 0) {
+          const entry = {
+            id: generateId('txn'),
+            type: 'transfer',
+            transferKind: 'save',
+            fromBucket,
+            toBucket: 'savings',
+            amountPaise: amt,
+            effectiveDate,
+            periodKey: activePeriod.periodKey,
+            note: `Leftover surplus -> ${goal.name}`.slice(0, MAX_NOTE_LENGTH),
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          validateEntryMutation({ state: draft, action: 'create', entry, today });
+          draft.ledger.push(entry);
+          createdEntries.push(entry);
+        }
+      }
+
+      goal.savedPaise = toSafePaiseNumber(
+        BigInt(goal.savedPaise) + totalBig,
+        'Goal saved amount'
+      );
+      return { goal, entries: createdEntries, movedPaise: totalPaise };
+    });
   }
 
   return {
@@ -753,6 +1202,17 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     importTransactionsFromCSV,
     restoreCompleteBackup,
     resetAllData,
+    logQuickSpendShortcut,
+    addQuickSpendShortcut,
+    updateQuickSpendShortcut,
+    deleteQuickSpendShortcut,
+    moveQuickSpendShortcut,
+    addSavingsGoal,
+    updateSavingsGoal,
+    deleteSavingsGoal,
+    contributeToGoal,
+    withdrawFromGoal,
+    moveLeftoverToGoal,
     getToday,
     getState() {
       return structuredClone(currentState);

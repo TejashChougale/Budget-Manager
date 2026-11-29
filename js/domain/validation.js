@@ -6,8 +6,11 @@ import {
   INCOME_SOURCES,
   LEDGER_ENTRY_TYPES,
   MAX_FRIEND_NAME_LENGTH,
+  MAX_GOAL_NAME_LENGTH,
   MAX_ISO_DATE_LENGTH,
   MAX_NOTE_LENGTH,
+  MAX_QUICK_SPEND_SHORTCUTS,
+  MAX_SHORTCUT_NAME_LENGTH,
   MAX_TITLE_LENGTH,
   PERIOD_STATUSES,
   ROLLOVER_MODES,
@@ -23,7 +26,7 @@ import {
 } from './balances.js';
 import { addDays, isValidCivilDate } from './dates.js';
 import { deriveFixedInstanceState } from './fixedExpenses.js';
-import { assertSafePaiseInt, toSafePaiseNumber } from './money.js';
+import { assertSafePaiseInt, sumPaiseBigInt, toSafePaiseNumber } from './money.js';
 import { assertCycleStartDay, getSortedPeriods } from './periods.js';
 import { deriveSplitRecordState } from './splits.js';
 
@@ -184,6 +187,67 @@ export function validateStateInvariants(state, { today } = {}) {
   }
   if (typeof state.onboardingCompleted !== 'boolean') {
     throw new TypeError('onboardingCompleted must be boolean');
+  }
+  if (state.onboardingDate !== null && state.onboardingDate !== undefined) {
+    if (!isValidCivilDate(state.onboardingDate)) {
+      throw new TypeError(`Invalid onboardingDate: "${state.onboardingDate}"`);
+    }
+    if (!state.onboardingCompleted) {
+      throw new Error('Pre-onboarding state cannot set onboardingDate');
+    }
+    if (today && state.onboardingDate > today) {
+      throw new RangeError(`onboardingDate (${state.onboardingDate}) cannot be in the future`);
+    }
+  }
+
+  // Quick-spend shortcuts validation
+  if (!Array.isArray(state.quickSpendShortcuts)) {
+    throw new TypeError('quickSpendShortcuts must be an array');
+  }
+  if (state.quickSpendShortcuts.length > MAX_QUICK_SPEND_SHORTCUTS) {
+    throw new RangeError(`quickSpendShortcuts cannot exceed ${MAX_QUICK_SPEND_SHORTCUTS} items`);
+  }
+  const shortcutIds = new Set();
+  for (const sc of state.quickSpendShortcuts) {
+    if (!isPlainObject(sc)) throw new TypeError('QuickSpendShortcut must be an object');
+    assertNonEmptyString(sc.id, 'shortcut.id', 80);
+    if (shortcutIds.has(sc.id)) throw new Error(`Duplicate quickSpendShortcut id: "${sc.id}"`);
+    shortcutIds.add(sc.id);
+    assertNonEmptyString(sc.name, 'shortcut.name', MAX_SHORTCUT_NAME_LENGTH);
+    assertSafePaiseInt(sc.amountPaise, { allowZero: false, allowNegative: false, label: 'shortcut.amountPaise' });
+    assertEnum(sc.category, EXPENSE_CATEGORIES, 'shortcut.category');
+  }
+
+  // Sealed daily budget snapshots validation
+  if (!isPlainObject(state.dailyCapSnapshots)) {
+    throw new TypeError('dailyCapSnapshots must be an object');
+  }
+  for (const [dateKey, capPaise] of Object.entries(state.dailyCapSnapshots)) {
+    if (!isValidCivilDate(dateKey)) {
+      throw new TypeError(`Invalid dailyCapSnapshots date key: "${dateKey}"`);
+    }
+    assertSafePaiseInt(capPaise, { allowZero: true, allowNegative: false, label: `dailyCapSnapshots[${dateKey}]` });
+  }
+
+  // Savings goals validation
+  if (!Array.isArray(state.savingsGoals)) {
+    throw new TypeError('savingsGoals must be an array');
+  }
+  const goalIds = new Set();
+  for (const goal of state.savingsGoals) {
+    if (!isPlainObject(goal)) throw new TypeError('SavingsGoal must be an object');
+    assertNonEmptyString(goal.id, 'goal.id', 80);
+    if (goalIds.has(goal.id)) throw new Error(`Duplicate savingsGoal id: "${goal.id}"`);
+    goalIds.add(goal.id);
+    assertNonEmptyString(goal.name, 'goal.name', MAX_GOAL_NAME_LENGTH);
+    assertSafePaiseInt(goal.targetPaise, { allowZero: false, allowNegative: false, label: 'goal.targetPaise' });
+    assertSafePaiseInt(goal.savedPaise, { allowZero: true, allowNegative: false, label: 'goal.savedPaise' });
+    if (!isValidCivilDate(goal.createdDate)) {
+      throw new TypeError(`Invalid goal.createdDate: "${goal.createdDate}"`);
+    }
+    if (goal.targetDate !== null && goal.targetDate !== undefined && !isValidCivilDate(goal.targetDate)) {
+      throw new TypeError(`Invalid goal.targetDate: "${goal.targetDate}"`);
+    }
   }
 
   // Settings validation
@@ -516,8 +580,18 @@ export function validateStateInvariants(state, { today } = {}) {
     }
   }
 
-  computeBucketBalances(state.ledger);
+  const balances = computeBucketBalances(state.ledger);
   assertSavingsNonNegativeChronological(state.ledger);
+  const totalGoalAllocatedBig = sumPaiseBigInt(
+    state.savingsGoals,
+    (g) => g.savedPaise,
+    'Savings goal allocations'
+  );
+  if (totalGoalAllocatedBig > BigInt(balances.savings)) {
+    throw new RangeError(
+      'Allocated savings goals exceed available Savings wallet balance'
+    );
+  }
   for (const p of sortedPeriods) {
     computePeriodCashflow(state.ledger, p.periodKey);
   }

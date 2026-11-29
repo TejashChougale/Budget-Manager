@@ -1,3 +1,4 @@
+import { computeMonthlySummary, computeStreaks } from '../domain/analytics.js';
 import {
   computeBucketBalances,
   computePeriodCashflow,
@@ -5,6 +6,11 @@ import {
   sortLedgerChronologically,
 } from '../domain/balances.js';
 import { deriveFixedInstanceState } from '../domain/fixedExpenses.js';
+import {
+  computeGoalProgress,
+  computeLeftoverForGoalTransfer,
+  computeTotalAllocatedGoalsPaise,
+} from '../domain/goals.js';
 import { addPaise, subPaise, toSafePaiseNumber } from '../domain/money.js';
 import { getActivePeriod, getSortedPeriods } from '../domain/periods.js';
 import { computeSafeToSpend } from '../domain/safeToSpend.js';
@@ -138,11 +144,42 @@ export function selectFixedBillsViewModel(state) {
 }
 
 /**
+ * Selects enriched Savings Goals view model alongside unallocated Savings and eligible surplus.
+ * @param {object} state
+ */
+export function selectSavingsGoalsViewModel(state) {
+  const balances = computeBucketBalances(state.ledger || []);
+  const rawGoals = state.savingsGoals || [];
+  const totalAllocatedPaise = computeTotalAllocatedGoalsPaise(rawGoals);
+  const unallocatedSavingsPaise = toSafePaiseNumber(
+    BigInt(balances.savings) > BigInt(totalAllocatedPaise)
+      ? BigInt(balances.savings) - BigInt(totalAllocatedPaise)
+      : 0n,
+    'Unallocated savings'
+  );
+  const leftoverSurplus = computeLeftoverForGoalTransfer(state);
+
+  const items = rawGoals.map((goal) => ({
+    goal,
+    progress: computeGoalProgress(goal),
+  }));
+
+  return {
+    items,
+    totalSavingsPaise: balances.savings,
+    totalAllocatedPaise,
+    unallocatedSavingsPaise,
+    leftoverSurplus,
+  };
+}
+
+/**
  * Selects complete dashboard metrics purely from state and civil today.
  * @param {object} state
  * @param {string} today
+ * @param {{ summaryPeriodKey?: string | null }} [options]
  */
-export function selectDashboardViewModel(state, today) {
+export function selectDashboardViewModel(state, today, { summaryPeriodKey = null } = {}) {
   const balances = computeBucketBalances(state.ledger);
   const activePeriod = getActivePeriod(state);
   const safeToSpend = computeSafeToSpend(state, today);
@@ -194,9 +231,17 @@ export function selectDashboardViewModel(state, today) {
     permissions: getEntryPermissions(entry, state),
   }));
 
+  const sortedPeriods = getSortedPeriods(state);
+  const availablePeriods = [...sortedPeriods].reverse();
+  const resolvedSummaryPeriodKey =
+    summaryPeriodKey && state.periods?.[summaryPeriodKey] ? summaryPeriodKey : periodKey;
+
   const categoryBreakdown = selectCategoryBreakdown(state.ledger, periodKey);
   const fixedBills = selectFixedBillsViewModel(state);
   const splitSummary = selectSplitSummary(state);
+  const streaks = computeStreaks(state, today);
+  const monthlySummary = computeMonthlySummary(state, resolvedSummaryPeriodKey);
+  const savingsGoals = selectSavingsGoalsViewModel(state);
 
   const rolloverKey = state.lastCompletedRolloverPeriodKey;
   const previousPeriodSummary =
@@ -204,12 +249,14 @@ export function selectDashboardViewModel(state, today) {
       ? state.periods[rolloverKey]?.summary ?? null
       : null;
 
-  const closedPeriods = getSortedPeriods(state)
+  const closedPeriods = sortedPeriods
     .filter((p) => p.status === 'closed' && p.summary)
     .reverse();
 
   return {
     activePeriod,
+    availablePeriods,
+    summaryPeriodKey: resolvedSummaryPeriodKey,
     balances,
     safeToSpend,
     warnings,
@@ -223,9 +270,13 @@ export function selectDashboardViewModel(state, today) {
     savingsTargetPaise: state.settings.monthlySavingsTargetPaise,
     netSavedThisPeriodPaise,
     protectedReservePaise: state.settings.protectedReservePaise,
+    quickSpendShortcuts: state.quickSpendShortcuts || [],
     categoryBreakdown,
     fixedBills,
     splitSummary,
+    streaks,
+    monthlySummary,
+    savingsGoals,
     previousPeriodSummary,
     closedPeriods,
     recentTransactions,

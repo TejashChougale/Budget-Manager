@@ -1,9 +1,15 @@
-import { MAX_CYCLE_START_DAY, MIN_CYCLE_START_DAY } from '../../domain/constants.js';
+import {
+  EXPENSE_CATEGORIES,
+  MAX_CYCLE_START_DAY,
+  MAX_QUICK_SPEND_SHORTCUTS,
+  MAX_SHORTCUT_NAME_LENGTH,
+  MIN_CYCLE_START_DAY,
+} from '../../domain/constants.js';
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
 import { getActivePeriod, getSortedPeriods } from '../../domain/periods.js';
 import { previewBackupJSON, parseAndValidateCSVImport } from '../../storage/backup.js';
 import { el, showToast } from '../dom.js';
-import { formatCivilDateHuman, paiseToEditableString } from '../formatters.js';
+import { CATEGORY_LABELS, formatCivilDateHuman, paiseToEditableString } from '../formatters.js';
 import { createIcon } from '../icons.js';
 
 /**
@@ -270,7 +276,7 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
         el(
           'strong',
           {},
-          `Backup Preview: "${file.name}" (Schema v${preview.sourceSchemaVersion}${preview.migratedFromV1 ? ' → v2' : ''})`
+          `Backup Preview: "${file.name}" (Schema v${preview.sourceSchemaVersion}${preview.migratedFromOlder ? ` → v${preview.validatedState.schemaVersion}` : ''})`
         ),
         el(
           'p',
@@ -555,5 +561,186 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
     el('div', { className: 'button-row' }, resetBtn)
   );
 
-  return el('div', { className: 'settings-stack' }, prefsForm, periodInfoCard, backupCard, dangerCard);
+  // Quick Spend Shortcuts Management Card
+  const shortcutsCard = el('section', { className: 'glass-card settings-card' });
+  let editingShortcutId = null;
+  let showAddShortcut = false;
+
+  function renderShortcutsCard() {
+    shortcutsCard.textContent = '';
+    const latestState = store.getState();
+    const shortcuts = latestState.quickSpendShortcuts || [];
+    const scErr = el('div', { className: 'form-error', role: 'alert', hidden: true });
+
+    shortcutsCard.append(
+      el(
+        'div',
+        { className: 'card-head card-head--compact' },
+        el('h2', { className: 'card-title' }, 'Quick Spend Shortcuts'),
+        shortcuts.length < MAX_QUICK_SPEND_SHORTCUTS
+          ? el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn--xs btn--primary',
+                onClick: () => {
+                  showAddShortcut = !showAddShortcut;
+                  renderShortcutsCard();
+                },
+              },
+              showAddShortcut ? 'Close' : '+ Add'
+            )
+          : el('span', { className: 'field-hint' }, `Max ${MAX_QUICK_SPEND_SHORTCUTS}`)
+      ),
+      el('p', { className: 'field-hint' }, 'One-tap chips on the Dashboard using your active Cash/UPI toggle.'),
+      scErr
+    );
+
+    if (showAddShortcut) {
+      const addName = el('input', { type: 'text', maxLength: MAX_SHORTCUT_NAME_LENGTH, placeholder: 'e.g. Coffee' });
+      const addAmt = el('input', { type: 'text', inputMode: 'decimal', placeholder: 'e.g. 25' });
+      const addCat = el('select', {});
+      for (const c of EXPENSE_CATEGORIES) {
+        addCat.appendChild(el('option', { value: c, selected: c === 'chai_snacks' }, CATEGORY_LABELS[c]));
+      }
+      shortcutsCard.appendChild(
+        el(
+          'form',
+          {
+            className: 'split-subcard',
+            noValidate: true,
+            onSubmit: (e) => {
+              e.preventDefault();
+              scErr.hidden = true;
+              try {
+                const amountPaise = parseINRToPaise(addAmt.value, { allowZero: false });
+                store.addQuickSpendShortcut({ name: addName.value, amountPaise, category: addCat.value });
+                showAddShortcut = false;
+                showToast('Quick shortcut added.', 'success');
+              } catch (err) {
+                scErr.textContent = err.message;
+                scErr.hidden = false;
+              }
+            },
+          },
+          el('div', { className: 'form-grid' }, addName, addAmt, addCat),
+          el('div', { className: 'form-actions' }, el('button', { type: 'submit', className: 'btn btn--sm btn--primary' }, 'Save Shortcut'))
+        )
+      );
+    }
+
+    if (shortcuts.length === 0) {
+      shortcutsCard.appendChild(el('p', { className: 'empty-hint' }, 'No quick shortcuts configured. Add one above.'));
+      return;
+    }
+
+    const list = el('div', { className: 'tx-list' });
+    shortcuts.forEach((sc, idx) => {
+      const isEditing = editingShortcutId === sc.id;
+      const wrap = el('div', { className: 'bill-row-wrap' });
+      wrap.appendChild(
+        el(
+          'div',
+          { className: 'tx-row' },
+          el(
+            'div',
+            { className: 'tx-row__main' },
+            el('div', { className: 'tx-row__title' }, `${formatPaiseINR(sc.amountPaise, { showPaise: false })} · ${sc.name}`),
+            el('div', { className: 'tx-row__sub' }, CATEGORY_LABELS[sc.category] || sc.category)
+          ),
+          el(
+            'div',
+            { className: 'tx-actions' },
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn--xs btn--ghost',
+                disabled: idx === 0,
+                'aria-label': `Move ${sc.name} up`,
+                onClick: () => store.moveQuickSpendShortcut(sc.id, 'up'),
+              },
+              '↑'
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn--xs btn--ghost',
+                disabled: idx === shortcuts.length - 1,
+                'aria-label': `Move ${sc.name} down`,
+                onClick: () => store.moveQuickSpendShortcut(sc.id, 'down'),
+              },
+              '↓'
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'icon-btn',
+                'aria-label': `Edit ${sc.name}`,
+                onClick: () => {
+                  editingShortcutId = isEditing ? null : sc.id;
+                  renderShortcutsCard();
+                },
+              },
+              createIcon('edit', 14)
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'icon-btn icon-btn--danger',
+                'aria-label': `Delete ${sc.name}`,
+                onClick: () => {
+                  store.deleteQuickSpendShortcut(sc.id);
+                  showToast(`Removed shortcut "${sc.name}".`, 'info');
+                },
+              },
+              createIcon('trash', 14)
+            )
+          )
+        )
+      );
+
+      if (isEditing) {
+        const editName = el('input', { type: 'text', maxLength: MAX_SHORTCUT_NAME_LENGTH, value: sc.name });
+        const editAmt = el('input', { type: 'text', inputMode: 'decimal', value: paiseToEditableString(sc.amountPaise) });
+        const editCat = el('select', {});
+        for (const c of EXPENSE_CATEGORIES) {
+          editCat.appendChild(el('option', { value: c, selected: c === sc.category }, CATEGORY_LABELS[c]));
+        }
+        wrap.appendChild(
+          el(
+            'form',
+            {
+              className: 'split-subcard',
+              noValidate: true,
+              onSubmit: (e) => {
+                e.preventDefault();
+                scErr.hidden = true;
+                try {
+                  const amountPaise = parseINRToPaise(editAmt.value, { allowZero: false });
+                  store.updateQuickSpendShortcut(sc.id, { name: editName.value, amountPaise, category: editCat.value });
+                  editingShortcutId = null;
+                  showToast('Shortcut updated.', 'success');
+                } catch (err) {
+                  scErr.textContent = err.message;
+                  scErr.hidden = false;
+                }
+              },
+            },
+            el('div', { className: 'form-grid' }, editName, editAmt, editCat),
+            el('div', { className: 'form-actions' }, el('button', { type: 'submit', className: 'btn btn--sm btn--primary' }, 'Update Shortcut'))
+          )
+        );
+      }
+
+      list.appendChild(wrap);
+    });
+    shortcutsCard.appendChild(list);
+  }
+  renderShortcutsCard();
+
+  return el('div', { className: 'settings-stack' }, prefsForm, shortcutsCard, periodInfoCard, backupCard, dangerCard);
 }

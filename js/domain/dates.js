@@ -183,3 +183,24 @@ export function compareCivilDates(a, b) {
   if (a > b) return 1;
   return 0;
 }
+
+/**
+ * Returns civil weekday index (0 = Sunday .. 6 = Saturday) without UTC timezone drift.
+ * 1970-01-01 (epoch day 0) was a Thursday (index 4).
+ * @param {string} dateStr
+ * @returns {number}
+ */
+export function getWeekdayIndex(dateStr) {
+  const days = toEpochDays(dateStr);
+  return (((days + 4) % 7) + 7) % 7;
+}
+
+export const WEEKDAY_NAMES = Object.freeze([
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+]);
