@@ -1,4 +1,5 @@
 import {
+  buildMonthlyReportData,
   computeHistoricalDailyCapForDate,
   computeMonthlySummary,
   computeStreaks,
@@ -45,6 +46,7 @@ import { selectCategoryBreakdown, selectDashboardViewModel } from '../js/state/s
 import { createStore } from '../js/state/store.js';
 import { parseAndValidateCSVImport, parseRFC4180CSV, previewBackupJSON } from '../js/storage/backup.js';
 import { migrateState } from '../js/storage/migrations.js';
+import { formatPaisePDF, generateMonthlyReportPdf } from '../js/storage/pdfReport.js';
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
 import { mountApp } from '../js/app.js';
 
@@ -1424,6 +1426,389 @@ test('quickSpend M-2: preserves selected Cash/UPI wallet across multiple consecu
     document.querySelectorAll('.quick-chip')[0].click();
     assertEqual(store.getBalances().upi, 98000, 'resetAllData must clear temporary quick bucket selection');
   } finally {
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+function assertValidPdfStructure(pdf) {
+  const { pdfAscii, bytes, pageCount, filename } = pdf;
+  assert(pdfAscii.startsWith('%PDF-1.4\n'), `PDF must start with %PDF-1.4 header (${filename})`);
+  assert(pdfAscii.endsWith('%%EOF\n'), 'PDF must end with %%EOF');
+  assert(bytes instanceof Uint8Array && bytes.length > 200, 'PDF bytes must be non-empty Uint8Array');
+  assert(pdfAscii.includes('/Type /Catalog'), 'PDF must include /Catalog');
+  assert(pdfAscii.includes('/Type /Pages'), 'PDF must include /Pages');
+  assert(pdfAscii.includes('/BaseFont /Helvetica'), 'PDF must reference /Helvetica');
+  assert(pdfAscii.includes(`Page ${pageCount} of ${pageCount}`), 'PDF must contain final page number footer');
+
+  // Verify xref table offsets match actual object byte positions
+  const startxrefMatch = /startxref\n(\d+)\n%%EOF\n$/.exec(pdfAscii);
+  assert(Boolean(startxrefMatch), 'PDF must contain valid startxref trailer');
+  const xrefOffset = Number(startxrefMatch[1]);
+  assertEqual(pdfAscii.slice(xrefOffset, xrefOffset + 4), 'xref', 'startxref offset must point directly to xref');
+
+  const xrefSection = pdfAscii.slice(xrefOffset, pdfAscii.indexOf('trailer'));
+  const entryLines = xrefSection.split(/\r?\n/).filter((line) => /^\d{10} \d{5} [nf] $/.test(line));
+  assert(entryLines.length >= 5, 'xref must index all indirect objects');
+  assert(entryLines[0].endsWith(' 65535 f '), 'xref entry 0 must be free head');
+  for (let i = 1; i < entryLines.length; i++) {
+    const objOffset = Number(entryLines[i].slice(0, 10));
+    const expectedPrefix = `${i} 0 obj\n`;
+    assertEqual(
+      pdfAscii.slice(objOffset, objOffset + expectedPrefix.length),
+      expectedPrefix,
+      `xref object ${i} offset ${objOffset} must align with "${expectedPrefix.trim()}"`
+    );
+  }
+}
+
+test('buildMonthlyReportData + PDF covers active/closed cycles, custom start day, refunds, bills, goals, splits, and empty state', () => {
+  let today = '2026-10-20';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-10-16',
+    cycleStartDay: 15,
+    expectedMonthlyAllowancePaise: 150000, // Rs. 1,500.00
+    openingCashPaise: 100000, // Rs. 1,000.00
+    openingUpiPaise: 200000, // Rs. 2,000.00
+    openingSavingsPaise: 50000, // Rs. 500.00
+    rolloverMode: 'sweep_to_savings',
+  });
+
+  // Period 1 (custom cycle 15th -> 14th): 2026-10-15 .. 2026-11-14
+  const period1Key = getActivePeriod(store.getState()).periodKey;
+  assertEqual(period1Key, '2026-10-15', 'Custom cycleStartDay=15 must anchor period1 start');
+
+  // Allowance + Extra Income
+  store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 100000,
+    effectiveDate: '2026-10-20',
+    note: 'Pocket money',
+  });
+  store.logTransaction({
+    type: 'income',
+    source: 'freelance',
+    bucket: 'cash',
+    amountPaise: 25000,
+    effectiveDate: '2026-10-20',
+    note: 'Tutoring',
+  });
+
+  // Fixed Bills demonstrating Paid, Partial, Pending, Skipped
+  const rulePaid = store.addFixedRule({
+    title: 'Hostel WiFi Plan',
+    defaultAmountPaise: 20000,
+    dueDay: 16,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+  });
+  const rulePartial = store.addFixedRule({
+    title: 'Mess Maintenance Charge',
+    defaultAmountPaise: 30000,
+    dueDay: 17,
+    category: 'food_mess',
+    preferredBucket: 'cash',
+  });
+  store.addFixedRule({
+    title: 'Lab Fee Deposit',
+    defaultAmountPaise: 10000,
+    dueDay: 18,
+    category: 'academics',
+    preferredBucket: 'upi',
+  });
+  const ruleSkip = store.addFixedRule({
+    title: 'Gym Locker Subscription',
+    defaultAmountPaise: 15000,
+    dueDay: 19,
+    category: 'other',
+    preferredBucket: 'upi',
+  });
+
+  const inst1 = store.getState().fixedExpenseInstances[period1Key];
+  const findInst = (ruleId) => inst1.find((x) => x.ruleId === ruleId).instanceId;
+  store.payFixedBill({
+    instanceId: findInst(rulePaid.id),
+    amountPaise: 20000,
+    bucket: 'upi',
+    effectiveDate: '2026-10-20',
+    settleOnPayment: true,
+  });
+  store.payFixedBill({
+    instanceId: findInst(rulePartial.id),
+    amountPaise: 12000,
+    bucket: 'cash',
+    effectiveDate: '2026-10-20',
+    settleOnPayment: false,
+  });
+  store.skipFixedBill(findInst(ruleSkip.id));
+
+  // Variable expenses + linked refund + cross-wallet unlinked refund
+  const lunchRes = store.logTransaction({
+    type: 'expense',
+    amountPaise: 30000, // Rs. 300.00
+    bucket: 'upi',
+    category: 'food_mess',
+    effectiveDate: '2026-10-20', // Tuesday
+    note: 'Team lunch (canteen)',
+  });
+  store.logTransaction({
+    type: 'refund',
+    relatedEntryId: lunchRes.entry.id,
+    relatedEffectiveDate: '2026-10-20',
+    confirmCrossBucket: false,
+    category: 'food_mess',
+    amountPaise: 5000, // Net food = Rs. 250.00 on UPI
+    bucket: 'upi',
+    effectiveDate: '2026-10-20',
+  });
+  store.logTransaction({
+    type: 'expense',
+    amountPaise: 12000, // Rs. 120.00
+    bucket: 'cash',
+    category: 'travel',
+    effectiveDate: '2026-10-18', // Sunday
+    note: 'Auto fare',
+  });
+  store.logTransaction({
+    type: 'refund',
+    relatedEntryId: null,
+    relatedEffectiveDate: null,
+    confirmCrossBucket: false,
+    amountPaise: 2000, // Rs. 20.00 refunded to UPI against travel -> M-1 safe net = Rs. 100
+    bucket: 'upi',
+    category: 'travel',
+    effectiveDate: '2026-10-20',
+    note: 'Overcharge refund',
+  });
+
+  // Savings goal & friend split (Current Status snapshots)
+  const goal = store.addSavingsGoal({
+    name: 'Laptop & Exam Fund (2027) \\ Ready',
+    targetPaise: 100000,
+    targetDate: '2027-03-01',
+  });
+  store.contributeToGoal({ goalId: goal.id, amountPaise: 30000, source: 'savings' });
+  store.logTransaction({
+    type: 'expense',
+    amountPaise: 40000, // Rs. 400 UPI food_mess
+    bucket: 'upi',
+    category: 'food_mess',
+    effectiveDate: '2026-10-20',
+    note: 'Dinner split',
+    split: { friendName: 'Aarav & Riya (Hostel) \\ Room-12', owedPaise: 20000 },
+  });
+
+  // Check Period 1 report while Active
+  // Eligible expenses on Period 1:
+  // Fixed bills paid: WiFi(200 UPI) + Mess(120 Cash) = 320
+  // Variable net: Lunch(250 UPI) + DinnerSplit(400 UPI) + Auto(120 Cash) - UnlinkedRefund(20 UPI) = 750
+  // Total = 1,070.00 (107000 paise) -> Cash = 240.00 (24000), UPI = 830.00 (83000)
+  const activeReport = buildMonthlyReportData(store.getState(), period1Key, { today: '2026-10-20' });
+  assertEqual(activeReport.status, 'active', 'Period 1 report should initially reflect Active status');
+  assertEqual(activeReport.monthYearLabel, 'October - November 2026', 'Custom cycle across Oct-Nov must format month/year range');
+  assertEqual(activeReport.startDate, '2026-10-15');
+  assertEqual(activeReport.endDate, '2026-11-14');
+  assertEqual(activeReport.totalExpensesPaise, 107000, 'Reconciled expenses must combine fixed bills, variable spend, and refunds consistently');
+  assertEqual(activeReport.cashSpentPaise + activeReport.upiSpentPaise, activeReport.totalExpensesPaise, 'Cash + UPI must equal total expenses');
+  assertEqual(activeReport.cashPercent + activeReport.upiPercent, 100, 'Cash% + UPI% must total 100');
+  const categorySum = activeReport.categories.reduce((acc, c) => acc + c.amountPaise, 0);
+  assertEqual(categorySum, activeReport.totalExpensesPaise, 'Category totals must equal total expenses');
+  assertEqual(activeReport.highestSpendingDay.date, '2026-10-20', '2026-10-20 should be highest spending day');
+  assertEqual(activeReport.highestWeekday.weekdayName, 'Tuesday', '2026-10-20 is Tuesday -> highest spending weekday');
+  assertEqual(activeReport.totalIncomePaise, 125000, 'Allowance + Extra income = Rs. 1,250.00');
+  assertEqual(activeReport.remainingBudgetPaise, 43000, 'Allowance baseline 1500 - 1070 spent = 430 remaining');
+  assertEqual(activeReport.fixedBills.find((b) => b.status === 'paid').title, 'Hostel WiFi Plan');
+  assertEqual(activeReport.fixedBills.find((b) => b.status === 'partial').title, 'Mess Maintenance Charge');
+  assertEqual(activeReport.fixedBills.find((b) => b.status === 'pending').title, 'Lab Fee Deposit');
+  assertEqual(activeReport.fixedBills.find((b) => b.status === 'skipped').title, 'Gym Locker Subscription');
+  assertEqual(activeReport.savingsSnapshot.goals[0].savedPaise, 30000);
+  assertEqual(activeReport.pendingSettlements.totalOutstandingPaise, 20000);
+
+  const activePdf = generateMonthlyReportPdf(activeReport);
+  assertValidPdfStructure(activePdf);
+  assertEqual(activePdf.filename, 'budget-manager-report-2026-10-15.pdf');
+  assert(activePdf.pdfAscii.includes('October - November 2026'), 'PDF must contain period month/year title');
+  assert(activePdf.pdfAscii.includes('Status: Active'), 'PDF must display Active status');
+  assert(
+    activePdf.pdfAscii.includes('Current Status \\(As of Report Generation\\)'),
+    'PDF must label current snapshots with properly escaped literal parens'
+  );
+  assert(activePdf.pdfAscii.includes(formatPaisePDF(107000)), 'PDF must contain formatted Rs. total expenses');
+  assert(!activePdf.pdfAscii.includes('NaN'), 'PDF must never contain NaN');
+
+  // Advance into Period 2 (closes Period 1 and carries over Lab Fee Deposit pending bill)
+  today = '2026-11-16';
+  store.syncPeriodsToDate('2026-11-16');
+
+  const closedReport = buildMonthlyReportData(store.getState(), period1Key, { today: '2026-11-16' });
+  assertEqual(closedReport.status, 'closed', 'Period 1 report must reflect Closed status after rollover');
+  assert(
+    closedReport.fixedBills.some((b) => b.status === 'carried_over'),
+    'Closed period unpaid fixed bill must carry status carried_over'
+  );
+  const closedPdf = generateMonthlyReportPdf(closedReport);
+  assertValidPdfStructure(closedPdf);
+  assert(closedPdf.pdfAscii.includes('Status: Closed'), 'Closed report PDF must show Closed status');
+  assert(closedPdf.pdfAscii.includes('Carried Over'), 'Closed period PDF must label carried over fixed bills');
+
+  const period2Key = getActivePeriod(store.getState()).periodKey;
+  assertEqual(period2Key, '2026-11-15', 'Period 2 must begin on 2026-11-15');
+  const emptyActiveReport = buildMonthlyReportData(store.getState(), period2Key, { today: '2026-11-16' });
+  assertEqual(emptyActiveReport.totalExpensesPaise, 0, 'Empty period must have 0 paise expenses');
+  assert(
+    emptyActiveReport.fixedBills.some((b) => b.originPeriodKey === period1Key && b.status === 'pending'),
+    'Carried-over bill must appear pending in new period 2 with Period 1 origin'
+  );
+  const emptyPdf = generateMonthlyReportPdf(emptyActiveReport);
+  assertValidPdfStructure(emptyPdf);
+  assert(emptyPdf.pdfAscii.includes('No expenses in this period'), 'Empty period PDF must render empty spending state gracefully');
+});
+
+test('PDF generator handles multi-page pagination, page numbers, special characters, and long names cleanly', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-25' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    expectedMonthlyAllowancePaise: 500000,
+    openingCashPaise: 300000,
+    openingUpiPaise: 500000,
+  });
+
+  // Create 24 distinct daily spends + 8 fixed bills + 6 goals + 6 splits -> forces multi-page PDF (> 35 rows)
+  for (let day = 1; day <= 24; day++) {
+    const dStr = `2026-12-${String(day).padStart(2, '0')}`;
+    store.logTransaction({
+      type: 'expense',
+      amountPaise: 1500 + day * 100,
+      bucket: day % 2 === 0 ? 'upi' : 'cash',
+      category: 'food_mess',
+      effectiveDate: dStr,
+      note: `Meal #${day} (Campus) \\ Rs. check`,
+    });
+  }
+  for (let b = 1; b <= 8; b++) {
+    store.addFixedRule({
+      title: `University Dormitory Utility Maintenance Bill #${b} (Sec-A)`,
+      defaultAmountPaise: 5000,
+      dueDay: b,
+      category: 'utilities_recharge',
+      preferredBucket: 'upi',
+    });
+  }
+  for (let g = 1; g <= 6; g++) {
+    store.addSavingsGoal({
+      name: `Emergency Summer Internship Laptop #${g} (2027)`,
+      targetPaise: 50000,
+    });
+  }
+  for (let f = 1; f <= 6; f++) {
+    store.logTransaction({
+      type: 'expense',
+      amountPaise: 10000,
+      bucket: 'upi',
+      category: 'shopping',
+      effectiveDate: '2026-12-24',
+      note: `Group Order (Amazon) \\ Dec #${f}`,
+      split: {
+        friendName: `LongFriendName_${f} (Room \\ Hostel-B)`,
+        owedPaise: 5000,
+      },
+    });
+  }
+
+  const report = buildMonthlyReportData(store.getState(), '2026-12-01', { today: '2026-12-25' });
+  const pdf = generateMonthlyReportPdf(report);
+  assertValidPdfStructure(pdf);
+  assert(pdf.pageCount >= 2, `Expected multi-page PDF for dense period, got pageCount=${pdf.pageCount}`);
+  assert(pdf.pdfAscii.includes(`Page 1 of ${pdf.pageCount}`), 'Page 1 footer must match total pageCount');
+  assert(pdf.pdfAscii.includes(`Page ${pdf.pageCount} of ${pdf.pageCount}`), 'Last page footer must match total pageCount');
+  assert(pdf.pdfAscii.includes('...'), 'Overly long names must truncate with ellipsis cleanly');
+  assert(!pdf.pdfAscii.includes('₹'), 'PDF WinAnsi output must replace raw ₹ symbol with Rs.');
+});
+
+test('Dashboard Download PDF button exports PDF matching the selected Monthly Summary period', async () => {
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <header id="app-header"></header>
+    <main id="app-main"></main>
+    <nav id="app-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region"></div>
+  `;
+  const savedBody = Array.from(document.body.childNodes);
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  const origAnchorClick = HTMLAnchorElement.prototype.click;
+
+  const capturedDownloads = [];
+  URL.createObjectURL = (blob) => {
+    capturedDownloads.push({ blob, url: `blob:test-${capturedDownloads.length}` });
+    return `blob:test-${capturedDownloads.length - 1}`;
+  };
+  URL.revokeObjectURL = () => {};
+  HTMLAnchorElement.prototype.click = function () {
+    const latest = capturedDownloads[capturedDownloads.length - 1];
+    if (latest) latest.filename = this.download;
+  };
+
+  try {
+    let today = '2026-10-20';
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-10-05',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 100000,
+    });
+    store.logTransaction({
+      type: 'expense',
+      amountPaise: 12300,
+      bucket: 'upi',
+      category: 'food_mess',
+      effectiveDate: '2026-10-15',
+      note: 'October pizza',
+    });
+
+    // Roll over to November so dropdown shows both October (closed) and November (active)
+    today = '2026-11-05';
+    store.syncPeriodsToDate('2026-11-05');
+
+    mountApp({ store });
+
+    const periodSelect = document.querySelector('.summary-period-select');
+    const pdfBtn = document.querySelector('.summary-pdf-btn');
+    assert(Boolean(periodSelect), 'Monthly Summary must show period selector when multiple periods exist');
+    assert(Boolean(pdfBtn), 'Monthly Summary must render Download PDF button beside period selector');
+
+    // Switch Monthly Summary dropdown to October (2026-10-01)
+    periodSelect.value = '2026-10-01';
+    periodSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+    // Re-query rendered button after state/view re-render and click Download PDF
+    const updatedPdfBtn = document.querySelector('.summary-pdf-btn');
+    updatedPdfBtn.click();
+
+    assertEqual(capturedDownloads.length, 1, 'Clicking Download PDF must trigger one file download');
+    const dl = capturedDownloads[0];
+    assertEqual(dl.filename, 'budget-manager-report-2026-10-01.pdf', 'Filename must reflect selected October period');
+    assertEqual(dl.blob.type, 'application/pdf', 'Downloaded Blob MIME type must be application/pdf');
+
+    const text = await dl.blob.text();
+    assert(text.startsWith('%PDF-1.4\n'), 'Downloaded Blob must contain valid PDF-1.4 header');
+    assert(text.includes('October 2026'), 'Downloaded PDF must be scoped to selected October period');
+    assert(text.includes('Rs. 123.00'), 'Downloaded PDF must include October expense amount');
+  } finally {
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    HTMLAnchorElement.prototype.click = origAnchorClick;
     document.body.textContent = '';
     for (const node of savedBody) document.body.appendChild(node);
   }

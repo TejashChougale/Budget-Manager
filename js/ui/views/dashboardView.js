@@ -1,7 +1,9 @@
+import { buildMonthlyReportData } from '../../domain/analytics.js';
 import { MAX_GOAL_NAME_LENGTH, QUICK_EXPENSE_SHORTCUTS } from '../../domain/constants.js';
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
 import { selectDashboardViewModel } from '../../state/selectors.js';
-import { el, showToast } from '../dom.js';
+import { generateMonthlyReportPdf } from '../../storage/pdfReport.js';
+import { downloadBlob, el, showToast } from '../dom.js';
 import {
   CATEGORY_LABELS,
   describeLedgerEntry,
@@ -847,6 +849,29 @@ export function renderDashboardView(
     summaryPeriodControl = sel;
   }
 
+  const downloadPdfBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn--ghost btn--xs summary-pdf-btn',
+      'aria-label': `Download Monthly Report PDF for ${periodRangeText}`,
+      onClick: () => {
+        try {
+          const report = buildMonthlyReportData(store.getState(), vm.summaryPeriodKey, {
+            today: store.getToday(),
+          });
+          const pdf = generateMonthlyReportPdf(report);
+          downloadBlob(pdf.blob, 'application/pdf', pdf.filename);
+          showToast(`Downloaded ${pdf.filename}`, 'success');
+        } catch (err) {
+          showToast(err?.message || 'Could not generate PDF report.', 'danger');
+        }
+      },
+    },
+    createIcon('download', 14),
+    'Download PDF'
+  );
+
   const monthlySummaryCard = el(
     'section',
     { className: 'glass-card summary-card' },
@@ -854,7 +879,7 @@ export function renderDashboardView(
       'div',
       { className: 'card-head' },
       el('h2', { className: 'card-title' }, 'Monthly Summary'),
-      summaryPeriodControl
+      el('div', { className: 'summary-head-actions' }, summaryPeriodControl, downloadPdfBtn)
     )
   );
 

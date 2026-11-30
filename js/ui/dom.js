@@ -49,3 +49,19 @@ export function showToast(message, tone = 'info') {
   region.appendChild(toast);
   window.setTimeout(() => toast.remove(), 4200);
 }
+
+/**
+ * Triggers a browser file download for text, binary buffer, or Blob content.
+ * @param {string | Blob | Uint8Array} content
+ * @param {string} mimeType
+ * @param {string} filename
+ */
+export function downloadBlob(content, mimeType, filename) {
+  const blob = content instanceof Blob ? content : new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}

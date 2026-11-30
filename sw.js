@@ -1,4 +1,4 @@
-const CACHE_NAME = 'budget-manager-shell-v4';
+const CACHE_NAME = 'budget-manager-shell-v5';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -24,6 +24,7 @@ const APP_SHELL_ASSETS = [
   './js/storage/migrations.js',
   './js/storage/storageAdapter.js',
   './js/storage/backup.js',
+  './js/storage/pdfReport.js',
   './js/state/store.js',
   './js/state/selectors.js',
   './js/ui/dom.js',

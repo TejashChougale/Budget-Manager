@@ -8,7 +8,7 @@ import {
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
 import { getActivePeriod, getSortedPeriods } from '../../domain/periods.js';
 import { previewBackupJSON, parseAndValidateCSVImport } from '../../storage/backup.js';
-import { el, showToast } from '../dom.js';
+import { downloadBlob, el, showToast } from '../dom.js';
 import { CATEGORY_LABELS, formatCivilDateHuman, paiseToEditableString } from '../formatters.js';
 import { createIcon } from '../icons.js';
 
@@ -335,15 +335,6 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
     }
   });
 
-  function downloadBlob(content, mimeType, filename) {
-    const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  }
 
   const csvInput = el('input', {
     id: 'import-csv-input',
