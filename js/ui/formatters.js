@@ -73,10 +73,10 @@ export function paiseToEditableString(paise) {
 /**
  * Returns display title, subtitle, signed amount string, and tone for a LedgerEntry.
  * @param {object} entry
- * @param {{ showPaise?: boolean }} [options]
+ * @param {{ showPaise?: boolean, includeAmount?: boolean }} [options]
  */
-export function describeLedgerEntry(entry, { showPaise = true } = {}) {
-  const formattedAmt = formatPaiseINR(entry.amountPaise, { showPaise });
+export function describeLedgerEntry(entry, { showPaise = true, includeAmount = true } = {}) {
+  const formattedAmt = includeAmount ? formatPaiseINR(entry.amountPaise, { showPaise }) : '';
 
   switch (entry.type) {
     case 'allowance':

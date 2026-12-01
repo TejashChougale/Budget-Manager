@@ -127,10 +127,10 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     return pastChanged || todayChanged;
   }
 
-  function notify() {
+  function notify(meta = null) {
     const snapshot = structuredClone(currentState);
     for (const listener of listeners) {
-      listener(snapshot);
+      listener(snapshot, meta);
     }
   }
 
@@ -205,13 +205,13 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
 
     adapter.savePrimaryState(draft);
     currentState = draft;
-    notify();
+    notify({ reason: 'mutation' });
     return result;
   }
 
   function reloadFromStorage() {
     const result = init();
-    notify();
+    notify({ reason: 'reload' });
     return result;
   }
 
@@ -809,7 +809,7 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     adapter.savePrimaryState(validatedBackup);
     currentState = validatedBackup;
     startupNotice = null;
-    notify();
+    notify({ reason: 'backup_restore' });
     return structuredClone(currentState);
   }
 
@@ -820,7 +820,7 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     currentState = fresh;
     startupNotice = null;
     lastQuickSpendTap = null;
-    notify();
+    notify({ reason: 'reset' });
     return structuredClone(currentState);
   }
 

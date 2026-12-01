@@ -1,31 +1,269 @@
-import { selectHistoryGroups } from '../../state/selectors.js';
+import { EXPENSE_CATEGORIES } from '../../domain/constants.js';
+import { getSortedPeriods } from '../../domain/periods.js';
+import {
+  HISTORY_PAGE_SIZE,
+  countAdvancedHistoryFilters,
+  createDefaultHistoryFilters,
+  hasActiveHistoryFilters,
+  prepareHistorySearchContext,
+  selectHistoryResults,
+} from '../../state/selectors.js';
 import { el, showToast } from '../dom.js';
-import { describeLedgerEntry, formatDateGroupLabel } from '../formatters.js';
+import {
+  CATEGORY_LABELS,
+  formatCivilDateHuman,
+  formatDateGroupLabel,
+} from '../formatters.js';
 import { createIcon } from '../icons.js';
 
 /**
- * Renders the Transaction History view with filtering, date grouping, edit, and delete.
+ * Renders the Transaction History view with live search, advanced filters,
+ * sorting, incremental pagination, date grouping, edit, and two-step delete.
  * @param {object} store
  * @param {{
  *   onOpenEntryModal: (opts: object) => void,
- *   filterState?: { typeFilter: string, bucketFilter: string, query: string },
+ *   filterState?: object,
  *   onFilterChange?: (next: object) => void
  * }} opts
  */
-export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilterChange }) {
+export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilterChange } = {}) {
   const today = store.getToday();
-  const filters = filterState ?? { typeFilter: 'all', bucketFilter: 'all', query: '' };
+  let state = store.getState();
+  let historyContext = prepareHistorySearchContext(state);
+  const defaults = createDefaultHistoryFilters();
+  const filters = filterState ?? createDefaultHistoryFilters();
+  for (const [k, v] of Object.entries(defaults)) {
+    if (filters[k] === undefined) filters[k] = v;
+  }
+
   let confirmDeleteId = null;
 
   const root = el('section', { className: 'history-layout' });
   const listMount = el('div', { className: 'history-groups' });
+  const resultsCountEl = el('span', { className: 'history-results-count', 'aria-live': 'polite' });
+  const validationNoteEl = el('div', { className: 'history-filter-note', role: 'status', hidden: true });
+  const clearAllBtn = el('button', {
+    type: 'button',
+    className: 'btn btn--xs btn--ghost history-clear-btn',
+    hidden: true,
+    onClick: () => clearAllFilters(),
+  }, 'Clear All Filters');
 
-  function renderGroups() {
+  const sortedPeriods = [...getSortedPeriods(state)].reverse();
+  const findMatchingPeriodKey = (from, to) => {
+    if (!from || !to) return '';
+    const match = sortedPeriods.find((p) => p.startDate === from && p.endDate === to);
+    return match ? match.periodKey : '';
+  };
+
+  function resetPaginationAndConfirm() {
+    confirmDeleteId = null;
+    filters.visibleLimit = HISTORY_PAGE_SIZE;
+  }
+
+  function syncToolbarIndicators() {
+    const active = hasActiveHistoryFilters(filters);
+    clearAllBtn.hidden = !active;
+    const advCount = countAdvancedHistoryFilters(filters);
+    toggleAdvBtn.textContent = advCount > 0 ? `Filters (${advCount})` : 'Filters';
+    toggleAdvBtn.classList.toggle('history-toggle-btn--active', filters.advancedOpen || advCount > 0);
+    toggleAdvBtn.setAttribute('aria-expanded', filters.advancedOpen ? 'true' : 'false');
+    advancedPanel.hidden = !filters.advancedOpen;
+  }
+
+  function syncControlInputsFromFilters() {
+    for (const b of pillButtons) {
+      b.classList.toggle('filter-pill--active', b.dataset.val === filters.typeFilter);
+    }
+    searchInput.value = filters.query;
+    sortSelect.value = filters.sortBy;
+    bucketSelect.value = filters.bucketFilter;
+    categorySelect.value = filters.categoryFilter;
+    fromDateInput.value = filters.fromDate;
+    toDateInput.value = filters.toDate;
+    minAmountInput.value = filters.minAmountText;
+    maxAmountInput.value = filters.maxAmountText;
+    periodPresetSelect.value = findMatchingPeriodKey(filters.fromDate, filters.toDate);
+  }
+
+  function clearAllFilters() {
+    const keepExpanded = filters.advancedOpen;
+    Object.assign(filters, createDefaultHistoryFilters(), { advancedOpen: keepExpanded });
+    confirmDeleteId = null;
+    syncControlInputsFromFilters();
+    syncToolbarIndicators();
+    onFilterChange?.({ ...filters });
+    renderGroups();
+  }
+
+  function renderTransactionRow({ entry, info, permissions, metaLabel }, showInlineDate) {
+    const isConfirming = confirmDeleteId === entry.id;
+    const actionsEl = el('div', { className: 'tx-actions' });
+
+    if (permissions.editable || permissions.deletable) {
+      if (isConfirming && permissions.deletable) {
+        actionsEl.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--xs btn--danger',
+              onClick: () => {
+                try {
+                  store.deleteEntry(entry.id);
+                  confirmDeleteId = null;
+                  showToast('Transaction deleted.', 'info');
+                  if (root.isConnected) {
+                    renderGroups({ refreshState: true });
+                  }
+                } catch (err) {
+                  showToast(err.message || 'Unable to delete transaction.', 'danger');
+                }
+              },
+            },
+            'Confirm Delete'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--xs btn--ghost',
+              onClick: () => {
+                confirmDeleteId = null;
+                renderGroups();
+              },
+            },
+            'Cancel'
+          )
+        );
+      } else {
+        if (permissions.editable) {
+          actionsEl.appendChild(
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'icon-btn',
+                'aria-label': `Edit ${info.title}`,
+                title: 'Edit transaction',
+                onClick: () => onOpenEntryModal({ editingEntry: entry }),
+              },
+              createIcon('edit', 15)
+            )
+          );
+        }
+        if (permissions.deletable) {
+          actionsEl.appendChild(
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'icon-btn icon-btn--danger',
+                'aria-label': `Delete ${info.title}`,
+                title: 'Delete transaction',
+                onClick: () => {
+                  confirmDeleteId = entry.id;
+                  renderGroups();
+                },
+              },
+              createIcon('trash', 15)
+            )
+          );
+        } else {
+          actionsEl.appendChild(
+            el(
+              'span',
+              {
+                className: 'lock-tag',
+                title: permissions.lockReason || 'Linked repayments exist',
+                'aria-label': permissions.lockReason || 'Delete locked',
+              },
+              createIcon('lock', 14)
+            )
+          );
+        }
+      }
+    } else {
+      actionsEl.appendChild(
+        el(
+          'span',
+          {
+            className: 'lock-tag',
+            title: permissions.lockReason || 'Locked',
+            'aria-label': permissions.lockReason || 'Locked',
+          },
+          createIcon('lock', 14)
+        )
+      );
+    }
+
+    const subParts = [];
+    if (showInlineDate) {
+      subParts.push(formatCivilDateHuman(entry.effectiveDate));
+    }
+    subParts.push(info.typeLabel, info.walletLabel);
+    if (metaLabel && (!entry.note || !entry.note.toLowerCase().includes(metaLabel.toLowerCase()))) {
+      subParts.push(metaLabel);
+    }
+    if (entry.note) {
+      subParts.push(entry.note);
+    }
+
+    return el(
+      'div',
+      { className: 'tx-row tx-row--history' },
+      el('span', { className: `tx-icon tx-icon--${info.tone}` }, createIcon(info.icon, 16)),
+      el(
+        'div',
+        { className: 'tx-row__main' },
+        el('div', { className: 'tx-row__title' }, info.title),
+        el('div', { className: 'tx-row__sub' }, subParts.filter(Boolean).join(' · '))
+      ),
+      el(
+        'div',
+        { className: 'tx-row__right' },
+        el('div', { className: `tx-row__amt tabular tx-amt--${info.tone}` }, info.signedAmount),
+        actionsEl
+      )
+    );
+  }
+
+  function renderGroups({ refreshState = false } = {}) {
+    if (refreshState) {
+      state = store.getState();
+      historyContext = prepareHistorySearchContext(state);
+    }
     listMount.textContent = '';
-    const groups = selectHistoryGroups(store.getState(), filters);
+    const result = selectHistoryResults(state, filters, historyContext);
+    const active = hasActiveHistoryFilters(filters);
 
-    if (groups.length === 0) {
-      const hasAny = store.getState().ledger.length > 0;
+    if (result.validationMessage) {
+      validationNoteEl.textContent = result.validationMessage;
+      validationNoteEl.hidden = false;
+    } else {
+      validationNoteEl.textContent = '';
+      validationNoteEl.hidden = true;
+    }
+
+    if (result.totalLedgerCount === 0) {
+      resultsCountEl.textContent = '0 transactions';
+    } else if (active) {
+      const noun = result.totalMatchingCount === 1 ? 'transaction' : 'transactions';
+      resultsCountEl.textContent =
+        result.hasMore
+          ? `Showing ${result.visibleCount} of ${result.totalMatchingCount} matching ${noun}`
+          : `${result.totalMatchingCount} matching ${noun} (${result.totalLedgerCount} total)`;
+    } else {
+      const noun = result.totalMatchingCount === 1 ? 'transaction' : 'transactions';
+      resultsCountEl.textContent = result.hasMore
+        ? `Showing ${result.visibleCount} of ${result.totalMatchingCount} ${noun}`
+        : `${result.totalMatchingCount} ${noun}`;
+    }
+
+    syncToolbarIndicators();
+
+    if (result.groups.length === 0) {
+      const hasAny = result.totalLedgerCount > 0;
       listMount.appendChild(
         el(
           'div',
@@ -35,11 +273,20 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
             'p',
             {},
             hasAny
-              ? 'Try clearing your filter or search query.'
+              ? 'Try adjusting your search keywords, date range, or amount filters.'
               : 'Record your first income, expense, or transfer from the Dashboard.'
           ),
-          !hasAny
+          hasAny
             ? el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn--secondary btn--sm',
+                  onClick: () => clearAllFilters(),
+                },
+                'Clear All Filters'
+              )
+            : el(
                 'button',
                 {
                   type: 'button',
@@ -48,142 +295,55 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
                 },
                 'Add First Expense'
               )
-            : null
         )
       );
       return;
     }
 
-    for (const group of groups) {
+    const showInlineDate = result.layout === 'flat';
+    const sortTitle =
+      filters.sortBy === 'highest_amount'
+        ? 'Sorted by Highest Amount'
+        : 'Sorted by Lowest Amount';
+
+    for (const group of result.groups) {
       const card = el('div', { className: 'glass-card history-group' });
       card.appendChild(
-        el('div', { className: 'history-group__date' }, formatDateGroupLabel(group.date, today))
+        el(
+          'div',
+          { className: 'history-group__date' },
+          group.date ? formatDateGroupLabel(group.date, today) : sortTitle
+        )
       );
 
-      for (const { entry, permissions } of group.items) {
-        const info = describeLedgerEntry(entry, { showPaise: true });
-        const isConfirming = confirmDeleteId === entry.id;
-
-        const actionsEl = el('div', { className: 'tx-actions' });
-        if (permissions.editable || permissions.deletable) {
-          if (isConfirming && permissions.deletable) {
-            actionsEl.append(
-              el(
-                'button',
-                {
-                  type: 'button',
-                  className: 'btn btn--xs btn--danger',
-                  onClick: () => {
-                    try {
-                      store.deleteEntry(entry.id);
-                      confirmDeleteId = null;
-                      showToast('Transaction deleted.', 'info');
-                    } catch (err) {
-                      showToast(err.message || 'Unable to delete transaction.', 'danger');
-                    }
-                  },
-                },
-                'Confirm Delete'
-              ),
-              el(
-                'button',
-                {
-                  type: 'button',
-                  className: 'btn btn--xs btn--ghost',
-                  onClick: () => {
-                    confirmDeleteId = null;
-                    renderGroups();
-                  },
-                },
-                'Cancel'
-              )
-            );
-          } else {
-            if (permissions.editable) {
-              actionsEl.appendChild(
-                el(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'icon-btn',
-                    'aria-label': `Edit ${info.title}`,
-                    title: 'Edit transaction',
-                    onClick: () => onOpenEntryModal({ editingEntry: entry }),
-                  },
-                  createIcon('edit', 15)
-                )
-              );
-            }
-            if (permissions.deletable) {
-              actionsEl.appendChild(
-                el(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'icon-btn icon-btn--danger',
-                    'aria-label': `Delete ${info.title}`,
-                    title: 'Delete transaction',
-                    onClick: () => {
-                      confirmDeleteId = entry.id;
-                      renderGroups();
-                    },
-                  },
-                  createIcon('trash', 15)
-                )
-              );
-            } else {
-              actionsEl.appendChild(
-                el(
-                  'span',
-                  {
-                    className: 'lock-tag',
-                    title: permissions.lockReason || 'Linked repayments exist',
-                    'aria-label': permissions.lockReason || 'Delete locked',
-                  },
-                  createIcon('lock', 14)
-                )
-              );
-            }
-          }
-        } else {
-          actionsEl.appendChild(
-            el(
-              'span',
-              {
-                className: 'lock-tag',
-                title: permissions.lockReason || 'Locked',
-                'aria-label': permissions.lockReason || 'Locked',
-              },
-              createIcon('lock', 14)
-            )
-          );
-        }
-
-        const row = el(
-          'div',
-          { className: 'tx-row tx-row--history' },
-          el('span', { className: `tx-icon tx-icon--${info.tone}` }, createIcon(info.icon, 16)),
-          el(
-            'div',
-            { className: 'tx-row__main' },
-            el('div', { className: 'tx-row__title' }, info.title),
-            el(
-              'div',
-              { className: 'tx-row__sub' },
-              `${info.typeLabel} · ${info.walletLabel}${entry.note ? ` · ${entry.note}` : ''}`
-            )
-          ),
-          el(
-            'div',
-            { className: 'tx-row__right' },
-            el('div', { className: `tx-row__amt tabular tx-amt--${info.tone}` }, info.signedAmount),
-            actionsEl
-          )
-        );
-        card.appendChild(row);
+      for (const item of group.items) {
+        card.appendChild(renderTransactionRow(item, showInlineDate));
       }
 
       listMount.appendChild(card);
+    }
+
+    if (result.hasMore) {
+      const nextBatch = Math.min(HISTORY_PAGE_SIZE, result.remainingCount);
+      listMount.appendChild(
+        el(
+          'div',
+          { className: 'history-pagination' },
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--secondary btn--sm history-show-more-btn',
+              onClick: () => {
+                filters.visibleLimit += HISTORY_PAGE_SIZE;
+                onFilterChange?.({ ...filters });
+                renderGroups();
+              },
+            },
+            `Show More (+${nextBatch}, ${result.remainingCount} remaining)`
+          )
+        )
+      );
     }
   }
 
@@ -195,7 +355,11 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     ['refund', 'Repayments'],
   ];
 
-  const pillsRow = el('div', { className: 'filter-pills', role: 'group', 'aria-label': 'Filter by transaction type' });
+  const pillsRow = el('div', {
+    className: 'filter-pills',
+    role: 'group',
+    'aria-label': 'Filter by transaction type',
+  });
   const pillButtons = [];
 
   for (const [val, label] of typeTabs) {
@@ -206,6 +370,7 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
         className: `filter-pill ${filters.typeFilter === val ? 'filter-pill--active' : ''}`,
         onClick: () => {
           filters.typeFilter = val;
+          resetPaginationAndConfirm();
           for (const b of pillButtons) {
             b.classList.toggle('filter-pill--active', b.dataset.val === val);
           }
@@ -220,12 +385,60 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     pillsRow.appendChild(btn);
   }
 
+  const searchInput = el('input', {
+    type: 'search',
+    placeholder: 'Search notes, category, bill, or friend...',
+    'aria-label': 'Search transactions',
+    value: filters.query,
+    onInput: () => {
+      filters.query = searchInput.value;
+      resetPaginationAndConfirm();
+      onFilterChange?.({ ...filters });
+      renderGroups();
+    },
+  });
+
+  const sortSelect = el(
+    'select',
+    {
+      className: 'history-sort-select',
+      'aria-label': 'Sort transactions',
+      onChange: () => {
+        filters.sortBy = sortSelect.value;
+        resetPaginationAndConfirm();
+        onFilterChange?.({ ...filters });
+        renderGroups();
+      },
+    },
+    el('option', { value: 'newest', selected: filters.sortBy === 'newest' }, 'Newest first'),
+    el('option', { value: 'oldest', selected: filters.sortBy === 'oldest' }, 'Oldest first'),
+    el('option', { value: 'highest_amount', selected: filters.sortBy === 'highest_amount' }, 'Highest amount'),
+    el('option', { value: 'lowest_amount', selected: filters.sortBy === 'lowest_amount' }, 'Lowest amount')
+  );
+
+  const toggleAdvBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn--secondary btn--sm history-toggle-btn',
+      'aria-expanded': filters.advancedOpen ? 'true' : 'false',
+      onClick: () => {
+        filters.advancedOpen = !filters.advancedOpen;
+        syncToolbarIndicators();
+        onFilterChange?.({ ...filters });
+      },
+    },
+    'Filters'
+  );
+
   const bucketSelect = el(
     'select',
     {
+      id: 'history-filter-bucket',
       'aria-label': 'Filter by wallet',
       onChange: () => {
         filters.bucketFilter = bucketSelect.value;
+        resetPaginationAndConfirm();
         onFilterChange?.({ ...filters });
         renderGroups();
       },
@@ -236,17 +449,136 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     el('option', { value: 'savings', selected: filters.bucketFilter === 'savings' }, 'Savings')
   );
 
-  const searchInput = el('input', {
-    type: 'search',
-    placeholder: 'Search note or category...',
-    'aria-label': 'Search transactions',
-    value: filters.query,
+  const categorySelect = el(
+    'select',
+    {
+      id: 'history-filter-category',
+      'aria-label': 'Filter by category',
+      onChange: () => {
+        filters.categoryFilter = categorySelect.value;
+        resetPaginationAndConfirm();
+        onFilterChange?.({ ...filters });
+        renderGroups();
+      },
+    },
+    el('option', { value: 'all', selected: filters.categoryFilter === 'all' }, 'All Categories'),
+    ...EXPENSE_CATEGORIES.map((cat) =>
+      el(
+        'option',
+        { value: cat, selected: filters.categoryFilter === cat },
+        CATEGORY_LABELS[cat] || cat
+      )
+    )
+  );
+
+  const matchingPeriodKey = findMatchingPeriodKey(filters.fromDate, filters.toDate);
+  const periodPresetSelect = el(
+    'select',
+    {
+      id: 'history-filter-period',
+      'aria-label': 'Filter by budget period',
+      onChange: () => {
+        const pickedKey = periodPresetSelect.value;
+        if (!pickedKey) {
+          filters.fromDate = '';
+          filters.toDate = '';
+        } else {
+          const period = sortedPeriods.find((p) => p.periodKey === pickedKey);
+          if (period) {
+            filters.fromDate = period.startDate;
+            filters.toDate = period.endDate;
+          }
+        }
+        fromDateInput.value = filters.fromDate;
+        toDateInput.value = filters.toDate;
+        resetPaginationAndConfirm();
+        onFilterChange?.({ ...filters });
+        renderGroups();
+      },
+    },
+    el('option', { value: '', selected: matchingPeriodKey === '' }, 'All Dates / Custom'),
+    ...sortedPeriods.map((p) =>
+      el(
+        'option',
+        { value: p.periodKey, selected: matchingPeriodKey === p.periodKey },
+        `${formatCivilDateHuman(p.startDate)} – ${formatCivilDateHuman(p.endDate)}${p.status === 'active' ? ' (Active)' : ''}`
+      )
+    )
+  );
+
+  const fromDateInput = el('input', {
+    id: 'history-filter-from',
+    type: 'date',
+    'aria-label': 'From date',
+    value: filters.fromDate,
     onInput: () => {
-      filters.query = searchInput.value;
+      filters.fromDate = fromDateInput.value;
+      periodPresetSelect.value = findMatchingPeriodKey(filters.fromDate, filters.toDate);
+      resetPaginationAndConfirm();
       onFilterChange?.({ ...filters });
       renderGroups();
     },
   });
+
+  const toDateInput = el('input', {
+    id: 'history-filter-to',
+    type: 'date',
+    'aria-label': 'To date',
+    value: filters.toDate,
+    onInput: () => {
+      filters.toDate = toDateInput.value;
+      periodPresetSelect.value = findMatchingPeriodKey(filters.fromDate, filters.toDate);
+      resetPaginationAndConfirm();
+      onFilterChange?.({ ...filters });
+      renderGroups();
+    },
+  });
+
+  const minAmountInput = el('input', {
+    id: 'history-filter-min-amount',
+    type: 'text',
+    inputMode: 'decimal',
+    placeholder: 'Min ₹ (e.g. 50)',
+    'aria-label': 'Minimum amount in rupees',
+    value: filters.minAmountText,
+    onInput: () => {
+      filters.minAmountText = minAmountInput.value;
+      resetPaginationAndConfirm();
+      onFilterChange?.({ ...filters });
+      renderGroups();
+    },
+  });
+
+  const maxAmountInput = el('input', {
+    id: 'history-filter-max-amount',
+    type: 'text',
+    inputMode: 'decimal',
+    placeholder: 'Max ₹ (e.g. 500)',
+    'aria-label': 'Maximum amount in rupees',
+    value: filters.maxAmountText,
+    onInput: () => {
+      filters.maxAmountText = maxAmountInput.value;
+      resetPaginationAndConfirm();
+      onFilterChange?.({ ...filters });
+      renderGroups();
+    },
+  });
+
+  const advancedPanel = el(
+    'div',
+    { className: 'history-advanced-filters', hidden: !filters.advancedOpen },
+    el(
+      'div',
+      { className: 'form-grid' },
+      el('div', { className: 'field' }, el('label', { for: 'history-filter-bucket' }, 'Payment Method'), bucketSelect),
+      el('div', { className: 'field' }, el('label', { for: 'history-filter-category' }, 'Category'), categorySelect),
+      el('div', { className: 'field history-field-span' }, el('label', { for: 'history-filter-period' }, 'Budget Period Preset'), periodPresetSelect),
+      el('div', { className: 'field' }, el('label', { for: 'history-filter-from' }, 'From Date'), fromDateInput),
+      el('div', { className: 'field' }, el('label', { for: 'history-filter-to' }, 'To Date'), toDateInput),
+      el('div', { className: 'field' }, el('label', { for: 'history-filter-min-amount' }, 'Min Amount (₹)'), minAmountInput),
+      el('div', { className: 'field' }, el('label', { for: 'history-filter-max-amount' }, 'Max Amount (₹)'), maxAmountInput)
+    )
+  );
 
   const filterCard = el(
     'div',
@@ -266,7 +598,15 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
       )
     ),
     pillsRow,
-    el('div', { className: 'history-search-row' }, searchInput, bucketSelect)
+    el(
+      'div',
+      { className: 'history-search-row' },
+      searchInput,
+      el('div', { className: 'history-search-controls' }, sortSelect, toggleAdvBtn)
+    ),
+    advancedPanel,
+    validationNoteEl,
+    el('div', { className: 'history-results-bar' }, resultsCountEl, clearAllBtn)
   );
 
   root.append(filterCard, listMount);

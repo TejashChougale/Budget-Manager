@@ -1,4 +1,5 @@
 import { STORAGE_KEYS } from './domain/constants.js';
+import { createDefaultHistoryFilters } from './state/selectors.js';
 import { createStore } from './state/store.js';
 import { el, showToast } from './ui/dom.js';
 import { createIcon } from './ui/icons.js';
@@ -43,7 +44,7 @@ export function mountApp({ store = createStore() } = {}) {
   let selectedQuickBucket = null;
   let prevDefaultSpendBucket = store.getState().settings.defaultSpendBucket;
   let prevOnboardingCompleted = store.getState().onboardingCompleted;
-  const historyFilters = { typeFilter: 'all', bucketFilter: 'all', query: '' };
+  const historyFilters = createDefaultHistoryFilters();
 
   const mainEl = document.getElementById('app-main');
   const topNavEl = document.getElementById('top-nav');
@@ -165,6 +166,8 @@ export function mountApp({ store = createStore() } = {}) {
 
     if (!state.onboardingCompleted && prevOnboardingCompleted) {
       selectedQuickBucket = null;
+      summaryPeriodKey = null;
+      Object.assign(historyFilters, createDefaultHistoryFilters());
     } else if (state.settings.defaultSpendBucket !== prevDefaultSpendBucket) {
       selectedQuickBucket = null;
     }
@@ -233,7 +236,14 @@ export function mountApp({ store = createStore() } = {}) {
     });
   }
 
-  store.subscribe(render);
+  store.subscribe((_nextState, meta) => {
+    if (meta?.reason === 'backup_restore' || meta?.reason === 'reset' || meta?.reason === 'reload') {
+      Object.assign(historyFilters, createDefaultHistoryFilters());
+      selectedQuickBucket = null;
+      summaryPeriodKey = null;
+    }
+    render();
+  });
   render();
 
   return { store, navigate, render };

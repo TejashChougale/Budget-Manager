@@ -5,24 +5,84 @@ import {
   getNegativeSpendWarnings,
   sortLedgerChronologically,
 } from '../domain/balances.js';
+import { isValidCivilDate } from '../domain/dates.js';
 import { deriveFixedInstanceState } from '../domain/fixedExpenses.js';
 import {
   computeGoalProgress,
   computeLeftoverForGoalTransfer,
   computeTotalAllocatedGoalsPaise,
 } from '../domain/goals.js';
-import { addPaise, subPaise, toSafePaiseNumber } from '../domain/money.js';
+import { addPaise, parseINRToPaise, subPaise, toSafePaiseNumber } from '../domain/money.js';
 import { getActivePeriod, getSortedPeriods } from '../domain/periods.js';
 import { computeSafeToSpend } from '../domain/safeToSpend.js';
 import { selectSplitSummary } from '../domain/splits.js';
+import {
+  BUCKET_LABELS,
+  CATEGORY_LABELS,
+  INCOME_SOURCE_LABELS,
+  describeLedgerEntry,
+} from '../ui/formatters.js';
+
+export const HISTORY_PAGE_SIZE = 50;
+
+export const DEFAULT_HISTORY_FILTERS = Object.freeze({
+  typeFilter: 'all',
+  bucketFilter: 'all',
+  categoryFilter: 'all',
+  fromDate: '',
+  toDate: '',
+  minAmountText: '',
+  maxAmountText: '',
+  sortBy: 'newest',
+  query: '',
+  visibleLimit: HISTORY_PAGE_SIZE,
+  advancedOpen: false,
+});
 
 /**
- * Determines whether a ledger entry can be edited or deleted under Revision 7 rules.
- * @param {object} entry
- * @param {object} state
- * @returns {{ editable: boolean, deletable: boolean, lockReason: string | null }}
+ * Returns a fresh mutable filter state object initialized to default history settings.
+ * @returns {object}
  */
-export function getEntryPermissions(entry, state) {
+export function createDefaultHistoryFilters() {
+  return { ...DEFAULT_HISTORY_FILTERS };
+}
+
+/**
+ * Determines whether any filter, query, or non-default sort is active.
+ * @param {object} [filters]
+ * @returns {boolean}
+ */
+export function hasActiveHistoryFilters(filters = {}) {
+  return (
+    (filters.typeFilter ?? 'all') !== 'all' ||
+    (filters.bucketFilter ?? 'all') !== 'all' ||
+    (filters.categoryFilter ?? 'all') !== 'all' ||
+    Boolean(filters.fromDate) ||
+    Boolean(filters.toDate) ||
+    Boolean(String(filters.minAmountText ?? '').trim()) ||
+    Boolean(String(filters.maxAmountText ?? '').trim()) ||
+    (filters.sortBy ?? 'newest') !== 'newest' ||
+    Boolean(String(filters.query ?? '').trim())
+  );
+}
+
+/**
+ * Counts active controls inside the expandable advanced filter drawer.
+ * @param {object} [filters]
+ * @returns {number}
+ */
+export function countAdvancedHistoryFilters(filters = {}) {
+  let count = 0;
+  if ((filters.bucketFilter ?? 'all') !== 'all') count += 1;
+  if ((filters.categoryFilter ?? 'all') !== 'all') count += 1;
+  if (filters.fromDate || filters.toDate) count += 1;
+  if (String(filters.minAmountText ?? '').trim() || String(filters.maxAmountText ?? '').trim()) {
+    count += 1;
+  }
+  return count;
+}
+
+function getEntryPermissionsFast(entry, state, linkedRefundParents) {
   if (entry.type === 'adjustment' && entry.reason === 'opening_balance') {
     return {
       editable: false,
@@ -45,10 +105,7 @@ export function getEntryPermissions(entry, state) {
       lockReason: 'Closed period transactions cannot be modified.',
     };
   }
-  const hasLinkedRefund = state.ledger.some(
-    (e) => e.type === 'refund' && e.relatedEntryId === entry.id
-  );
-  if (hasLinkedRefund) {
+  if (linkedRefundParents.has(entry.id)) {
     return {
       editable: true,
       deletable: false,
@@ -56,6 +113,22 @@ export function getEntryPermissions(entry, state) {
     };
   }
   return { editable: true, deletable: true, lockReason: null };
+}
+
+/**
+ * Determines whether a ledger entry can be edited or deleted under Revision 7 rules.
+ * @param {object} entry
+ * @param {object} state
+ * @returns {{ editable: boolean, deletable: boolean, lockReason: string | null }}
+ */
+export function getEntryPermissions(entry, state) {
+  const linkedRefundParents = new Set();
+  for (const e of state.ledger || []) {
+    if (e.type === 'refund' && e.relatedEntryId) {
+      linkedRefundParents.add(e.relatedEntryId);
+    }
+  }
+  return getEntryPermissionsFast(entry, state, linkedRefundParents);
 }
 
 /**
@@ -283,70 +356,287 @@ export function selectDashboardViewModel(state, today, { summaryPeriodKey = null
   };
 }
 
-/**
- * Selects filtered and date-grouped transaction history.
- * @param {object} state
- * @param {{ typeFilter?: string, bucketFilter?: string, query?: string }} [filters]
- */
-export function selectHistoryGroups(
-  state,
-  { typeFilter = 'all', bucketFilter = 'all', query = '' } = {}
-) {
-  const q = query.trim().toLowerCase();
-  const reverseOrdered = [...sortLedgerChronologically(state.ledger)].reverse();
+function parseAmountFilterBound(rawText) {
+  const trimmed = String(rawText ?? '').trim();
+  if (!trimmed) return { valid: true, paise: null };
+  try {
+    return { valid: true, paise: parseINRToPaise(trimmed, { allowZero: true }) };
+  } catch {
+    return { valid: false, paise: null };
+  }
+}
 
-  const filtered = reverseOrdered.filter((entry) => {
+function compareChronoDesc(a, b) {
+  if (a.effectiveDate !== b.effectiveDate) {
+    return a.effectiveDate > b.effectiveDate ? -1 : 1;
+  }
+  if (a.createdAt !== b.createdAt) {
+    return a.createdAt > b.createdAt ? -1 : 1;
+  }
+  if (a.id !== b.id) {
+    return a.id > b.id ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Builds single-pass lookup tables and pre-lowercased search strings for History filtering,
+ * avoiding repeated state cloning, Intl formatting, and split/bill scans while typing.
+ * @param {object} state
+ */
+export function prepareHistorySearchContext(state) {
+  const ledger = state?.ledger || [];
+  const linkedRefundParents = new Set();
+  for (const e of ledger) {
+    if (e.type === 'refund' && e.relatedEntryId) {
+      linkedRefundParents.add(e.relatedEntryId);
+    }
+  }
+
+  const fixedTitleByInstanceId = new Map();
+  if (state?.fixedExpenseInstances) {
+    for (const instances of Object.values(state.fixedExpenseInstances)) {
+      if (!Array.isArray(instances)) continue;
+      for (const inst of instances) {
+        if (inst?.instanceId && inst.titleSnapshot) {
+          fixedTitleByInstanceId.set(inst.instanceId, inst.titleSnapshot);
+        }
+      }
+    }
+  }
+
+  const splitById = new Map();
+  const friendsBySourceEntryId = new Map();
+  for (const split of state?.splitRecords || []) {
+    splitById.set(split.id, split);
+    if (!friendsBySourceEntryId.has(split.sourceEntryId)) {
+      friendsBySourceEntryId.set(split.sourceEntryId, []);
+    }
+    friendsBySourceEntryId.get(split.sourceEntryId).push(split.friendName);
+  }
+
+  const hayByEntryId = new Map();
+  for (const entry of ledger) {
+    const desc = describeLedgerEntry(entry, { includeAmount: false });
+    const fixedTitle =
+      entry.type === 'fixed_expense' && entry.instanceId
+        ? fixedTitleByInstanceId.get(entry.instanceId) || ''
+        : '';
+    const splitFriends = [];
+    if (entry.type === 'refund' && entry.splitId) {
+      const sp = splitById.get(entry.splitId);
+      if (sp?.friendName) splitFriends.push(sp.friendName);
+    }
+    const attachedFriends = friendsBySourceEntryId.get(entry.id);
+    if (attachedFriends) splitFriends.push(...attachedFriends);
+
+    hayByEntryId.set(
+      entry.id,
+      [
+        entry.note || '',
+        desc.title,
+        desc.typeLabel,
+        desc.walletLabel,
+        entry.category || '',
+        CATEGORY_LABELS[entry.category] || '',
+        entry.source || '',
+        INCOME_SOURCE_LABELS[entry.source] || '',
+        entry.type || '',
+        entry.transferKind || '',
+        entry.bucket || '',
+        BUCKET_LABELS[entry.bucket] || '',
+        entry.fromBucket || '',
+        BUCKET_LABELS[entry.fromBucket] || '',
+        entry.toBucket || '',
+        BUCKET_LABELS[entry.toBucket] || '',
+        fixedTitle,
+        ...splitFriends,
+      ]
+        .join(' ')
+        .toLowerCase()
+    );
+  }
+
+  return {
+    linkedRefundParents,
+    fixedTitleByInstanceId,
+    splitById,
+    friendsBySourceEntryId,
+    hayByEntryId,
+  };
+}
+
+/**
+ * Evaluates read-only search, multi-criteria filters, sorting, and incremental pagination
+ * over the ledger while keeping balances, refunds, and accounting calculations untouched.
+ *
+ * @param {object} state
+ * @param {object} [filters]
+ * @param {ReturnType<typeof prepareHistorySearchContext>} [preparedContext]
+ */
+export function selectHistoryResults(state, filters = {}, preparedContext = null) {
+  const ledger = state?.ledger || [];
+  const typeFilter = filters.typeFilter ?? 'all';
+  const bucketFilter = filters.bucketFilter ?? 'all';
+  const categoryFilter = filters.categoryFilter ?? 'all';
+  const fromDateRaw = String(filters.fromDate ?? '').trim();
+  const toDateRaw = String(filters.toDate ?? '').trim();
+  const sortBy = filters.sortBy ?? 'newest';
+  const q = String(filters.query ?? '').trim().toLowerCase();
+  const visibleLimit =
+    Number.isInteger(filters.visibleLimit) && filters.visibleLimit > 0
+      ? filters.visibleLimit
+      : HISTORY_PAGE_SIZE;
+
+  const minBound = parseAmountFilterBound(filters.minAmountText);
+  const maxBound = parseAmountFilterBound(filters.maxAmountText);
+
+  const fromValid = !fromDateRaw || isValidCivilDate(fromDateRaw);
+  const toValid = !toDateRaw || isValidCivilDate(toDateRaw);
+
+  let validationMessage = null;
+  if (!fromValid || !toValid) {
+    validationMessage = 'Enter valid dates (YYYY-MM-DD) for date range filtering.';
+  } else if (fromDateRaw && toDateRaw && fromDateRaw > toDateRaw) {
+    validationMessage = 'From date cannot be later than To date.';
+  } else if (!minBound.valid || !maxBound.valid) {
+    validationMessage = 'Enter a valid INR amount (e.g. 120 or 1,200.50). Ignored incomplete amount.';
+  } else if (
+    minBound.paise !== null &&
+    maxBound.paise !== null &&
+    BigInt(minBound.paise) > BigInt(maxBound.paise)
+  ) {
+    validationMessage = 'Minimum amount cannot exceed maximum amount.';
+  }
+
+  const ctx = preparedContext ?? prepareHistorySearchContext(state);
+  const {
+    linkedRefundParents,
+    fixedTitleByInstanceId,
+    splitById,
+    friendsBySourceEntryId,
+    hayByEntryId,
+  } = ctx;
+
+  const minBig = minBound.valid && minBound.paise !== null ? BigInt(minBound.paise) : null;
+  const maxBig = maxBound.valid && maxBound.paise !== null ? BigInt(maxBound.paise) : null;
+
+  const matching = [];
+  for (const entry of ledger) {
     if (typeFilter === 'income') {
-      if (entry.type !== 'allowance' && entry.type !== 'income') return false;
+      if (entry.type !== 'allowance' && entry.type !== 'income') continue;
     } else if (typeFilter === 'expense') {
-      if (entry.type !== 'expense' && entry.type !== 'fixed_expense') return false;
+      if (entry.type !== 'expense' && entry.type !== 'fixed_expense') continue;
     } else if (typeFilter === 'transfer') {
-      if (entry.type !== 'transfer') return false;
+      if (entry.type !== 'transfer') continue;
     } else if (typeFilter === 'refund') {
-      if (entry.type !== 'refund') return false;
+      if (entry.type !== 'refund') continue;
     } else if (typeFilter === 'adjustment') {
-      if (entry.type !== 'adjustment') return false;
+      if (entry.type !== 'adjustment') continue;
     }
 
     if (bucketFilter !== 'all') {
       if (entry.type === 'transfer') {
-        if (entry.fromBucket !== bucketFilter && entry.toBucket !== bucketFilter) return false;
+        if (entry.fromBucket !== bucketFilter && entry.toBucket !== bucketFilter) continue;
       } else if (entry.bucket !== bucketFilter) {
-        return false;
+        continue;
       }
     }
 
+    if (categoryFilter !== 'all') {
+      if (entry.category !== categoryFilter) continue;
+    }
+
+    if (fromValid && fromDateRaw && entry.effectiveDate < fromDateRaw) continue;
+    if (toValid && toDateRaw && entry.effectiveDate > toDateRaw) continue;
+
+    const amtBig = BigInt(entry.amountPaise);
+    if (minBig !== null && amtBig < minBig) continue;
+    if (maxBig !== null && amtBig > maxBig) continue;
+
     if (q.length > 0) {
-      const hay = [
-        entry.note || '',
-        entry.category || '',
-        entry.source || '',
-        entry.type || '',
-        entry.bucket || '',
-        entry.fromBucket || '',
-        entry.toBucket || '',
-      ]
-        .join(' ')
-        .toLowerCase();
-      if (!hay.includes(q)) return false;
+      const hay = hayByEntryId.get(entry.id) || '';
+      if (!hay.includes(q)) continue;
     }
 
-    return true;
-  });
-
-  const groupsMap = new Map();
-  for (const entry of filtered) {
-    if (!groupsMap.has(entry.effectiveDate)) {
-      groupsMap.set(entry.effectiveDate, []);
-    }
-    groupsMap.get(entry.effectiveDate).push({
-      entry,
-      permissions: getEntryPermissions(entry, state),
-    });
+    matching.push(entry);
   }
 
-  return Array.from(groupsMap.entries()).map(([date, items]) => ({
-    date,
-    items,
-  }));
+  matching.sort((a, b) => {
+    if (sortBy === 'oldest') {
+      return compareChronoDesc(b, a);
+    }
+    if (sortBy === 'highest_amount') {
+      const diff = BigInt(b.amountPaise) - BigInt(a.amountPaise);
+      if (diff !== 0n) return diff > 0n ? 1 : -1;
+      return compareChronoDesc(a, b);
+    }
+    if (sortBy === 'lowest_amount') {
+      const diff = BigInt(a.amountPaise) - BigInt(b.amountPaise);
+      if (diff !== 0n) return diff > 0n ? 1 : -1;
+      return compareChronoDesc(a, b);
+    }
+    return compareChronoDesc(a, b);
+  });
+
+  const totalMatchingCount = matching.length;
+  const visibleEntries = matching.slice(0, visibleLimit);
+  const isAmountSort = sortBy === 'highest_amount' || sortBy === 'lowest_amount';
+
+  const enrichEntry = (entry) => {
+    const fixedTitle =
+      entry.type === 'fixed_expense' && entry.instanceId
+        ? fixedTitleByInstanceId.get(entry.instanceId) || null
+        : null;
+    let friendLabel = null;
+    if (entry.type === 'refund' && entry.splitId) {
+      friendLabel = splitById.get(entry.splitId)?.friendName || null;
+    } else if (friendsBySourceEntryId.has(entry.id)) {
+      friendLabel = `Split: ${friendsBySourceEntryId.get(entry.id).join(', ')}`;
+    }
+    const metaLabel = fixedTitle || friendLabel || null;
+    return {
+      entry,
+      info: describeLedgerEntry(entry, { showPaise: true }),
+      permissions: getEntryPermissionsFast(entry, state, linkedRefundParents),
+      metaLabel,
+    };
+  };
+
+  let groups;
+  if (isAmountSort) {
+    groups =
+      visibleEntries.length > 0
+        ? [{ date: null, items: visibleEntries.map(enrichEntry) }]
+        : [];
+  } else {
+    const groupsMap = new Map();
+    for (const entry of visibleEntries) {
+      if (!groupsMap.has(entry.effectiveDate)) {
+        groupsMap.set(entry.effectiveDate, []);
+      }
+      groupsMap.get(entry.effectiveDate).push(enrichEntry(entry));
+    }
+    groups = Array.from(groupsMap.entries()).map(([date, items]) => ({ date, items }));
+  }
+
+  return {
+    layout: isAmountSort ? 'flat' : 'grouped',
+    groups,
+    totalLedgerCount: ledger.length,
+    totalMatchingCount,
+    visibleCount: visibleEntries.length,
+    hasMore: visibleEntries.length < totalMatchingCount,
+    remainingCount: totalMatchingCount - visibleEntries.length,
+    validationMessage,
+  };
+}
+
+/**
+ * Backward-compatible selector returning grouped filtered transaction history arrays.
+ * @param {object} state
+ * @param {object} [filters]
+ */
+export function selectHistoryGroups(state, filters = {}) {
+  return selectHistoryResults(state, filters).groups;
 }

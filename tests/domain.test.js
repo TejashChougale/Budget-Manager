@@ -42,7 +42,14 @@ import {
 import { calculateSafeDailySpend, computeSafeToSpend } from '../js/domain/safeToSpend.js';
 import { deriveSplitRecordState } from '../js/domain/splits.js';
 import { validateStateInvariants } from '../js/domain/validation.js';
-import { selectCategoryBreakdown, selectDashboardViewModel } from '../js/state/selectors.js';
+import {
+  HISTORY_PAGE_SIZE,
+  countAdvancedHistoryFilters,
+  selectCategoryBreakdown,
+  selectDashboardViewModel,
+  selectHistoryGroups,
+  selectHistoryResults,
+} from '../js/state/selectors.js';
 import { createStore } from '../js/state/store.js';
 import { parseAndValidateCSVImport, parseRFC4180CSV, previewBackupJSON } from '../js/storage/backup.js';
 import { migrateState } from '../js/storage/migrations.js';
@@ -1809,6 +1816,567 @@ test('Dashboard Download PDF button exports PDF matching the selected Monthly Su
     URL.createObjectURL = origCreateObjectURL;
     URL.revokeObjectURL = origRevokeObjectURL;
     HTMLAnchorElement.prototype.click = origAnchorClick;
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('history selector: multi-field search, combined filters, sorting, invalid/inverted ranges, refunds, transfers, custom cycles, and accounting invariance', () => {
+  let today = '2026-10-20';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-10-16',
+    cycleStartDay: 15,
+    expectedMonthlyAllowancePaise: 500000,
+    openingCashPaise: 100000,
+    openingUpiPaise: 300000,
+    openingSavingsPaise: 50000,
+  });
+
+  const period1Key = getActivePeriod(store.getState()).periodKey; // 2026-10-15 .. 2026-11-14
+
+  // Fixed bill + payment (amount: ₹90.00 = 9000 paise)
+  const wifiRule = store.addFixedRule({
+    title: 'Campus Fiber WiFi',
+    defaultAmountPaise: 9000,
+    dueDay: 18,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+  });
+  const wifiInst = store.getState().fixedExpenseInstances[period1Key].find((i) => i.ruleId === wifiRule.id);
+  store.payFixedBill({
+    instanceId: wifiInst.instanceId,
+    amountPaise: 9000,
+    bucket: 'upi',
+    effectiveDate: '2026-10-17',
+    settleOnPayment: true,
+  });
+
+  // Income entries
+  store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 100000,
+    effectiveDate: '2026-10-16',
+    note: 'October stipend',
+  });
+  store.logTransaction({
+    type: 'income',
+    source: 'freelance',
+    bucket: 'cash',
+    amountPaise: 45000,
+    effectiveDate: '2026-10-18',
+    note: 'Web design gig',
+  });
+
+  // Expenses + split + linked/unlinked refunds + transfers across Cash/UPI/Savings
+  const hangoutsTx = store.logTransaction({
+    type: 'expense',
+    category: 'entertainment',
+    bucket: 'cash',
+    amountPaise: 100000, // Rs. 1,000.00 (checks integer vs lexicographical sort vs Rs. 90.00)
+    effectiveDate: '2026-10-19',
+    note: 'Movie night',
+    split: { friendName: 'Kiran Verma', owedPaise: 40000 },
+  });
+  store.settleSplit({
+    splitId: hangoutsTx.split.id,
+    amountPaise: 40000,
+    bucket: 'upi',
+    effectiveDate: '2026-10-20',
+  });
+  store.logTransaction({
+    type: 'refund',
+    relatedEntryId: null,
+    relatedEffectiveDate: null,
+    confirmCrossBucket: false,
+    category: 'academics',
+    bucket: 'cash',
+    amountPaise: 15000,
+    effectiveDate: '2026-10-20',
+    note: 'Library deposit back',
+  });
+  store.logTransaction({
+    type: 'transfer',
+    transferKind: 'internal',
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 20000,
+    effectiveDate: '2026-10-18',
+    note: 'ATM cash draw',
+  });
+  store.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 50000,
+    effectiveDate: '2026-10-19',
+    note: 'Rainy day reserve',
+  });
+
+  // Roll forward into Period 2 (2026-11-15 .. 2026-12-14)
+  today = '2026-11-18';
+  store.syncPeriodsToDate('2026-11-18');
+  store.logTransaction({
+    type: 'expense',
+    category: 'academics',
+    bucket: 'upi',
+    amountPaise: 25000,
+    effectiveDate: '2026-11-16',
+    note: 'Lab spiral binding',
+  });
+
+  // Snapshot accounting metrics BEFORE heavy filtering
+  const balancesBefore = store.getBalances();
+  const summary1Before = computeMonthlySummary(store.getState(), period1Key);
+
+  const state = store.getState();
+
+  // 1. Case-insensitive multi-field search checks
+  assertEqual(
+    selectHistoryResults(state, { query: 'CAMPUS FIBER' }).totalMatchingCount,
+    1,
+    'Search must match fixed bill title case-insensitively'
+  );
+  assertEqual(
+    selectHistoryResults(state, { query: 'hangouts' }).totalMatchingCount,
+    2,
+    'Search must match human-readable category label ("Hangouts") across expense and linked repayment'
+  );
+  assertEqual(
+    selectHistoryResults(state, { typeFilter: 'expense', query: 'hangouts' }).totalMatchingCount,
+    1,
+    'Expense + category search must isolate the Hangouts expense'
+  );
+  assertEqual(
+    selectHistoryResults(state, { query: 'printouts & books' }).totalMatchingCount,
+    2,
+    'Search must match category label across both expense and unlinked refund'
+  );
+  assertEqual(
+    selectHistoryResults(state, { query: 'kiran verma' }).totalMatchingCount,
+    2,
+    'Search must match split friend name on both original expense and linked settlement refund'
+  );
+  assertEqual(
+    selectHistoryResults(state, { query: 'freelance / gig' }).totalMatchingCount,
+    1,
+    'Search must match human-readable income source label'
+  );
+  assertEqual(
+    selectHistoryResults(state, { query: 'monthly allowance' }).totalMatchingCount,
+    1,
+    'Search must match generated transaction title ("Monthly Allowance")'
+  );
+
+  // 2. Transfers across Cash, UPI, and Savings wallets
+  const savingsTransfers = selectHistoryResults(state, {
+    typeFilter: 'transfer',
+    bucketFilter: 'savings',
+  });
+  assertEqual(savingsTransfers.totalMatchingCount, 1, 'Savings wallet transfer filter must match save transfer');
+  assertEqual(savingsTransfers.groups[0].items[0].entry.amountPaise, 50000);
+
+  const cashTransfers = selectHistoryResults(state, {
+    typeFilter: 'transfer',
+    bucketFilter: 'cash',
+  });
+  assertEqual(cashTransfers.totalMatchingCount, 1, 'Cash wallet filter must match internal transfer into Cash');
+
+  // 3. Refunds (linked + unlinked) and combined AND filters + custom period range
+  const refundsOnly = selectHistoryResults(state, { typeFilter: 'refund' });
+  assertEqual(refundsOnly.totalMatchingCount, 2, 'Repayments/refunds filter must include linked settlement and unlinked refund');
+
+  const combined = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    bucketFilter: 'upi',
+    categoryFilter: 'utilities_recharge',
+    fromDate: '2026-10-15',
+    toDate: '2026-11-14',
+    minAmountText: '80',
+    maxAmountText: '100',
+  });
+  assertEqual(combined.totalMatchingCount, 1, 'Combined AND filters must isolate exact matching fixed bill payment');
+  assertEqual(combined.groups[0].items[0].entry.amountPaise, 9000);
+
+  // 4. All four sorting modes + deterministic tie-breakers + backward-compatible selectHistoryGroups
+  const highestRes = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    sortBy: 'highest_amount',
+  });
+  assertEqual(highestRes.layout, 'flat', 'Amount sorting must return flat layout');
+  assertEqual(
+    highestRes.groups[0].items.map((x) => x.entry.amountPaise).join(','),
+    '100000,25000,9000',
+    'highest_amount must sort numerically in paise descending (100000 > 25000 > 9000)'
+  );
+
+  const lowestRes = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    sortBy: 'lowest_amount',
+  });
+  assertEqual(
+    lowestRes.groups[0].items.map((x) => x.entry.amountPaise).join(','),
+    '9000,25000,100000',
+    'lowest_amount must sort numerically in paise ascending'
+  );
+
+  const oldestRes = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    sortBy: 'oldest',
+  });
+  assertEqual(oldestRes.layout, 'grouped', 'Oldest sorting must keep chronological date-grouped layout');
+  assertEqual(oldestRes.groups[0].date, '2026-10-17', 'Oldest expense must appear first');
+  assertEqual(
+    selectHistoryGroups(state, { typeFilter: 'expense', sortBy: 'newest' })[0].date,
+    '2026-11-16',
+    'Backward-compatible selectHistoryGroups must return newest date group first'
+  );
+
+  // 5. Invalid, incomplete, and inverted ranges handled safely without throwing
+  const incompleteAmt = selectHistoryResults(state, { minAmountText: '120.' });
+  assert(Boolean(incompleteAmt.validationMessage), 'Incomplete amount string must report non-blocking warning');
+  assert(incompleteAmt.totalMatchingCount > 0, 'Incomplete amount input must not crash or blank results');
+
+  const invertedAmt = selectHistoryResults(state, { minAmountText: '500', maxAmountText: '100' });
+  assertEqual(invertedAmt.totalMatchingCount, 0, 'Inverted min > max paise range must match 0 items');
+  assert(invertedAmt.validationMessage.includes('Minimum amount'), 'Inverted amount range must report clear message');
+
+  const invertedDates = selectHistoryResults(state, { fromDate: '2026-11-20', toDate: '2026-11-01' });
+  assertEqual(invertedDates.totalMatchingCount, 0, 'Inverted date range must match 0 items');
+  assert(invertedDates.validationMessage.includes('From date'), 'Inverted date range must report clear message');
+
+  // 6. Verify balances & monthly summary remain untouched after all filter/sort queries
+  assertEqual(JSON.stringify(store.getBalances()), JSON.stringify(balancesBefore), 'Filtering must never alter wallet balances');
+  assertEqual(
+    JSON.stringify(computeMonthlySummary(store.getState(), period1Key)),
+    JSON.stringify(summary1Before),
+    'Filtering must never alter monthly summary metrics'
+  );
+});
+
+test('history UI: pagination (>50), focus retention while typing, filter persistence, edit/delete, locks, Clear All, and reset', () => {
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <header id="app-header"><nav id="top-nav"></nav></header>
+    <main id="app-main"></main>
+    <nav id="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region"></div>
+  `;
+  const savedBody = Array.from(document.body.childNodes);
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  try {
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-25' });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-11-01',
+      cycleStartDay: 1,
+      openingCashPaise: 500000,
+      openingUpiPaise: 500000,
+    });
+
+    // Log 56 expenses (57 total entries including opening Cash + opening UPI = 58 -> >50 pagination test)
+    for (let i = 1; i <= 56; i++) {
+      store.logTransaction({
+        type: 'expense',
+        category: i === 1 ? 'academics' : 'food_mess',
+        bucket: i % 2 === 0 ? 'upi' : 'cash',
+        amountPaise: 1000 + i * 100,
+        effectiveDate: `2026-11-${String((i % 24) + 1).padStart(2, '0')}`,
+        note: i === 1 ? 'Unique Thesis Printout' : `Meal entry #${i}`,
+      });
+    }
+
+    const app = mountApp({ store });
+    app.navigate('history');
+
+    // Initial batch capped at HISTORY_PAGE_SIZE (50) with Show More button
+    assertEqual(document.querySelectorAll('.tx-row--history').length, HISTORY_PAGE_SIZE, 'Initial render must paginate to 50 rows');
+    const showMoreBtn = document.querySelector('.history-show-more-btn');
+    assert(Boolean(showMoreBtn), 'Show More button must render when matching entries > 50');
+    assert(document.querySelector('.history-results-count').textContent.includes('Showing 50 of 58'));
+    showMoreBtn.click();
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 58, 'Show More must reveal remaining items');
+
+    // Expand advanced filters & check category + period preset + sort UI
+    document.querySelector('.history-toggle-btn').click();
+    const sortUi = document.querySelector('.history-sort-select');
+    sortUi.value = 'highest_amount';
+    sortUi.dispatchEvent(new Event('change', { bubbles: true }));
+    assert(document.querySelector('.history-group__date').textContent.includes('Highest Amount'), 'Amount sort must show flat sorted header');
+
+    const periodUi = document.getElementById('history-filter-period');
+    periodUi.value = '2026-11-01';
+    periodUi.dispatchEvent(new Event('change', { bubbles: true }));
+    assertEqual(document.getElementById('history-filter-from').value, '2026-11-01');
+    assertEqual(document.getElementById('history-filter-to').value, '2026-11-30');
+
+    sortUi.value = 'newest';
+    sortUi.dispatchEvent(new Event('change', { bubbles: true }));
+
+    const catSelect = document.getElementById('history-filter-category');
+    catSelect.value = 'food_mess';
+    catSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    assert(document.querySelector('.history-results-count').textContent.includes('55 matching transactions'));
+
+    // Navigate away to Dashboard and back to History -> filter must persist
+    app.navigate('dashboard');
+    app.navigate('history');
+    assertEqual(document.getElementById('history-filter-category').value, 'food_mess', 'Category filter must persist across navigation');
+
+    // Live search typing preserves search input focus
+    const searchEl = document.querySelector('.history-search-row input[type="search"]');
+    searchEl.focus();
+    searchEl.value = 'Unique Thesis';
+    searchEl.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.activeElement, searchEl, 'Search input must retain focus during live filtering');
+    // Since category is still food_mess while Unique Thesis is academics -> empty state + Clear All CTA
+    assert(document.body.textContent.includes('No matching transactions'));
+    assertEqual(document.querySelector('.history-results-count').textContent.startsWith('0 matching'), true);
+
+    // Clear All Filters restores all results cleanly
+    document.querySelector('.history-clear-btn').click();
+    assert(document.querySelector('.history-results-count').textContent.includes('Showing 50 of 58'));
+
+    // Edit & Delete preserve active filter + opening_balance stays locked
+    const searchForUnique = document.querySelector('.history-search-row input[type="search"]');
+    searchForUnique.value = 'Unique Thesis';
+    searchForUnique.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 1);
+
+    // Trigger Edit modal from filtered row, update note, and confirm filter remains intact
+    document.querySelector('.tx-row--history button[title="Edit transaction"]').click();
+    document.getElementById('entry-note').value = 'Unique Thesis Updated';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assert(document.body.textContent.includes('Unique Thesis Updated'), 'Edit inside filtered History must apply and remain visible');
+
+    // Delete via 2-step confirmation while filtered
+    document.querySelector('.tx-row--history button[title="Delete transaction"]').click();
+    document.querySelector('.tx-row--history .btn--danger').click();
+    assert(document.body.textContent.includes('No matching transactions'), 'Deleted entry must disappear from active filtered view');
+
+    // Clear filters -> filter to Opening Balances & verify lock tag renders instead of Delete
+    document.querySelector('.history-clear-btn').click();
+    document.querySelector('.history-search-row input[type="search"]').value = 'Opening';
+    document.querySelector('.history-search-row input[type="search"]').dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history .lock-tag').length, 2, 'Opening balances must remain locked');
+
+    // Reset all data clears persisted historyFilters cleanly
+    store.resetAllData();
+    store.completeOnboarding({ onboardingDate: '2026-11-25', cycleStartDay: 1, openingUpiPaise: 10000 });
+    app.navigate('history');
+    assertEqual(
+      document.querySelector('.history-search-row input[type="search"]').value,
+      '',
+      'resetAllData must clear persisted History search query'
+    );
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 1);
+  } finally {
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('history review: advanced filter badge ignores sorting and JSON backup restore resets all temporary History filters safely', () => {
+  // 1. Unit verification for countAdvancedHistoryFilters (excludes sortBy outside drawer)
+  assertEqual(
+    countAdvancedHistoryFilters({ sortBy: 'highest_amount' }),
+    0,
+    'Sorting outside drawer must not increase advanced Filters badge count'
+  );
+  assertEqual(
+    countAdvancedHistoryFilters({
+      typeFilter: 'expense',
+      query: 'chai',
+      sortBy: 'lowest_amount',
+    }),
+    0,
+    'Top pills, search query, and sorting must not increment drawer badge'
+  );
+  assertEqual(
+    countAdvancedHistoryFilters({
+      bucketFilter: 'upi',
+      categoryFilter: 'food_mess',
+      sortBy: 'highest_amount',
+    }),
+    2,
+    'Only active drawer controls (bucket, category, date range, amount range) increment badge'
+  );
+  assertEqual(
+    countAdvancedHistoryFilters({
+      bucketFilter: 'cash',
+      categoryFilter: 'travel',
+      fromDate: '2026-11-01',
+      minAmountText: '50',
+      sortBy: 'oldest',
+    }),
+    4,
+    'All 4 drawer filter groups count up to 4'
+  );
+
+  // 2. Full UI + Backup Restoration test
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <header id="app-header"><nav id="top-nav"></nav></header>
+    <main id="app-main"></main>
+    <nav id="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region"></div>
+  `;
+  const savedBody = Array.from(document.body.childNodes);
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  try {
+    // Source store whose complete JSON backup we will restore
+    const backupSrc = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-25' });
+    backupSrc.init();
+    backupSrc.completeOnboarding({
+      onboardingDate: '2026-11-01',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 120000,
+    });
+    backupSrc.logTransaction({
+      type: 'expense',
+      category: 'academics',
+      bucket: 'upi',
+      amountPaise: 18500,
+      effectiveDate: '2026-11-24',
+      note: 'Restored Lab Manual',
+    });
+    for (let k = 1; k <= 50; k++) {
+      backupSrc.logTransaction({
+        type: 'expense',
+        category: 'travel',
+        bucket: 'upi',
+        amountPaise: 1500,
+        effectiveDate: '2026-11-18',
+        note: `Restored metro #${k}`,
+      });
+    }
+    const backupJson = backupSrc.exportBackup();
+    const expectedBalances = backupSrc.getBalances();
+    const expectedSummary = computeMonthlySummary(backupSrc.getState(), '2026-11-01');
+
+    // Live workspace store with >50 entries and active search/filters/sorting/pagination
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-25' });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-11-01',
+      cycleStartDay: 1,
+      openingCashPaise: 300000,
+      openingUpiPaise: 400000,
+    });
+    for (let i = 1; i <= 52; i++) {
+      store.logTransaction({
+        type: 'expense',
+        category: i === 1 ? 'food_mess' : 'travel',
+        bucket: 'cash',
+        amountPaise: 5000 + i * 100,
+        effectiveDate: '2026-11-20',
+        note: i === 1 ? 'Temporary Workspace Meal' : `Bus trip #${i}`,
+      });
+    }
+
+    const app = mountApp({ store });
+    app.navigate('history');
+
+    // Verify Show More increases pagination before filters
+    document.querySelector('.history-show-more-btn').click();
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 54);
+
+    // Apply sort first -> badge must remain plain 'Filters'
+    const sortEl = document.querySelector('.history-sort-select');
+    sortEl.value = 'highest_amount';
+    sortEl.dispatchEvent(new Event('change', { bubbles: true }));
+    assertEqual(document.querySelector('.history-toggle-btn').textContent, 'Filters');
+
+    // Expand drawer and apply search, type, wallet, category, date range, min/max amounts
+    document.querySelector('.history-toggle-btn').click();
+    Array.from(document.querySelectorAll('.filter-pill')).find((b) => b.dataset.val === 'expense').click();
+    const searchEl = document.querySelector('.history-search-row input[type="search"]');
+    searchEl.value = 'Temporary Workspace';
+    searchEl.dispatchEvent(new Event('input', { bubbles: true }));
+
+    document.getElementById('history-filter-bucket').value = 'cash';
+    document.getElementById('history-filter-bucket').dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('history-filter-category').value = 'food_mess';
+    document.getElementById('history-filter-category').dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('history-filter-from').value = '2026-11-01';
+    document.getElementById('history-filter-from').dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('history-filter-to').value = '2026-11-25';
+    document.getElementById('history-filter-to').dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('history-filter-min-amount').value = '40';
+    document.getElementById('history-filter-min-amount').dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('history-filter-max-amount').value = '80';
+    document.getElementById('history-filter-max-amount').dispatchEvent(new Event('input', { bubbles: true }));
+
+    assertEqual(document.querySelector('.history-toggle-btn').textContent, 'Filters (4)');
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 1);
+
+    // Arm pending delete confirmation
+    document.querySelector('.tx-row--history button[title="Delete transaction"]').click();
+    assert(Boolean(document.querySelector('.tx-row--history .btn--danger')), 'Confirm Delete must be armed');
+
+    // Unrelated update (Settings change) MUST NOT clear History filters
+    store.updateSettings({ showPaiseInSummary: true });
+    assertEqual(document.querySelector('.history-search-row input[type="search"]').value, 'Temporary Workspace');
+    assertEqual(document.getElementById('history-filter-category').value, 'food_mess');
+
+    // Invalid backup restoration fails cleanly WITHOUT wiping filters
+    assertThrows(() => store.restoreCompleteBackup('{"broken":true}'));
+    assertEqual(document.querySelector('.history-search-row input[type="search"]').value, 'Temporary Workspace');
+
+    // Successful complete JSON backup restoration resets ALL temporary History filters & pending delete
+    app.navigate('settings');
+    store.restoreCompleteBackup(backupJson);
+    app.navigate('history');
+
+    assertEqual(document.querySelector('.history-search-row input[type="search"]').value, '', 'Search query must reset');
+    assertEqual(document.querySelector('.history-sort-select').value, 'newest', 'Sort must reset to newest');
+    assertEqual(document.querySelector('.filter-pill--active').dataset.val, 'all', 'Type pill must reset to All');
+    assertEqual(document.getElementById('history-filter-bucket').value, 'all', 'Wallet filter must reset');
+    assertEqual(document.getElementById('history-filter-category').value, 'all', 'Category filter must reset');
+    assertEqual(document.getElementById('history-filter-from').value, '', 'From date must reset');
+    assertEqual(document.getElementById('history-filter-to').value, '', 'To date must reset');
+    assertEqual(document.getElementById('history-filter-min-amount').value, '', 'Min amount must reset');
+    assertEqual(document.getElementById('history-filter-max-amount').value, '', 'Max amount must reset');
+    assertEqual(document.querySelector('.history-toggle-btn').textContent, 'Filters', 'Badge must reset');
+    assertEqual(document.querySelector('.history-advanced-filters').hidden, true, 'Drawer must collapse');
+    assertEqual(document.querySelector('.history-clear-btn').hidden, true, 'Clear button must hide');
+    assertEqual(document.querySelector('.tx-row--history .btn--danger'), null, 'Pending delete confirmation must clear');
+
+    // Confirm restored entries appear cleanly, pagination reset to 50, & balances + monthly summary match restored backup
+    assert(document.body.textContent.includes('Restored Lab Manual'), 'Restored transaction must be visible immediately');
+    assertEqual(document.querySelectorAll('.tx-row--history').length, HISTORY_PAGE_SIZE, 'Pagination limit must reset to 50 after restore');
+    assert(document.querySelector('.history-results-count').textContent.includes('Showing 50 of 53'));
+    assertEqual(JSON.stringify(store.getBalances()), JSON.stringify(expectedBalances), 'Balances must match restored backup');
+    assertEqual(
+      JSON.stringify(computeMonthlySummary(store.getState(), '2026-11-01')),
+      JSON.stringify(expectedSummary),
+      'Monthly summary must match restored backup'
+    );
+
+    // Confirm cross-tab reload (meta.reason === 'reload') also resets temporary History filters cleanly
+    const afterRestoreSearch = document.querySelector('.history-search-row input[type="search"]');
+    afterRestoreSearch.value = 'Restored Lab';
+    afterRestoreSearch.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('.history-toggle-btn').click();
+    document.getElementById('history-filter-category').value = 'academics';
+    document.getElementById('history-filter-category').dispatchEvent(new Event('change', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 1);
+
+    store.reloadFromStorage();
+    assertEqual(document.querySelector('.history-search-row input[type="search"]').value, '', 'Cross-tab reload must reset search query');
+    assertEqual(document.getElementById('history-filter-category').value, 'all', 'Cross-tab reload must reset category filter');
+    assertEqual(document.querySelectorAll('.tx-row--history').length, HISTORY_PAGE_SIZE, 'Cross-tab reload must restore default History view');
+  } finally {
     document.body.textContent = '';
     for (const node of savedBody) document.body.appendChild(node);
   }

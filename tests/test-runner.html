@@ -22,30 +22,63 @@
   <div id="summary" class="summary">Running tests...</div>
   <ul id="results" class="test-list"></ul>
 
-  <script>window.__BUDGET_MANAGER_TEST_MODE__ = true;</script>
+  <script>
+    window.__BUDGET_MANAGER_TEST_MODE__ = true;
+    (function () {
+      var summaryEl = document.getElementById('summary');
+      function showRunnerError(msg) {
+        if (!summaryEl || window.__BM_TESTS_FINISHED__) return;
+        summaryEl.textContent = msg;
+        summaryEl.className = 'summary summary--fail';
+      }
+      if (window.location.protocol === 'file:') {
+        showRunnerError(
+          'Cannot run ES module tests over file:// due to browser CORS restrictions. Serve this folder over HTTP (for example a local HTTP server) and open /tests/test-runner.html.'
+        );
+      } else {
+        window.addEventListener('error', function (ev) {
+          showRunnerError('Test runner error: ' + (ev && ev.message ? ev.message : 'Script load failed'));
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          var reason = ev && ev.reason ? (ev.reason.message || String(ev.reason)) : 'Unhandled promise rejection';
+          showRunnerError('Test runner failed: ' + reason);
+        });
+      }
+    })();
+  </script>
   <script type="module">
-    import { runFoundationTests } from './domain.test.js';
-
     const summaryEl = document.getElementById('summary');
     const resultsEl = document.getElementById('results');
 
-    const report = await runFoundationTests();
-    summaryEl.textContent = `${report.passed}/${report.total} tests passed (${report.failed} failed)`;
-    summaryEl.className = `summary ${report.failed === 0 ? 'summary--pass' : 'summary--fail'}`;
+    try {
+      if (window.location.protocol === 'file:') {
+        window.__BM_TESTS_FINISHED__ = true;
+      } else {
+        const { runFoundationTests } = await import('./domain.test.js');
+        const report = await runFoundationTests();
+        window.__BM_TESTS_FINISHED__ = true;
+        summaryEl.textContent = `${report.passed}/${report.total} tests passed (${report.failed} failed)`;
+        summaryEl.className = `summary ${report.failed === 0 ? 'summary--pass' : 'summary--fail'}`;
 
-    for (const item of report.results) {
-      const li = document.createElement('li');
-      li.className = `test-item ${item.ok ? '' : 'test-item--fail'}`;
-      const title = document.createElement('div');
-      title.textContent = `${item.ok ? 'PASS' : 'FAIL'}: ${item.name}`;
-      li.appendChild(title);
-      if (!item.ok && item.error) {
-        const errEl = document.createElement('div');
-        errEl.className = 'test-err';
-        errEl.textContent = item.error;
-        li.appendChild(errEl);
+        for (const item of report.results) {
+          const li = document.createElement('li');
+          li.className = `test-item ${item.ok ? '' : 'test-item--fail'}`;
+          const title = document.createElement('div');
+          title.textContent = `${item.ok ? 'PASS' : 'FAIL'}: ${item.name}`;
+          li.appendChild(title);
+          if (!item.ok && item.error) {
+            const errEl = document.createElement('div');
+            errEl.className = 'test-err';
+            errEl.textContent = item.error;
+            li.appendChild(errEl);
+          }
+          resultsEl.appendChild(li);
+        }
       }
-      resultsEl.appendChild(li);
+    } catch (err) {
+      window.__BM_TESTS_FINISHED__ = true;
+      summaryEl.textContent = `Test runner failed to load or execute: ${err instanceof Error ? err.message : String(err)}`;
+      summaryEl.className = 'summary summary--fail';
     }
   </script>
 </body>
