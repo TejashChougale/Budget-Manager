@@ -40,6 +40,15 @@ import {
   getSortedPeriods,
 } from '../js/domain/periods.js';
 import { calculateSafeDailySpend, computeSafeToSpend } from '../js/domain/safeToSpend.js';
+import {
+  advanceRecurringDueDate,
+  calculateNextRecurringDueDate,
+  createRecurringRuleRecord,
+  nextMonotonicIso,
+  resolveInitialNextDueDate,
+  validateRecurringRuleShape,
+  validateRecurringRulesCollection,
+} from '../js/domain/recurring.js';
 import { deriveSplitRecordState } from '../js/domain/splits.js';
 import { validateStateInvariants } from '../js/domain/validation.js';
 import {
@@ -1174,10 +1183,11 @@ test('migration & backup: upgrades v2 state cleanly and round-trips v3 JSON with
 
   const { state: upgraded, migratedFromVersion } = migrateState(v2State);
   assertEqual(migratedFromVersion, 2);
-  assertEqual(upgraded.schemaVersion, 3);
+  assertEqual(upgraded.schemaVersion, SCHEMA_VERSION);
   assertEqual(upgraded.onboardingDate, '2026-11-15');
   assertEqual(upgraded.quickSpendShortcuts.length, 4);
   assertEqual(upgraded.savingsGoals.length, 0);
+  assertEqual(upgraded.recurringRules.length, 0);
   validateStateInvariants(upgraded, { today: '2026-11-29' });
 });
 
@@ -2380,6 +2390,1066 @@ test('history review: advanced filter badge ignores sorting and JSON backup rest
     document.body.textContent = '';
     for (const node of savedBody) document.body.appendChild(node);
   }
+});
+
+test('recurring Phase 1: weekly, monthly (Jan 31 -> Feb 28 -> Mar 31), leap-year yearly, and future start dates', () => {
+  // 1. Weekly progression across leap Feb and year boundary
+  assertEqual(
+    calculateNextRecurringDueDate({ frequency: 'weekly', currentDueDate: '2024-02-25' }),
+    '2024-03-03',
+    'Weekly leap-year step must land on 2024-03-03'
+  );
+  assertEqual(
+    calculateNextRecurringDueDate({ frequency: 'weekly', currentDueDate: '2026-12-28' }),
+    '2027-01-04',
+    'Weekly year-boundary step must land on 2027-01-04'
+  );
+  assertEqual(
+    advanceRecurringDueDate({ frequency: 'weekly', currentDueDate: '2026-11-01' }, 3),
+    '2026-11-22'
+  );
+
+  // 2. Monthly progression preserving anchorDay = 31 (Jan 31 -> Feb 28 -> Mar 31 -> Apr 30)
+  const m1 = calculateNextRecurringDueDate({ frequency: 'monthly', currentDueDate: '2026-01-31', anchorDay: 31 });
+  assertEqual(m1, '2026-02-28', 'Jan 31 non-leap Feb must clamp to Feb 28');
+  const m2 = calculateNextRecurringDueDate({ frequency: 'monthly', currentDueDate: m1, anchorDay: 31 });
+  assertEqual(m2, '2026-03-31', 'Feb 28 with anchorDay 31 must restore to Mar 31');
+  const m3 = calculateNextRecurringDueDate({ frequency: 'monthly', currentDueDate: m2, anchorDay: 31 });
+  assertEqual(m3, '2026-04-30', 'Mar 31 -> Apr 30 with anchorDay 31');
+  assertEqual(
+    calculateNextRecurringDueDate({ frequency: 'monthly', currentDueDate: '2024-01-31', anchorDay: 31 }),
+    '2024-02-29',
+    'Jan 31 leap year must land on Feb 29'
+  );
+
+  // 3. Leap-year & non-leap-year yearly progression (Feb 29 -> Feb 28 -> ... -> Feb 29)
+  const y1 = calculateNextRecurringDueDate({ frequency: 'yearly', currentDueDate: '2024-02-29', anchorDay: 29 });
+  assertEqual(y1, '2025-02-28', 'Leap day yearly rule moves to Feb 28 in non-leap 2025');
+  const y2 = calculateNextRecurringDueDate({ frequency: 'yearly', currentDueDate: y1, anchorDay: 29 });
+  assertEqual(y2, '2026-02-28', 'Continues on Feb 28 in 2026');
+  const y4 = advanceRecurringDueDate({ frequency: 'yearly', currentDueDate: '2024-02-29', anchorDay: 29 }, 4);
+  assertEqual(y4, '2028-02-29', 'Returns to Feb 29 in leap year 2028 when anchorDay 29 is preserved');
+  assertEqual(
+    calculateNextRecurringDueDate({ frequency: 'yearly', currentDueDate: '2026-05-10', anchorDay: 10 }),
+    '2027-05-10'
+  );
+
+  // 4. Future start dates validate safely without errors
+  assertEqual(
+    resolveInitialNextDueDate({ startDate: '2027-03-15', frequency: 'monthly' }),
+    '2027-03-15'
+  );
+  const futureRule = createRecurringRuleRecord({
+    id: 'rec_future',
+    title: 'Annual Hostel Locker',
+    kind: 'expense',
+    frequency: 'yearly',
+    startDate: '2027-06-01',
+    amountPaise: 120000,
+    bucket: 'upi',
+    category: 'rent_hostel',
+    status: 'active',
+  });
+  assertEqual(futureRule.nextDueDate, '2027-06-01');
+  assertEqual(futureRule.anchorDay, 1);
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 50000 });
+  const state = store.getState();
+  state.recurringRules.push(futureRule);
+  validateStateInvariants(state, { today: '2026-12-02' });
+});
+
+test('recurring Phase 1: rejects invalid fields, categories/sources, anchor mismatches, and duplicate IDs', () => {
+  const baseExpense = {
+    id: 'rec_1',
+    title: 'Spotify Student',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-01-31',
+    nextDueDate: '2026-02-28',
+    anchorDay: 31,
+    amountPaise: 5900,
+    bucket: 'upi',
+    category: 'subscriptions',
+    source: null,
+    status: 'active',
+    createdAt: '2026-01-31T08:00:00.000Z',
+    updatedAt: '2026-01-31T08:00:00.000Z',
+  };
+  validateRecurringRuleShape(baseExpense);
+
+  // Invalid date / range / weekly alignment / anchor mismatch
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, startDate: '2025-02-29' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, nextDueDate: '2026-13-01' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, nextDueDate: '2026-01-30' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, nextDueDate: '2026-02-27' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, anchorDay: 28 }));
+  assertThrows(() =>
+    validateRecurringRuleShape({
+      ...baseExpense,
+      frequency: 'weekly',
+      anchorDay: null,
+      startDate: '2026-12-01',
+      nextDueDate: '2026-12-05', // not 7-day aligned
+    })
+  );
+  assertThrows(() =>
+    validateRecurringRuleShape({
+      ...baseExpense,
+      frequency: 'weekly',
+      anchorDay: 31,
+      nextDueDate: '2026-02-07',
+    })
+  );
+
+  // Invalid frequency, kind, status, amount, wallet
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, frequency: 'daily' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, kind: 'transfer' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, kind: 'refund' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, status: 'cancelled' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, title: '   ' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, amountPaise: 0 }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, amountPaise: -500 }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, amountPaise: 12.5 }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, amountPaise: Number.MAX_SAFE_INTEGER + 1 }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, bucket: 'savings' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, bucket: 'card' }));
+
+  // Invalid expense category / unexpected income source on expense
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, category: 'invalid_cat' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseExpense, source: 'gift' }));
+
+  // Valid and invalid income & allowance rules
+  const baseAllowance = createRecurringRuleRecord({
+    id: 'rec_allow',
+    title: 'Weekly Pocket Money',
+    kind: 'allowance',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 50000,
+    bucket: 'cash',
+    source: 'other',
+  });
+  assertEqual(baseAllowance.anchorDay, null);
+  assertThrows(() => validateRecurringRuleShape({ ...baseAllowance, source: 'salary' }));
+  assertThrows(() => validateRecurringRuleShape({ ...baseAllowance, category: 'food_mess' }));
+  assertThrows(() =>
+    validateRecurringRuleShape({ ...baseAllowance, kind: 'income', source: 'invalid_src' })
+  );
+
+  // Duplicate rule ID rejection (collection & full state invariants)
+  assertThrows(
+    () => validateRecurringRulesCollection([baseExpense, { ...baseAllowance, id: 'rec_1' }]),
+    'Duplicate recurringRule id must throw'
+  );
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 50000 });
+  const badState = store.getState();
+  badState.recurringRules.push(baseExpense, { ...baseAllowance, id: 'rec_1' });
+  assertThrows(() => validateStateInvariants(badState, { today: '2026-12-02' }));
+});
+
+test('recurring Phase 1: v1, v2, and v3 backups migrate to v4 and v4 backups round-trip without affecting Fixed Bills or balances', () => {
+  // Build a v3 backup (explicitly without recurringRules) from an active store with a fixed bill
+  const src = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
+  src.init();
+  src.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 30000,
+    openingUpiPaise: 100000,
+    openingSavingsPaise: 20000,
+  });
+  src.addFixedRule({
+    title: 'Mess Bill',
+    defaultAmountPaise: 25000,
+    category: 'food_mess',
+    preferredBucket: 'upi',
+    dueDay: 5,
+  });
+  src.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'chai_snacks',
+    amountPaise: 5000,
+    effectiveDate: '2026-12-02',
+    note: 'Tea',
+  });
+  const balancesBefore = src.getBalances();
+
+  // Simulate legacy v3 backup without recurringRules
+  const v3Backup = src.getState();
+  v3Backup.schemaVersion = 3;
+  delete v3Backup.recurringRules;
+  const v3Migrated = migrateState(v3Backup);
+  assertEqual(v3Migrated.migratedFromVersion, 3);
+  assertEqual(v3Migrated.state.schemaVersion, SCHEMA_VERSION);
+  assertEqual(SCHEMA_VERSION, 4);
+  assertEqual(Array.isArray(v3Migrated.state.recurringRules), true);
+  assertEqual(v3Migrated.state.recurringRules.length, 0);
+  validateStateInvariants(v3Migrated.state, { today: '2026-12-02' });
+
+  // Preview and restore v3 backup cleanly
+  const preview3 = previewBackupJSON(JSON.stringify(v3Backup), { today: '2026-12-02' });
+  assertEqual(preview3.sourceSchemaVersion, 3);
+  assertEqual(preview3.validatedState.schemaVersion, 4);
+
+  // Also test v1 & v2 sequential migration directly to v4
+  const v2State = src.getState();
+  v2State.schemaVersion = 2;
+  delete v2State.quickSpendShortcuts;
+  delete v2State.dailyCapSnapshots;
+  delete v2State.savingsGoals;
+  delete v2State.onboardingDate;
+  delete v2State.recurringRules;
+  const v2ToV4 = migrateState(v2State);
+  assertEqual(v2ToV4.migratedFromVersion, 2);
+  assertEqual(v2ToV4.state.schemaVersion, 4);
+  assertEqual(v2ToV4.state.recurringRules.length, 0);
+
+  const v1State = src.getState();
+  v1State.schemaVersion = 1;
+  delete v1State.splitRecords;
+  delete v1State.lastCompletedRolloverPeriodKey;
+  delete v1State.dismissedRolloverSummaryKey;
+  delete v1State.quickSpendShortcuts;
+  delete v1State.dailyCapSnapshots;
+  delete v1State.savingsGoals;
+  delete v1State.onboardingDate;
+  delete v1State.recurringRules;
+  const v1ToV4 = migrateState(v1State);
+  assertEqual(v1ToV4.migratedFromVersion, 1);
+  assertEqual(v1ToV4.state.schemaVersion, 4);
+  assertEqual(v1ToV4.state.recurringRules.length, 0);
+
+  // Round-trip v4 JSON backup with recurringRules preserved & accounting untouched
+  const v4Doc = src.getState();
+  const rMonthly = createRecurringRuleRecord({
+    id: 'rec_month',
+    title: 'Monthly Hostel Wifi',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-01-31',
+    nextDueDate: '2026-12-31',
+    amountPaise: 49900,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+    status: 'active',
+  });
+  const rIncome = createRecurringRuleRecord({
+    id: 'rec_inc',
+    title: 'Weekly Tutoring Payout',
+    kind: 'income',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    nextDueDate: '2026-12-08',
+    amountPaise: 30000,
+    bucket: 'cash',
+    source: 'freelance',
+    status: 'paused',
+  });
+  v4Doc.recurringRules.push(rMonthly, rIncome);
+
+  const restoredStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
+  restoredStore.init();
+  restoredStore.restoreCompleteBackup(JSON.stringify(v4Doc));
+  const restored = restoredStore.getState();
+  assertEqual(restored.schemaVersion, 4);
+  assertEqual(restored.recurringRules.length, 2);
+  assertEqual(restored.recurringRules[0].anchorDay, 31);
+  assertEqual(restored.recurringRules[1].status, 'paused');
+  assertEqual(restored.fixedExpenseRules.length, 1, 'Fixed bills must remain intact');
+  assertEqual(JSON.stringify(restoredStore.getBalances()), JSON.stringify(balancesBefore), 'Schedule definitions must never alter wallet balances');
+  assertEqual(computeSafeToSpend(restored, '2026-12-02').unpaidFixedPaise, 25000, 'Safe-to-Spend fixed reservation must remain unaffected');
+});
+
+test('recurring Phase 1 fixes: rejects contradictory factory inputs and weekly anchorDay on calculateNextRecurringDueDate', () => {
+  // Part A fix 1: createRecurringRuleRecord must reject contradictory category/source instead of discarding
+  assertThrows(
+    () =>
+      createRecurringRuleRecord({
+        id: 'rec_bad_exp',
+        title: 'Contradictory Expense',
+        kind: 'expense',
+        frequency: 'monthly',
+        startDate: '2026-12-01',
+        amountPaise: 5000,
+        bucket: 'upi',
+        category: 'food_mess',
+        source: 'gift',
+      }),
+    'Expense rule with supplied source must throw'
+  );
+  assertThrows(
+    () =>
+      createRecurringRuleRecord({
+        id: 'rec_bad_inc',
+        title: 'Contradictory Income',
+        kind: 'income',
+        frequency: 'monthly',
+        startDate: '2026-12-01',
+        amountPaise: 50000,
+        bucket: 'upi',
+        source: 'freelance',
+        category: 'food_mess',
+      }),
+    'Income rule with supplied category must throw'
+  );
+  assertThrows(
+    () =>
+      createRecurringRuleRecord({
+        id: 'rec_bad_allow',
+        title: 'Contradictory Allowance',
+        kind: 'allowance',
+        frequency: 'weekly',
+        startDate: '2026-12-01',
+        amountPaise: 25000,
+        bucket: 'cash',
+        source: 'other',
+        category: 'travel',
+      }),
+    'Allowance rule with supplied category must throw'
+  );
+  assertThrows(
+    () =>
+      createRecurringRuleRecord({
+        id: 'rec_bad_anchor',
+        title: 'Explicit Bad Weekly Anchor',
+        kind: 'expense',
+        frequency: 'weekly',
+        startDate: '2026-12-01',
+        anchorDay: 1,
+        amountPaise: 5000,
+        bucket: 'cash',
+        category: 'travel',
+      }),
+    'Weekly rule with explicit anchorDay must throw'
+  );
+
+  // Part A fix 2: calculateNextRecurringDueDate rejects non-null/non-undefined anchorDay on weekly frequency
+  assertThrows(
+    () => calculateNextRecurringDueDate({ frequency: 'weekly', currentDueDate: '2026-12-01', anchorDay: 15 }),
+    'Weekly progression with numeric anchorDay must throw'
+  );
+  assertThrows(
+    () => calculateNextRecurringDueDate({ frequency: 'weekly', currentDueDate: '2026-12-01', anchorDay: 0 }),
+    'Weekly progression with anchorDay=0 must throw'
+  );
+  assertEqual(
+    calculateNextRecurringDueDate({ frequency: 'weekly', currentDueDate: '2026-12-01', anchorDay: null }),
+    '2026-12-08',
+    'Weekly progression with anchorDay=null must continue advancing by 7 days'
+  );
+  assertEqual(
+    calculateNextRecurringDueDate({ frequency: 'weekly', currentDueDate: '2026-12-01' }),
+    '2026-12-08',
+    'Weekly progression with anchorDay=undefined must advance by 7 days'
+  );
+});
+
+test('recurring Phase 2: Store CRUD create, update, pause, resume, delete, validation safeguards, and accounting isolation', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
+  store.init();
+
+  // Reject pre-onboarding creation
+  assertThrows(() =>
+    store.addRecurringRule({
+      title: 'Early Rule',
+      kind: 'expense',
+      frequency: 'monthly',
+      startDate: '2026-12-01',
+      amountPaise: 10000,
+      bucket: 'upi',
+      category: 'subscriptions',
+    })
+  );
+
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+    openingSavingsPaise: 30000,
+  });
+  store.addFixedRule({
+    title: 'Hostel Fee',
+    defaultAmountPaise: 40000,
+    category: 'rent_hostel',
+    preferredBucket: 'upi',
+    dueDay: 5,
+  });
+  const baseExpenseTx = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 12000,
+    effectiveDate: '2026-12-02',
+    note: 'Mess dinner',
+  });
+
+  const ledgerSnapshotBefore = JSON.stringify(store.getState().ledger);
+  const fixedRulesBefore = JSON.stringify(store.getState().fixedExpenseRules);
+  const fixedInstancesBefore = JSON.stringify(store.getState().fixedExpenseInstances);
+  const balancesBefore = JSON.stringify(store.getBalances());
+  const safeToSpendBefore = JSON.stringify(computeSafeToSpend(store.getState(), '2026-12-02'));
+
+  // 1. Create valid income, allowance, and expense rules
+  const expRule = store.addRecurringRule({
+    title: 'Monthly Cloud Storage',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-01-31',
+    nextDueDate: '2026-02-28',
+    amountPaise: 19900,
+    bucket: 'upi',
+    category: 'subscriptions',
+  });
+  assert(expRule.id.startsWith('rec_'), 'Generated recurring ID must use rec_ prefix');
+  assertEqual(expRule.anchorDay, 31);
+  assertEqual(expRule.status, 'active');
+
+  const incRule = store.addRecurringRule({
+    id: 'rec_custom_income',
+    title: 'Weekly Tutoring Income',
+    kind: 'income',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 40000,
+    bucket: 'cash',
+    source: 'freelance',
+  });
+  assertEqual(incRule.id, 'rec_custom_income');
+  assertEqual(incRule.anchorDay, null);
+
+  const allowRule = store.addRecurringRule({
+    title: 'Monthly Pocket Allowance',
+    kind: 'allowance',
+    frequency: 'monthly',
+    startDate: '2026-12-05',
+    amountPaise: 250000,
+    bucket: 'upi',
+    source: 'gift',
+  });
+  assertEqual(allowRule.kind, 'allowance');
+  assertEqual(allowRule.nextDueDate, '2026-12-05');
+
+  // 2. Reject invalid creation data and duplicate IDs
+  assertThrows(() => store.addRecurringRule(null));
+  assertThrows(() =>
+    store.addRecurringRule({
+      id: 'rec_custom_income',
+      title: 'Dup ID',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-01',
+      amountPaise: 1000,
+      bucket: 'cash',
+      category: 'other',
+    }),
+    'Duplicate recurring rule ID must be rejected'
+  );
+  assertThrows(() =>
+    store.addRecurringRule({
+      title: 'Savings wallet invalid',
+      kind: 'expense',
+      frequency: 'monthly',
+      startDate: '2026-12-01',
+      amountPaise: 1000,
+      bucket: 'savings',
+      category: 'other',
+    })
+  );
+  assertThrows(() =>
+    store.addRecurringRule({
+      title: 'Zero amount invalid',
+      kind: 'income',
+      frequency: 'weekly',
+      startDate: '2026-12-01',
+      amountPaise: 0,
+      bucket: 'cash',
+      source: 'gift',
+    })
+  );
+
+  // Snapshot before mutation to verify immutability of prior state copies
+  const stateCopyBeforeUpdate = store.getState();
+
+  // 3. Update existing rule: preserve id & createdAt, advance updatedAt, preserve schedule when unedited
+  const updatedExp = store.updateRecurringRule(expRule.id, {
+    title: 'Monthly Cloud Pro',
+    amountPaise: 24900,
+    bucket: 'cash',
+    category: 'academics',
+  });
+  assertEqual(updatedExp.id, expRule.id, 'Rule ID must remain unchanged');
+  assertEqual(updatedExp.createdAt, expRule.createdAt, 'createdAt must be preserved on update');
+  assert(updatedExp.updatedAt > expRule.updatedAt, 'updatedAt must advance monotonically on update');
+  assertEqual(updatedExp.nextDueDate, '2026-02-28', 'Editing non-date fields must preserve schedule');
+  assertEqual(updatedExp.anchorDay, 31, 'anchorDay must remain preserved');
+  assertEqual(stateCopyBeforeUpdate.recurringRules[0].title, 'Monthly Cloud Storage', 'Original state snapshot must not be mutated');
+
+  // Explicit valid schedule edit passes & unrelated rules remain unchanged
+  const rescheduledExp = store.updateRecurringRule(expRule.id, {
+    nextDueDate: '2026-03-31',
+  });
+  assertEqual(rescheduledExp.nextDueDate, '2026-03-31');
+  assertEqual(
+    store.getState().recurringRules.find((r) => r.id === incRule.id).amountPaise,
+    40000,
+    'Updating one rule must leave other recurring rules unchanged'
+  );
+
+  // Reject updates on nonexistent rules, protected fields, cancelled status, and bad schedule edits
+  assertThrows(() => store.updateRecurringRule('rec_missing', { title: 'Nope' }));
+  assertThrows(() => store.updateRecurringRule(expRule.id, { id: 'rec_hijacked' }), 'Changing id must throw');
+  assertThrows(
+    () => store.updateRecurringRule(expRule.id, { createdAt: '2020-01-01T00:00:00.000Z' }),
+    'Changing createdAt must throw'
+  );
+  assertThrows(() => store.updateRecurringRule(expRule.id, { status: 'cancelled' }), 'cancelled status must throw');
+  assertThrows(() => store.updateRecurringRule(expRule.id, { nextDueDate: '2026-03-15' }), 'Mismatched anchorDay edit must throw');
+
+  // 4. Pause & Resume transitions + rejection of invalid transitions
+  const paused = store.pauseRecurringRule(incRule.id);
+  assertEqual(paused.status, 'paused');
+  assertEqual(paused.nextDueDate, '2026-12-01', 'Pausing must not alter nextDueDate');
+  assert(paused.updatedAt > incRule.updatedAt, 'Pausing must advance updatedAt');
+  assertThrows(() => store.pauseRecurringRule(incRule.id), 'Double-pause must be rejected');
+  assertThrows(() => store.pauseRecurringRule('rec_missing'));
+
+  const resumed = store.resumeRecurringRule(incRule.id);
+  assertEqual(resumed.status, 'active');
+  assertEqual(resumed.nextDueDate, '2026-12-01', 'Resuming must not automatically advance nextDueDate');
+  assert(resumed.updatedAt > paused.updatedAt, 'Resuming must advance updatedAt');
+  assertThrows(() => store.resumeRecurringRule(incRule.id), 'Double-resume must be rejected');
+  assertThrows(() => store.resumeRecurringRule('rec_missing'));
+
+  // 5. Delete rule cleanly & reject deleting nonexistent rule
+  const deleted = store.deleteRecurringRule(allowRule.id);
+  assertEqual(deleted.id, allowRule.id);
+  assertEqual(store.getState().recurringRules.length, 2, 'Only deleted rule should be removed');
+  assertThrows(() => store.deleteRecurringRule(allowRule.id), 'Deleting already-removed rule must fail');
+  assertThrows(() => store.deleteRecurringRule('rec_missing'));
+
+  // 6. Verify ledger, balances, Fixed Monthly Bills, and Safe-to-Spend remain completely unaffected
+  assertEqual(JSON.stringify(store.getState().ledger), ledgerSnapshotBefore, 'Ledger must remain untouched by recurring CRUD');
+  assertEqual(JSON.stringify(store.getState().fixedExpenseRules), fixedRulesBefore, 'Fixed rules must remain untouched');
+  assertEqual(JSON.stringify(store.getState().fixedExpenseInstances), fixedInstancesBefore, 'Fixed instances must remain untouched');
+  assertEqual(JSON.stringify(store.getBalances()), balancesBefore, 'Wallet balances must remain untouched');
+  assertEqual(JSON.stringify(computeSafeToSpend(store.getState(), '2026-12-02')), safeToSpendBefore, 'Safe-to-Spend must remain untouched');
+  assert(baseExpenseTx.entry.id.length > 0);
+});
+
+test('recurring hardening: ID collision retry/exhaustion, strict update validation, and monotonic timestamps', () => {
+  // 1. Successful ID retry on collision & exhaustion after max retries
+  const sequence = ['rec_dup', 'rec_dup', 'rec_dup', 'rec_unique_ok'];
+  let idx = 0;
+  const retryStore = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-12-02',
+    generateRecurringId: () => sequence[idx++] ?? 'rec_dup',
+  });
+  retryStore.init();
+  retryStore.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 50000 });
+
+  const first = retryStore.addRecurringRule({
+    id: 'rec_dup',
+    title: 'First Rule',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 5000,
+    bucket: 'upi',
+    category: 'food_mess',
+  });
+  assertEqual(first.id, 'rec_dup');
+
+  // Auto-generated ID retries past 3 collisions and lands on rec_unique_ok
+  const retried = retryStore.addRecurringRule({
+    title: 'Retried Rule',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 6000,
+    bucket: 'upi',
+    category: 'travel',
+  });
+  assertEqual(retried.id, 'rec_unique_ok', 'Auto ID generation must retry past collisions');
+
+  // Exhausted retries must fail without leaving partial state
+  const countBeforeExhaust = retryStore.getState().recurringRules.length;
+  assertThrows(
+    () =>
+      retryStore.addRecurringRule({
+        title: 'Should Exhaust',
+        kind: 'income',
+        frequency: 'monthly',
+        startDate: '2026-12-01',
+        amountPaise: 10000,
+        bucket: 'cash',
+        source: 'gift',
+      }),
+    'Exhausting max ID generation retries must throw'
+  );
+  assertEqual(retryStore.getState().recurringRules.length, countBeforeExhaust, 'Exhausted ID failure must not add rule');
+
+  // Explicit duplicate ID fails immediately without invoking retry generator
+  let generatorCallsBefore = idx;
+  assertThrows(() =>
+    retryStore.addRecurringRule({
+      id: 'rec_unique_ok',
+      title: 'Explicit Duplicate',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-01',
+      amountPaise: 2000,
+      bucket: 'cash',
+      category: 'other',
+    })
+  );
+  assertEqual(idx, generatorCallsBefore, 'Explicit duplicate ID must fail immediately without retrying generator');
+
+  // 2. Strict updateRecurringRule validation: unknown keys, malformed objects, protected fields
+  const rule = retried;
+  assertThrows(() => retryStore.updateRecurringRule('', { title: 'Bad Id' }));
+  assertThrows(() => retryStore.updateRecurringRule(null, { title: 'Bad Id' }));
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, null));
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, undefined));
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, 'title'));
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, []));
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, {}), 'Empty update object must throw');
+  assertThrows(
+    () => retryStore.updateRecurringRule(rule.id, { title: 'Valid', unknownProp: true }),
+    'Unknown update property must throw instead of being silently ignored'
+  );
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, { id: rule.id }), 'id property must be protected even if equal');
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, { createdAt: rule.createdAt }), 'createdAt property must be protected even if equal');
+  assertThrows(
+    () => retryStore.updateRecurringRule(rule.id, { updatedAt: '2026-12-05T00:00:00.000Z' }),
+    'Manual updatedAt override must throw'
+  );
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, { title: '   ' }));
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, { amountPaise: 0 }));
+  assertThrows(() => retryStore.updateRecurringRule(rule.id, { bucket: 'savings' }));
+
+  // 3. Monotonic updatedAt across rapid same-millisecond updates + invalid timestamp resilience
+  let prevUpdatedAt = rule.updatedAt;
+  for (let n = 1; n <= 12; n += 1) {
+    const next = retryStore.updateRecurringRule(rule.id, { amountPaise: 6000 + n * 100 });
+    assertEqual(next.createdAt, rule.createdAt, 'createdAt must remain immutable across rapid updates');
+    assert(next.updatedAt > prevUpdatedAt, `Update #${n} updatedAt (${next.updatedAt}) must exceed ${prevUpdatedAt}`);
+    prevUpdatedAt = next.updatedAt;
+  }
+  const paused = retryStore.pauseRecurringRule(rule.id);
+  assert(paused.updatedAt > prevUpdatedAt, 'pauseRecurringRule must monotonically advance updatedAt');
+  const resumed = retryStore.resumeRecurringRule(rule.id);
+  assert(resumed.updatedAt > paused.updatedAt, 'resumeRecurringRule must monotonically advance updatedAt');
+
+  // Direct nextMonotonicIso checks including same-ms, invalid, one-below-max, and max-epoch boundary
+  const fixedNow = Date.UTC(2026, 11, 3, 10, 0, 0, 500);
+  const sameMs = new Date(fixedNow).toISOString();
+  const oneBelowMaxIso = new Date(8640000000000000 - 1).toISOString();
+  const maxIso = new Date(8640000000000000).toISOString();
+  assertEqual(nextMonotonicIso(sameMs, fixedNow), new Date(fixedNow + 1).toISOString());
+  assertEqual(nextMonotonicIso(oneBelowMaxIso, fixedNow), maxIso, 'One below JS Date max must step cleanly to max');
+  assertEqual(nextMonotonicIso('not-a-timestamp', fixedNow), sameMs);
+  assertEqual(nextMonotonicIso('', fixedNow), sameMs);
+  assertEqual(nextMonotonicIso(null, fixedNow), sameMs);
+  assertEqual(nextMonotonicIso(undefined, fixedNow), sameMs);
+  assertThrows(
+    () => nextMonotonicIso(maxIso, fixedNow),
+    'Timestamp already at JavaScript Date maximum must throw instead of moving backward'
+  );
+});
+
+test('recurring hardening: persistence failure safety, schedule edits, leap-year anchor checks, and full isolation', () => {
+  // 1. Persistence failure safety (commitMutation must validate before persist and keep memory clean on storage throw)
+  const mem = createMemoryStorage();
+  let failPrimaryWrites = false;
+  let primaryWriteAttempts = 0;
+  const flakyStorage = {
+    get length() {
+      return mem.length;
+    },
+    clear() {
+      mem.clear();
+    },
+    getItem(k) {
+      return mem.getItem(k);
+    },
+    key(i) {
+      return mem.key(i);
+    },
+    removeItem(k) {
+      mem.removeItem(k);
+    },
+    setItem(k, v) {
+      if (k === 'budget_manager_state_v1') {
+        primaryWriteAttempts += 1;
+        if (failPrimaryWrites) {
+          throw new Error('QuotaExceededError: simulated disk full');
+        }
+      }
+      mem.setItem(k, v);
+    },
+  };
+
+  let today = '2026-12-02';
+  const store = createStore({ storage: flakyStorage, getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+    openingSavingsPaise: 25000,
+  });
+  store.addFixedRule({
+    title: 'Internet Bill',
+    defaultAmountPaise: 50000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 10,
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'food_mess',
+    amountPaise: 8000,
+    effectiveDate: '2026-12-01',
+    note: 'Past day meal',
+  });
+  const seedRule = store.addRecurringRule({
+    title: 'Gym Pass',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-01-31',
+    nextDueDate: '2026-02-28',
+    amountPaise: 100000,
+    bucket: 'upi',
+    category: 'health',
+  });
+
+  // Check subscriber count & pre-failure state snapshot
+  let notifyCount = 0;
+  const unsub = store.subscribe(() => {
+    notifyCount += 1;
+  });
+
+  const writesBeforeInvalid = primaryWriteAttempts;
+  assertThrows(() => store.updateRecurringRule(seedRule.id, { nextDueDate: '2026-02-10' }));
+  assertEqual(primaryWriteAttempts, writesBeforeInvalid, 'Validation failure must abort BEFORE storage write');
+  assertEqual(notifyCount, 0, 'Validation failure must NOT notify subscribers');
+
+  const preFailureStateJson = JSON.stringify(store.getState());
+  const preFailurePersistedRaw = flakyStorage.getItem('budget_manager_state_v1');
+
+  failPrimaryWrites = true;
+  assertThrows(() =>
+    store.addRecurringRule({
+      title: 'Should Fail Persist',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-01',
+      amountPaise: 5000,
+      bucket: 'cash',
+      category: 'other',
+    })
+  );
+  assertThrows(() => store.updateRecurringRule(seedRule.id, { amountPaise: 120000 }));
+  assertThrows(() => store.pauseRecurringRule(seedRule.id));
+  assertThrows(() => store.deleteRecurringRule(seedRule.id));
+  assertThrows(() =>
+    store.logTransaction({
+      type: 'expense',
+      bucket: 'cash',
+      category: 'other',
+      amountPaise: 1000,
+      effectiveDate: '2026-12-02',
+    })
+  );
+
+  assertEqual(notifyCount, 0, 'Failed persistence must NEVER notify subscribers');
+  assertEqual(JSON.stringify(store.getState()), preFailureStateJson, 'Failed persistence must NEVER mutate in-memory state');
+  assertEqual(flakyStorage.getItem('budget_manager_state_v1'), preFailurePersistedRaw, 'Persisted state must remain intact on failure');
+
+  // Re-enable writes -> succeeding mutation persists and notifies exactly once
+  failPrimaryWrites = false;
+  store.updateRecurringRule(seedRule.id, { amountPaise: 110000 });
+  assertEqual(notifyCount, 1, 'Successful mutation must notify subscribers once');
+  unsub();
+
+  // 2. Schedule integrity: frequency, startDate, nextDueDate, monthly anchor, yearly leap recovery & rejections
+  const leapRule = store.addRecurringRule({
+    title: 'Leap Yearly Insurance',
+    kind: 'expense',
+    frequency: 'yearly',
+    startDate: '2024-02-29',
+    nextDueDate: '2025-02-28',
+    amountPaise: 300000,
+    bucket: 'upi',
+    category: 'health',
+  });
+  assertEqual(leapRule.anchorDay, 29);
+
+  // Move yearly Feb 29 schedule forward to leap year 2028-02-29
+  const leapRecovered = store.updateRecurringRule(leapRule.id, { nextDueDate: '2028-02-29' });
+  assertEqual(leapRecovered.nextDueDate, '2028-02-29');
+  // In leap year 2028 with anchorDay 29, Feb 28 is invalid!
+  assertThrows(() => store.updateRecurringRule(leapRule.id, { nextDueDate: '2028-02-28' }));
+
+  // Switch yearly -> monthly cleanly, keeping anchorDay 29 -> Apr 29 valid, Mar 31 invalid
+  const asMonthly = store.updateRecurringRule(leapRule.id, {
+    frequency: 'monthly',
+    nextDueDate: '2026-04-29',
+  });
+  assertEqual(asMonthly.frequency, 'monthly');
+  assertEqual(asMonthly.anchorDay, 29);
+  assertThrows(() => store.updateRecurringRule(leapRule.id, { frequency: 'monthly', nextDueDate: '2026-03-31' }));
+
+  // Switch monthly -> weekly clears anchorDay to null and requires 7-day alignment
+  const asWeekly = store.updateRecurringRule(leapRule.id, {
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    nextDueDate: '2026-12-15',
+  });
+  assertEqual(asWeekly.anchorDay, null);
+  assertThrows(() =>
+    store.updateRecurringRule(leapRule.id, { frequency: 'weekly', nextDueDate: '2026-12-16' })
+  );
+
+  // Switch weekly -> monthly with new Jan 31 startDate sets anchorDay=31 and validates Feb 28 / Mar 31
+  const backMonthly = store.updateRecurringRule(leapRule.id, {
+    frequency: 'monthly',
+    startDate: '2026-01-31',
+    nextDueDate: '2026-02-28',
+  });
+  assertEqual(backMonthly.anchorDay, 31);
+  const toMar31 = store.updateRecurringRule(leapRule.id, { nextDueDate: '2026-03-31' });
+  assertEqual(toMar31.nextDueDate, '2026-03-31');
+  assertThrows(() => store.updateRecurringRule(leapRule.id, { startDate: '2026-04-01' }), 'Changing startDate leaving past nextDueDate must throw');
+
+  // 3. Complete Financial & Backup Isolation across full recurring CRUD lifecycle
+  const stripNonRecurringAndClock = (backupStr) => {
+    const obj = JSON.parse(backupStr);
+    delete obj.recurringRules;
+    delete obj.lastModifiedAt;
+    return JSON.stringify(obj);
+  };
+
+  const baselineBackupNormalized = stripNonRecurringAndClock(store.exportBackup());
+  const baselineSnapshots = JSON.stringify(store.getState().dailyCapSnapshots);
+  const baselineLedger = JSON.stringify(store.getState().ledger);
+  const baselineBalances = JSON.stringify(store.getBalances());
+  const baselineFixedRules = JSON.stringify(store.getState().fixedExpenseRules);
+  const baselineFixedInst = JSON.stringify(store.getState().fixedExpenseInstances);
+  const baselineSafe = JSON.stringify(computeSafeToSpend(store.getState(), today));
+
+  const isoRule = store.addRecurringRule({
+    title: 'Isolation Test Stipend',
+    kind: 'income',
+    frequency: 'monthly',
+    startDate: '2026-12-05',
+    amountPaise: 500000,
+    bucket: 'upi',
+    source: 'freelance',
+  });
+  store.updateRecurringRule(isoRule.id, { title: 'Updated Stipend', amountPaise: 550000, bucket: 'cash' });
+  store.pauseRecurringRule(isoRule.id);
+  store.resumeRecurringRule(isoRule.id);
+  store.deleteRecurringRule(isoRule.id);
+
+  assertEqual(JSON.stringify(store.getState().ledger), baselineLedger, 'Ledger unchanged');
+  assertEqual(JSON.stringify(store.getBalances()), baselineBalances, 'Cash/UPI/Savings balances unchanged');
+  assertEqual(JSON.stringify(store.getState().fixedExpenseRules), baselineFixedRules, 'Fixed rules unchanged');
+  assertEqual(JSON.stringify(store.getState().fixedExpenseInstances), baselineFixedInst, 'Fixed instances unchanged');
+  assertEqual(JSON.stringify(computeSafeToSpend(store.getState(), today)), baselineSafe, 'Safe-to-Spend unchanged');
+  assertEqual(JSON.stringify(store.getState().dailyCapSnapshots), baselineSnapshots, 'Historical & daily snapshots unchanged');
+  assertEqual(
+    stripNonRecurringAndClock(store.exportBackup()),
+    baselineBackupNormalized,
+    'Backup data beyond recurringRules and lastModifiedAt must remain identical'
+  );
+});
+
+test('recurring final audit: max-boundary timestamps via store CRUD and recovery snapshot safety across primary persistence failure & reload', () => {
+  // 1. Store-level max Date boundary test (one-below-max succeeds, exact-max fails explicitly without moving backward)
+  const boundaryStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-03' });
+  boundaryStore.init();
+  boundaryStore.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingUpiPaise: 50000,
+  });
+
+  const oneBelowMaxIso = new Date(8640000000000000 - 1).toISOString();
+  const maxIso = new Date(8640000000000000).toISOString();
+  const docNearMax = boundaryStore.getState();
+  docNearMax.recurringRules.push(
+    createRecurringRuleRecord(
+      {
+        id: 'rec_max_edge',
+        title: 'Boundary Timestamp Rule',
+        kind: 'expense',
+        frequency: 'monthly',
+        startDate: '2026-12-01',
+        amountPaise: 2500,
+        bucket: 'upi',
+        category: 'other',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: oneBelowMaxIso,
+      },
+      oneBelowMaxIso
+    )
+  );
+  boundaryStore.restoreCompleteBackup(JSON.stringify(docNearMax));
+
+  const steppedToMax = boundaryStore.updateRecurringRule('rec_max_edge', { title: 'At Max Now' });
+  assertEqual(steppedToMax.updatedAt, maxIso, 'Update from MAX-1 must advance cleanly to MAX');
+
+  assertThrows(
+    () => boundaryStore.updateRecurringRule('rec_max_edge', { title: 'Past Max Fails' }),
+    'Update when rule updatedAt is already at JS Date maximum must fail explicitly'
+  );
+  assertThrows(
+    () => boundaryStore.pauseRecurringRule('rec_max_edge'),
+    'Pause when rule updatedAt is already at JS Date maximum must fail explicitly'
+  );
+  assertEqual(
+    boundaryStore.getState().recurringRules[0].updatedAt,
+    maxIso,
+    'Failed max-boundary update must leave stored updatedAt at MAX without moving backward'
+  );
+
+  // 2. Recovery snapshot + primary persistence failure + reload/recovery audit
+  const mem = createMemoryStorage();
+  let failPrimaryOnly = false;
+  let recoveryWrites = 0;
+  const splitStorage = {
+    get length() {
+      return mem.length;
+    },
+    clear() {
+      mem.clear();
+    },
+    getItem(k) {
+      return mem.getItem(k);
+    },
+    key(i) {
+      return mem.key(i);
+    },
+    removeItem(k) {
+      mem.removeItem(k);
+    },
+    setItem(k, v) {
+      if (k === 'budget_manager_recovery_v1') {
+        recoveryWrites += 1;
+      }
+      if (k === 'budget_manager_state_v1' && failPrimaryOnly) {
+        throw new Error('Simulated PRIMARY storage write failure');
+      }
+      mem.setItem(k, v);
+    },
+  };
+
+  let today = '2026-12-03';
+  const live = createStore({ storage: splitStorage, getToday: () => today });
+  live.init();
+  live.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 40000,
+    openingUpiPaise: 90000,
+  });
+  live.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'food_mess',
+    amountPaise: 10000,
+    effectiveDate: '2026-12-03',
+    note: 'Committed Lunch',
+  });
+  live.addRecurringRule({
+    id: 'rec_committed',
+    title: 'Committed Subscription',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-03',
+    amountPaise: 9900,
+    bucket: 'upi',
+    category: 'subscriptions',
+  });
+
+  // Perform one genuine committed restoreCompleteBackup so RECOVERY legitimately stores the pre-restore state
+  const backupS1 = live.exportBackup();
+  live.restoreCompleteBackup(backupS1);
+  assertEqual(recoveryWrites, 1, 'Successful restoreCompleteBackup should capture one recovery snapshot');
+  const legitimateRecoveryRaw = splitStorage.getItem('budget_manager_recovery_v1');
+  const authoritativePrimaryRaw = splitStorage.getItem('budget_manager_state_v1');
+  const authoritativeBalances = JSON.stringify(live.getBalances());
+
+  // Prepare an alternate backup (S2) and CSV import payload, then fail ONLY PRIMARY writes (while RECOVERY remains writable)
+  const altSource = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-03' });
+  altSource.init();
+  altSource.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 999900 });
+  const altBackupS2 = altSource.exportBackup();
+  const csvRow =
+    'id,effectiveDate,periodKey,type,categoryOrDetail,bucket,fromBucket,toBucket,amountINR,amountPaise,note\r\n' +
+    'csv_uncommitted,2026-12-03,2026-12-01,expense,food_mess,upi,,,50.00,5000,Uncommitted CSV';
+
+  failPrimaryOnly = true;
+  assertThrows(() => live.importTransactionsFromCSV(csvRow));
+  assertThrows(() => live.syncPeriodsToDate('2027-01-05'));
+  assertThrows(() => live.restoreCompleteBackup(altBackupS2));
+  assertThrows(() => live.resetAllData());
+  assertThrows(() =>
+    live.addRecurringRule({
+      title: 'Uncommitted Rule',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-03',
+      amountPaise: 5000,
+      bucket: 'cash',
+      category: 'other',
+    })
+  );
+
+  // Neither PRIMARY nor RECOVERY was corrupted or overwritten by failed primary writes
+  assertEqual(
+    splitStorage.getItem('budget_manager_recovery_v1'),
+    legitimateRecoveryRaw,
+    'Failed primary persistence must never overwrite existing recovery snapshot'
+  );
+  assertEqual(
+    splitStorage.getItem('budget_manager_state_v1'),
+    authoritativePrimaryRaw,
+    'Primary state must remain at prior committed S1'
+  );
+
+  // Simulate app reload & fresh restart
+  failPrimaryOnly = false;
+  today = '2026-12-03';
+  const reloadRes = live.reloadFromStorage();
+  assertEqual(reloadRes.status, 'loaded');
+  assertEqual(JSON.stringify(live.getBalances()), authoritativeBalances, 'Reloaded balances must match authoritative S1');
+  assertEqual(live.getState().recurringRules.length, 1);
+  assertEqual(live.getState().recurringRules[0].id, 'rec_committed');
+
+  const restarted = createStore({ storage: splitStorage, getToday: () => '2026-12-03' });
+  const restartRes = restarted.init();
+  assertEqual(restartRes.status, 'loaded');
+  assertEqual(JSON.stringify(restarted.getBalances()), authoritativeBalances, 'Restarted balances must match authoritative S1');
+  assert(
+    restarted.getState().ledger.every((e) => e.id !== 'csv_uncommitted'),
+    'Uncommitted CSV draft must never be recoverable after failed persistence'
+  );
+  assert(
+    restarted.getState().recurringRules.every((r) => r.title !== 'Uncommitted Rule'),
+    'Uncommitted recurring draft must never appear after reload'
+  );
 });
 
 export async function runFoundationTests() {

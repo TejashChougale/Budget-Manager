@@ -14,7 +14,7 @@ import {
   ROLLOVER_MODES,
   SPEND_BUCKETS,
 } from '../domain/constants.js';
-import { addDays, getTodayLocal, isValidCivilDate } from '../domain/dates.js';
+import { addDays, getTodayLocal, isValidCivilDate, parseCivilDate } from '../domain/dates.js';
 import {
   createInstanceFromRule,
   deriveFixedInstanceState,
@@ -34,6 +34,13 @@ import {
   findPeriodForDate,
   getActivePeriod,
 } from '../domain/periods.js';
+import {
+  ALLOWED_RECURRING_UPDATE_FIELDS,
+  PROTECTED_RECURRING_FIELDS,
+  createRecurringRuleRecord,
+  nextMonotonicIso,
+  validateRecurringRuleShape,
+} from '../domain/recurring.js';
 import { computeSafeToSpend } from '../domain/safeToSpend.js';
 import { deriveSplitRecordState } from '../domain/splits.js';
 import { validateEntryMutation, validateStateInvariants } from '../domain/validation.js';
@@ -47,6 +54,7 @@ import { createInitialAppState, migrateState } from '../storage/migrations.js';
 import { createStorageAdapter } from '../storage/storageAdapter.js';
 
 let idCounter = 0;
+const MAX_RECURRING_ID_RETRIES = 8;
 
 function generateId(prefix = 'txn') {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
@@ -59,15 +67,37 @@ function generateId(prefix = 'txn') {
 /**
  * Creates the centralized application store with strict
  * clone -> validate -> persist -> update-in-memory mutation flow.
- * @param {{ storage?: Storage, getToday?: () => string }} [options]
+ * @param {{ storage?: Storage, getToday?: () => string, generateRecurringId?: () => string }} [options]
  */
-export function createStore({ storage = globalThis.localStorage, getToday = getTodayLocal } = {}) {
+export function createStore({
+  storage = globalThis.localStorage,
+  getToday = getTodayLocal,
+  generateRecurringId = () => generateId('rec'),
+} = {}) {
   const adapter = createStorageAdapter(storage);
   const listeners = new Set();
 
   let currentState = createInitialAppState();
   let startupNotice = null;
   let lastQuickSpendTap = null;
+
+  function generateUniqueRecurringId(existingRules) {
+    const existingIds = new Set((existingRules || []).map((r) => r.id));
+    for (let attempt = 0; attempt < MAX_RECURRING_ID_RETRIES; attempt += 1) {
+      const candidate = generateRecurringId();
+      if (
+        typeof candidate === 'string' &&
+        candidate.trim().length > 0 &&
+        candidate.length <= 100 &&
+        !existingIds.has(candidate)
+      ) {
+        return candidate;
+      }
+    }
+    throw new Error(
+      `Unable to generate unique recurringRule id after ${MAX_RECURRING_ID_RETRIES} attempts`
+    );
+  }
 
   /**
    * Seals missing completed-day caps up to yesterday without ever overwriting
@@ -199,11 +229,16 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
 
     validateStateInvariants(draft, { today });
 
+    const prevCommitted = currentState;
+    adapter.savePrimaryState(draft);
     if (saveRecovery) {
-      adapter.saveRecoverySnapshot(currentState);
+      try {
+        adapter.saveRecoverySnapshot(prevCommitted);
+      } catch {
+        // Primary state already committed atomically; non-fatal recovery write failure must not diverge state
+      }
     }
 
-    adapter.savePrimaryState(draft);
     currentState = draft;
     notify({ reason: 'mutation' });
     return result;
@@ -805,8 +840,13 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     syncDailyCapSnapshots(validatedBackup, today);
     validateStateInvariants(validatedBackup, { today });
 
-    adapter.saveRecoverySnapshot(currentState);
+    const prevCommitted = currentState;
     adapter.savePrimaryState(validatedBackup);
+    try {
+      adapter.saveRecoverySnapshot(prevCommitted);
+    } catch {
+      // Primary restore already committed atomically
+    }
     currentState = validatedBackup;
     startupNotice = null;
     notify({ reason: 'backup_restore' });
@@ -815,8 +855,13 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
 
   function resetAllData() {
     const fresh = createInitialAppState();
-    adapter.saveRecoverySnapshot(currentState);
+    const prevCommitted = currentState;
     adapter.savePrimaryState(fresh);
+    try {
+      adapter.saveRecoverySnapshot(prevCommitted);
+    } catch {
+      // Primary reset already committed atomically
+    }
     currentState = fresh;
     startupNotice = null;
     lastQuickSpendTap = null;
@@ -1181,6 +1226,186 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     });
   }
 
+  function addRecurringRule(input) {
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+      throw new TypeError('Recurring rule input must be an object');
+    }
+    return commitMutation((draft) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      let id;
+      if (input.id !== undefined) {
+        id = input.id;
+        if ((draft.recurringRules || []).some((r) => r.id === id)) {
+          throw new Error(`Duplicate recurringRule id: "${id}"`);
+        }
+      } else {
+        id = generateUniqueRecurringId(draft.recurringRules);
+      }
+      const nowIso = new Date().toISOString();
+      const rule = createRecurringRuleRecord({ ...input, id }, nowIso);
+      draft.recurringRules.push(rule);
+      return structuredClone(rule);
+    });
+  }
+
+  function updateRecurringRule(ruleId, updates) {
+    if (typeof ruleId !== 'string' || ruleId.trim().length === 0) {
+      throw new TypeError('Recurring rule id must be a non-empty string');
+    }
+    if (typeof updates !== 'object' || updates === null || Array.isArray(updates)) {
+      throw new TypeError('Recurring rule updates must be an object');
+    }
+    const updateKeys = Object.keys(updates);
+    if (updateKeys.length === 0) {
+      throw new TypeError('At least one recurring rule field must be provided for update');
+    }
+    for (const key of updateKeys) {
+      if (PROTECTED_RECURRING_FIELDS.includes(key)) {
+        throw new Error(`Protected field "${key}" cannot be modified through updateRecurringRule`);
+      }
+      if (!ALLOWED_RECURRING_UPDATE_FIELDS.includes(key)) {
+        throw new TypeError(`Unknown recurring rule update field: "${key}"`);
+      }
+    }
+
+    return commitMutation((draft) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      const list = draft.recurringRules || [];
+      const idx = list.findIndex((r) => r.id === ruleId);
+      if (idx < 0) {
+        throw new Error('Recurring rule not found');
+      }
+      const existing = list[idx];
+
+      const nextKind = updates.kind !== undefined ? updates.kind : existing.kind;
+      const kindChanged = nextKind !== existing.kind;
+      const nextFrequency =
+        updates.frequency !== undefined ? updates.frequency : existing.frequency;
+      const nextStartDate =
+        updates.startDate !== undefined ? updates.startDate : existing.startDate;
+      const nextDueDate =
+        updates.nextDueDate !== undefined ? updates.nextDueDate : existing.nextDueDate;
+
+      let nextAnchorDay;
+      if (Object.prototype.hasOwnProperty.call(updates, 'anchorDay')) {
+        nextAnchorDay = updates.anchorDay;
+      } else if (nextFrequency === 'weekly') {
+        nextAnchorDay = null;
+      } else if (
+        updates.frequency !== undefined ||
+        updates.startDate !== undefined
+      ) {
+        nextAnchorDay = parseCivilDate(nextStartDate).day;
+      } else {
+        nextAnchorDay = existing.anchorDay;
+      }
+
+      const nextCategory =
+        Object.prototype.hasOwnProperty.call(updates, 'category')
+          ? updates.category
+          : kindChanged
+            ? null
+            : existing.category;
+      const nextSource =
+        Object.prototype.hasOwnProperty.call(updates, 'source')
+          ? updates.source
+          : kindChanged
+            ? null
+            : existing.source;
+
+      const rawTitle = updates.title !== undefined ? updates.title : existing.title;
+      const nextTitle = typeof rawTitle === 'string' ? rawTitle.trim() : rawTitle;
+
+      const updatedRule = {
+        id: existing.id,
+        title: nextTitle,
+        kind: nextKind,
+        frequency: nextFrequency,
+        startDate: nextStartDate,
+        nextDueDate,
+        anchorDay: nextAnchorDay,
+        amountPaise:
+          updates.amountPaise !== undefined ? updates.amountPaise : existing.amountPaise,
+        bucket: updates.bucket !== undefined ? updates.bucket : existing.bucket,
+        category: nextCategory,
+        source: nextSource,
+        status: updates.status !== undefined ? updates.status : existing.status,
+        createdAt: existing.createdAt,
+        updatedAt: nextMonotonicIso(existing.updatedAt),
+      };
+
+      validateRecurringRuleShape(updatedRule);
+      list[idx] = updatedRule;
+      return structuredClone(updatedRule);
+    });
+  }
+
+  function pauseRecurringRule(ruleId) {
+    if (typeof ruleId !== 'string' || ruleId.trim().length === 0) {
+      throw new TypeError('Recurring rule id must be a non-empty string');
+    }
+    return commitMutation((draft) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      const rule = (draft.recurringRules || []).find((r) => r.id === ruleId);
+      if (!rule) {
+        throw new Error('Recurring rule not found');
+      }
+      if (rule.status !== 'active') {
+        throw new Error(`Cannot pause recurring rule that is already "${rule.status}"`);
+      }
+      rule.status = 'paused';
+      rule.updatedAt = nextMonotonicIso(rule.updatedAt);
+      validateRecurringRuleShape(rule);
+      return structuredClone(rule);
+    });
+  }
+
+  function resumeRecurringRule(ruleId) {
+    if (typeof ruleId !== 'string' || ruleId.trim().length === 0) {
+      throw new TypeError('Recurring rule id must be a non-empty string');
+    }
+    return commitMutation((draft) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      const rule = (draft.recurringRules || []).find((r) => r.id === ruleId);
+      if (!rule) {
+        throw new Error('Recurring rule not found');
+      }
+      if (rule.status !== 'paused') {
+        throw new Error(`Cannot resume recurring rule that is already "${rule.status}"`);
+      }
+      rule.status = 'active';
+      rule.updatedAt = nextMonotonicIso(rule.updatedAt);
+      validateRecurringRuleShape(rule);
+      return structuredClone(rule);
+    });
+  }
+
+  function deleteRecurringRule(ruleId) {
+    if (typeof ruleId !== 'string' || ruleId.trim().length === 0) {
+      throw new TypeError('Recurring rule id must be a non-empty string');
+    }
+    return commitMutation((draft) => {
+      if (!draft.onboardingCompleted) {
+        throw new Error('Complete onboarding first');
+      }
+      const list = draft.recurringRules || [];
+      const idx = list.findIndex((r) => r.id === ruleId);
+      if (idx < 0) {
+        throw new Error('Recurring rule not found');
+      }
+      const [removed] = list.splice(idx, 1);
+      return structuredClone(removed);
+    });
+  }
+
   return {
     init,
     reloadFromStorage,
@@ -1213,6 +1438,11 @@ export function createStore({ storage = globalThis.localStorage, getToday = getT
     contributeToGoal,
     withdrawFromGoal,
     moveLeftoverToGoal,
+    addRecurringRule,
+    updateRecurringRule,
+    pauseRecurringRule,
+    resumeRecurringRule,
+    deleteRecurringRule,
     getToday,
     getState() {
       return structuredClone(currentState);

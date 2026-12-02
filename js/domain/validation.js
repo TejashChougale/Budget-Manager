@@ -28,6 +28,7 @@ import { addDays, isValidCivilDate } from './dates.js';
 import { deriveFixedInstanceState } from './fixedExpenses.js';
 import { assertSafePaiseInt, sumPaiseBigInt, toSafePaiseNumber } from './money.js';
 import { assertCycleStartDay, getSortedPeriods } from './periods.js';
+import { validateRecurringRulesCollection } from './recurring.js';
 import { deriveSplitRecordState } from './splits.js';
 
 function isPlainObject(val) {
@@ -305,6 +306,9 @@ export function validateStateInvariants(state, { today } = {}) {
   if (!isPlainObject(state.fixedExpenseInstances)) {
     throw new TypeError('fixedExpenseInstances must be an object');
   }
+
+  // RecurringRules (Phase 1 schedule definitions)
+  validateRecurringRulesCollection(state.recurringRules);
 
   // Periods validation
   if (!isPlainObject(state.periods)) {

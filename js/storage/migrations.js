@@ -44,6 +44,7 @@ export function createInitialAppState(nowIso = new Date().toISOString()) {
     savingsGoals: [],
     fixedExpenseRules: [],
     fixedExpenseInstances: {},
+    recurringRules: [],
     splitRecords: [],
     periods: {},
     ledger: [],
@@ -123,6 +124,14 @@ export const MIGRATIONS = Object.freeze({
     }
     if (!Array.isArray(next.savingsGoals)) {
       next.savingsGoals = [];
+    }
+    return next;
+  },
+  3: (state) => {
+    const next = structuredClone(state);
+    next.appVersion = APP_VERSION;
+    if (!Array.isArray(next.recurringRules)) {
+      next.recurringRules = [];
     }
     return next;
   },

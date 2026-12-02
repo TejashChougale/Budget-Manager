@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 export const APP_VERSION = '0.2.0';
 
 export const STORAGE_KEYS = Object.freeze({
@@ -81,6 +81,10 @@ export const ROLLOVER_MODES = Object.freeze([
 ]);
 
 export const PERIOD_STATUSES = Object.freeze(['active', 'closed']);
+
+export const RECURRING_KINDS = Object.freeze(['income', 'allowance', 'expense']);
+export const RECURRING_FREQUENCIES = Object.freeze(['weekly', 'monthly', 'yearly']);
+export const RECURRING_STATUSES = Object.freeze(['active', 'paused']);
 
 export const MIN_CYCLE_START_DAY = 1;
 export const MAX_CYCLE_START_DAY = 28;
