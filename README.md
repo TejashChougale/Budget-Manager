@@ -22,6 +22,21 @@ Budget Manager is a personal finance website designed to make everyday money man
 
 ---
 
+## 🔍 Advanced Transaction Search & Filters
+
+Find and review records quickly in the **History** tab without affecting wallet balances or budget calculations:
+
+- **Instant Search:** Filter transactions case-insensitively across notes, raw and display categories, transaction titles, fixed bill names, income sources, and split friend names.
+- **Type & Wallet Filters:** Narrow results by transaction type (`All`, `Income`, `Expenses`, `Transfers`, `Repayments`) and payment method (`All Wallets`, `Cash`, `UPI`, `Savings`).
+- **Category & Date Filtering:** Filter by expense category, select a budget cycle date preset, or pick custom **From** and **To** dates.
+- **Amount Range Bounds:** Set optional minimum and maximum transaction amounts (`₹`) inside the expandable filter drawer.
+- **Combined Filtering:** Combine search terms with any active filters using `AND` logic.
+- **Flexible Sorting:** Order results by **Newest first**, **Oldest first**, **Highest amount**, or **Lowest amount**.
+- **Paginated Results:** Load an initial batch of **50 transactions** with **Show More** for larger histories.
+- **Clear Filter Controls:** Track matching transaction totals and the active-filter badge count (`Filters (N)`), and reset all criteria at once with **Clear All Filters**.
+
+---
+
 ## ⚙️ Technology Stack
 
 | Technology | Purpose |
