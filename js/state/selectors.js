@@ -14,6 +14,10 @@ import {
 } from '../domain/goals.js';
 import { addPaise, parseINRToPaise, subPaise, toSafePaiseNumber } from '../domain/money.js';
 import { getActivePeriod, getSortedPeriods } from '../domain/periods.js';
+import {
+  derivePendingRecurringOccurrences,
+  deriveUpcomingRecurringOccurrences,
+} from '../domain/recurring.js';
 import { computeSafeToSpend } from '../domain/safeToSpend.js';
 import { selectSplitSummary } from '../domain/splits.js';
 import {
@@ -639,4 +643,42 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
  */
 export function selectHistoryGroups(state, filters = {}) {
   return selectHistoryResults(state, filters).groups;
+}
+
+/**
+ * Selects pending (due/overdue) recurring occurrences for active rules as of `today`.
+ * Exposes the oldest due occurrence first per overdue rule without mutating ledger or state.
+ * @param {object} state
+ * @param {string} today
+ */
+export function selectPendingRecurringOccurrences(state, today) {
+  return derivePendingRecurringOccurrences(state, today);
+}
+
+/**
+ * Selects future upcoming recurring occurrences in `(today, today + horizonDays]`
+ * for active rules without mutating ledger or state.
+ * @param {object} state
+ * @param {string} today
+ * @param {{ horizonDays?: number, maxPerRule?: number }} [options]
+ */
+export function selectUpcomingRecurringOccurrences(state, today, options = {}) {
+  return deriveUpcomingRecurringOccurrences(state, today, options);
+}
+
+/**
+ * Selects persisted recurring occurrence history records (posted and skipped),
+ * surviving edits, pauses, or deletion of the source rule.
+ * @param {object} state
+ * @param {{ ruleId?: string }} [options]
+ */
+export function selectRecurringOccurrencesHistory(state, { ruleId } = {}) {
+  const list = Array.isArray(state?.recurringOccurrences) ? state.recurringOccurrences : [];
+  const filtered = ruleId ? list.filter((occ) => occ.ruleId === ruleId) : list;
+  return structuredClone(filtered).sort(
+    (a, b) =>
+      b.scheduledDate.localeCompare(a.scheduledDate) ||
+      b.processedAt.localeCompare(a.processedAt) ||
+      a.id.localeCompare(b.id)
+  );
 }

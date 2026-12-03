@@ -5,6 +5,7 @@ import {
   MAX_TITLE_LENGTH,
   RECURRING_FREQUENCIES,
   RECURRING_KINDS,
+  RECURRING_OCCURRENCE_STATUSES,
   RECURRING_STATUSES,
   SPEND_BUCKETS,
 } from './constants.js';
@@ -310,4 +311,375 @@ export function createRecurringRuleRecord(input, nowIso = new Date().toISOString
 
   validateRecurringRuleShape(rule);
   return rule;
+}
+
+const MAX_ENTRY_ID_LENGTH = 100;
+const MAX_UPCOMING_CURSOR_STEPS = 4096;
+
+function fnv1aHex32(str, seed) {
+  let hash = seed >>> 0;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+function buildDeterministicCompositeId(prefix, ruleId, scheduledDate) {
+  assertNonEmptyString(ruleId, 'recurring.id', MAX_ENTRY_ID_LENGTH);
+  if (!isValidCivilDate(scheduledDate)) {
+    throw new TypeError(`Invalid recurring.scheduledDate: "${scheduledDate}"`);
+  }
+  const direct = `${prefix}_${ruleId}_${scheduledDate}`;
+  if (direct.length <= MAX_ENTRY_ID_LENGTH) {
+    return direct;
+  }
+  const input = `${ruleId}\0${scheduledDate}`;
+  const digest = `${fnv1aHex32(input, 0x811c9dc5)}${fnv1aHex32(input, 0x9e3779b1)}`;
+  return `${prefix}_${digest}_${scheduledDate}_${ruleId.slice(0, 48)}`;
+}
+
+/**
+ * Computes a deterministic LedgerEntry ID (<= 100 chars) for a recurring occurrence,
+ * guaranteeing stable collision checks across repeated or multi-tab confirmation attempts.
+ * @param {string} ruleId
+ * @param {string} scheduledDate
+ * @returns {string}
+ */
+export function buildDeterministicRecurringLedgerEntryId(ruleId, scheduledDate) {
+  return buildDeterministicCompositeId('rec_txn', ruleId, scheduledDate);
+}
+
+/**
+ * Computes a deterministic RecurringOccurrence ID (<= 100 chars) for `(ruleId, scheduledDate)`.
+ * @param {string} ruleId
+ * @param {string} scheduledDate
+ * @returns {string}
+ */
+export function buildDeterministicRecurringOccurrenceId(ruleId, scheduledDate) {
+  return buildDeterministicCompositeId('rec_occ', ruleId, scheduledDate);
+}
+
+/**
+ * Validates the structural and status invariants of a single RecurringOccurrence record.
+ * @param {unknown} occurrence
+ */
+export function validateRecurringOccurrenceShape(occurrence) {
+  if (!isPlainObject(occurrence)) {
+    throw new TypeError('RecurringOccurrence must be an object');
+  }
+  assertNonEmptyString(occurrence.id, 'occurrence.id', MAX_ENTRY_ID_LENGTH);
+  assertNonEmptyString(occurrence.ruleId, 'occurrence.ruleId', MAX_ENTRY_ID_LENGTH);
+  if (!isValidCivilDate(occurrence.scheduledDate)) {
+    throw new TypeError(`Invalid occurrence.scheduledDate: "${occurrence.scheduledDate}"`);
+  }
+  assertEnum(occurrence.status, RECURRING_OCCURRENCE_STATUSES, 'occurrence.status');
+  if (occurrence.status === 'posted') {
+    assertNonEmptyString(occurrence.ledgerEntryId, 'occurrence.ledgerEntryId', MAX_ENTRY_ID_LENGTH);
+  } else if (occurrence.ledgerEntryId !== null) {
+    throw new TypeError('Skipped recurring occurrence must have ledgerEntryId === null');
+  }
+  assertIsoTimestamp(occurrence.processedAt, 'occurrence.processedAt');
+}
+
+/**
+ * Validates the entire `state.recurringOccurrences` collection, enforcing unique IDs,
+ * unique `(ruleId, scheduledDate)` pairs, and unique posted `ledgerEntryId` references.
+ * Historical occurrences remain valid even after the source rule is edited, paused, or deleted.
+ * @param {unknown} occurrences
+ */
+export function validateRecurringOccurrencesCollection(occurrences) {
+  if (!Array.isArray(occurrences)) {
+    throw new TypeError('recurringOccurrences must be an array');
+  }
+  const seenIds = new Set();
+  const seenRuleDates = new Set();
+  const seenLedgerEntryIds = new Set();
+
+  for (const occ of occurrences) {
+    validateRecurringOccurrenceShape(occ);
+    if (seenIds.has(occ.id)) {
+      throw new Error(`Duplicate recurringOccurrence id: "${occ.id}"`);
+    }
+    seenIds.add(occ.id);
+
+    const pairKey = `${occ.ruleId}\0${occ.scheduledDate}`;
+    if (seenRuleDates.has(pairKey)) {
+      throw new Error(
+        `Duplicate recurring occurrence for rule "${occ.ruleId}" on ${occ.scheduledDate}`
+      );
+    }
+    seenRuleDates.add(pairKey);
+
+    if (occ.status === 'posted') {
+      if (seenLedgerEntryIds.has(occ.ledgerEntryId)) {
+        throw new Error(
+          `Duplicate ledgerEntryId "${occ.ledgerEntryId}" across recurring occurrences`
+        );
+      }
+      seenLedgerEntryIds.add(occ.ledgerEntryId);
+    }
+  }
+}
+
+/**
+ * Pure factory creating a validated RecurringOccurrence record.
+ * @param {{
+ *   id?: string,
+ *   ruleId: string,
+ *   scheduledDate: string,
+ *   status: 'posted' | 'skipped',
+ *   ledgerEntryId?: string | null,
+ *   processedAt?: string
+ * }} input
+ * @returns {object}
+ */
+export function createRecurringOccurrenceRecord({
+  id,
+  ruleId,
+  scheduledDate,
+  status,
+  ledgerEntryId = null,
+  processedAt = new Date().toISOString(),
+}) {
+  const resolvedId =
+    id === undefined ? buildDeterministicRecurringOccurrenceId(ruleId, scheduledDate) : id;
+  const record = {
+    id: resolvedId,
+    ruleId,
+    scheduledDate,
+    status,
+    ledgerEntryId,
+    processedAt,
+  };
+  validateRecurringOccurrenceShape(record);
+  return record;
+}
+
+/**
+ * Returns `true` iff `rule` is active and its `nextDueDate` is due on or before `today`.
+ * @param {object} rule
+ * @param {string} today
+ * @returns {boolean}
+ */
+export function isRecurringRuleDue(rule, today) {
+  if (!isValidCivilDate(today)) {
+    throw new TypeError(`Invalid civil date for today: "${today}"`);
+  }
+  if (!isPlainObject(rule) || rule.status !== 'active' || !isValidCivilDate(rule.nextDueDate)) {
+    return false;
+  }
+  return rule.nextDueDate <= today;
+}
+
+/**
+ * Looks up a processed occurrence record for `(ruleId, scheduledDate)`.
+ * @param {Array<object> | undefined} recurringOccurrences
+ * @param {string} ruleId
+ * @param {string} scheduledDate
+ * @returns {object | null}
+ */
+export function findRecurringOccurrence(recurringOccurrences, ruleId, scheduledDate) {
+  if (!Array.isArray(recurringOccurrences)) {
+    return null;
+  }
+  return (
+    recurringOccurrences.find(
+      (occ) => occ.ruleId === ruleId && occ.scheduledDate === scheduledDate
+    ) ?? null
+  );
+}
+
+/**
+ * Pure guard validating whether `(ruleId, scheduledDate)` can be confirmed or skipped on `today`.
+ * Enforces onboarding, active rule status, exact current `nextDueDate`, due date `<= today`,
+ * and duplicate-occurrence prevention.
+ * @param {{ state: object, ruleId: string, scheduledDate: string, today: string }} params
+ * @returns {{ rule: object }}
+ */
+export function validateRecurringOccurrenceAction({ state, ruleId, scheduledDate, today }) {
+  if (!isPlainObject(state)) {
+    throw new TypeError('AppState must be an object');
+  }
+  if (!state.onboardingCompleted) {
+    throw new Error('Complete onboarding first');
+  }
+  if (!isValidCivilDate(today)) {
+    throw new TypeError(`Invalid civil date for today: "${today}"`);
+  }
+  assertNonEmptyString(ruleId, 'recurring.id', MAX_ENTRY_ID_LENGTH);
+  if (!isValidCivilDate(scheduledDate)) {
+    throw new TypeError(`Invalid recurring.scheduledDate: "${scheduledDate}"`);
+  }
+
+  const rule = (state.recurringRules || []).find((r) => r.id === ruleId);
+  if (!rule) {
+    throw new Error('Recurring rule not found');
+  }
+  if (rule.status !== 'active') {
+    throw new Error(`Cannot process occurrence for "${rule.status}" recurring rule`);
+  }
+
+  const existingOccurrence = findRecurringOccurrence(
+    state.recurringOccurrences,
+    ruleId,
+    scheduledDate
+  );
+  if (existingOccurrence) {
+    throw new Error(
+      `Recurring occurrence for rule "${ruleId}" on ${scheduledDate} has already been ${existingOccurrence.status}`
+    );
+  }
+
+  if (scheduledDate !== rule.nextDueDate) {
+    throw new RangeError(
+      `Scheduled date (${scheduledDate}) must match rule.nextDueDate (${rule.nextDueDate})`
+    );
+  }
+  if (!isRecurringRuleDue(rule, today)) {
+    throw new RangeError(
+      `Recurring occurrence scheduled for ${scheduledDate} is not due on ${today}`
+    );
+  }
+
+  return { rule };
+}
+
+function buildProcessedOccurrenceKeySet(recurringOccurrences) {
+  const keys = new Set();
+  for (const occ of recurringOccurrences || []) {
+    keys.add(`${occ.ruleId}\0${occ.scheduledDate}`);
+  }
+  return keys;
+}
+
+function compareDerivedOccurrences(a, b) {
+  return (
+    a.scheduledDate.localeCompare(b.scheduledDate) ||
+    a.title.localeCompare(b.title) ||
+    a.ruleId.localeCompare(b.ruleId)
+  );
+}
+
+/**
+ * Purely derives currently due/overdue recurring occurrences (`nextDueDate <= today`)
+ * for active rules. Exposes at most one (oldest) due occurrence per active rule.
+ * Does not mutate state or create ledger entries.
+ * @param {object} state
+ * @param {string} today
+ * @returns {Array<object>}
+ */
+export function derivePendingRecurringOccurrences(state, today) {
+  if (!isValidCivilDate(today)) {
+    throw new TypeError(`Invalid civil date for today: "${today}"`);
+  }
+  if (!isPlainObject(state) || !state.onboardingCompleted) {
+    return [];
+  }
+
+  const processedKeys = buildProcessedOccurrenceKeySet(state.recurringOccurrences);
+  const pending = [];
+
+  for (const rule of state.recurringRules || []) {
+    if (!isRecurringRuleDue(rule, today)) {
+      continue;
+    }
+    if (processedKeys.has(`${rule.id}\0${rule.nextDueDate}`)) {
+      continue;
+    }
+    pending.push({
+      occurrenceId: buildDeterministicRecurringOccurrenceId(rule.id, rule.nextDueDate),
+      ruleId: rule.id,
+      title: rule.title,
+      kind: rule.kind,
+      frequency: rule.frequency,
+      scheduledDate: rule.nextDueDate,
+      anchorDay: rule.anchorDay,
+      amountPaise: rule.amountPaise,
+      bucket: rule.bucket,
+      category: rule.category,
+      source: rule.source,
+      isOverdue: rule.nextDueDate < today,
+      overdueDays: diffDays(rule.nextDueDate, today),
+    });
+  }
+
+  pending.sort(compareDerivedOccurrences);
+  return pending;
+}
+
+/**
+ * Purely derives future upcoming recurring occurrences in `(today, today + horizonDays]`
+ * for active rules without creating occurrences or ledger entries.
+ * @param {object} state
+ * @param {string} today
+ * @param {{ horizonDays?: number, maxPerRule?: number }} [options]
+ * @returns {Array<object>}
+ */
+export function deriveUpcomingRecurringOccurrences(
+  state,
+  today,
+  { horizonDays = 30, maxPerRule = 64 } = {}
+) {
+  if (!isValidCivilDate(today)) {
+    throw new TypeError(`Invalid civil date for today: "${today}"`);
+  }
+  if (!Number.isSafeInteger(horizonDays) || horizonDays < 0) {
+    throw new RangeError('horizonDays must be a non-negative integer');
+  }
+  if (!Number.isSafeInteger(maxPerRule) || maxPerRule < 1) {
+    throw new RangeError('maxPerRule must be a positive integer');
+  }
+  if (!isPlainObject(state) || !state.onboardingCompleted || horizonDays === 0) {
+    return [];
+  }
+
+  const endDate = addDays(today, horizonDays);
+  const processedKeys = buildProcessedOccurrenceKeySet(state.recurringOccurrences);
+  const upcoming = [];
+
+  for (const rule of state.recurringRules || []) {
+    if (!isPlainObject(rule) || rule.status !== 'active' || !isValidCivilDate(rule.nextDueDate)) {
+      continue;
+    }
+    let cursor = rule.nextDueDate;
+    let emitted = 0;
+
+    for (
+      let step = 0;
+      step < MAX_UPCOMING_CURSOR_STEPS && cursor <= endDate && emitted < maxPerRule;
+      step += 1
+    ) {
+      if (cursor > today && !processedKeys.has(`${rule.id}\0${cursor}`)) {
+        upcoming.push({
+          occurrenceId: buildDeterministicRecurringOccurrenceId(rule.id, cursor),
+          ruleId: rule.id,
+          title: rule.title,
+          kind: rule.kind,
+          frequency: rule.frequency,
+          scheduledDate: cursor,
+          anchorDay: rule.anchorDay,
+          amountPaise: rule.amountPaise,
+          bucket: rule.bucket,
+          category: rule.category,
+          source: rule.source,
+          daysUntilDue: diffDays(today, cursor),
+        });
+        emitted += 1;
+      }
+
+      const nextCursor = calculateNextRecurringDueDate({
+        frequency: rule.frequency,
+        currentDueDate: cursor,
+        anchorDay: rule.anchorDay,
+      });
+      if (nextCursor <= cursor) {
+        break;
+      }
+      cursor = nextCursor;
+    }
+  }
+
+  upcoming.sort(compareDerivedOccurrences);
+  return upcoming;
 }

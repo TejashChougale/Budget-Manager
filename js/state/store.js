@@ -11,8 +11,10 @@ import {
   MAX_QUICK_SPEND_SHORTCUTS,
   MAX_SHORTCUT_NAME_LENGTH,
   MAX_TITLE_LENGTH,
+  RECURRING_STATE_LOCK_NAME,
   ROLLOVER_MODES,
   SPEND_BUCKETS,
+  STORAGE_KEYS,
 } from '../domain/constants.js';
 import { addDays, getTodayLocal, isValidCivilDate, parseCivilDate } from '../domain/dates.js';
 import {
@@ -37,8 +39,13 @@ import {
 import {
   ALLOWED_RECURRING_UPDATE_FIELDS,
   PROTECTED_RECURRING_FIELDS,
+  buildDeterministicRecurringLedgerEntryId,
+  buildDeterministicRecurringOccurrenceId,
+  calculateNextRecurringDueDate,
+  createRecurringOccurrenceRecord,
   createRecurringRuleRecord,
   nextMonotonicIso,
+  validateRecurringOccurrenceAction,
   validateRecurringRuleShape,
 } from '../domain/recurring.js';
 import { computeSafeToSpend } from '../domain/safeToSpend.js';
@@ -67,12 +74,18 @@ function generateId(prefix = 'txn') {
 /**
  * Creates the centralized application store with strict
  * clone -> validate -> persist -> update-in-memory mutation flow.
- * @param {{ storage?: Storage, getToday?: () => string, generateRecurringId?: () => string }} [options]
+ * @param {{
+ *   storage?: Storage,
+ *   getToday?: () => string,
+ *   generateRecurringId?: () => string,
+ *   locks?: { request: Function } | null
+ * }} [options]
  */
 export function createStore({
   storage = globalThis.localStorage,
   getToday = getTodayLocal,
   generateRecurringId = () => generateId('rec'),
+  locks = undefined,
 } = {}) {
   const adapter = createStorageAdapter(storage);
   const listeners = new Set();
@@ -80,6 +93,9 @@ export function createStore({
   let currentState = createInitialAppState();
   let startupNotice = null;
   let lastQuickSpendTap = null;
+  let lastPersistedRaw = null;
+  let quarantinedRawAtInit = null;
+  let recurringLockDepth = 0;
 
   function generateUniqueRecurringId(existingRules) {
     const existingIds = new Set((existingRules || []).map((r) => r.id));
@@ -170,12 +186,16 @@ export function createStore({
 
     if (rawResult.status === 'empty') {
       currentState = createInitialAppState();
+      lastPersistedRaw = null;
+      quarantinedRawAtInit = null;
       return { status: 'fresh', notice: null };
     }
 
     if (rawResult.status === 'corrupt') {
       adapter.quarantineCorruptPayload(rawResult.raw, rawResult.error.message);
       currentState = createInitialAppState();
+      lastPersistedRaw = null;
+      quarantinedRawAtInit = rawResult.raw;
       startupNotice = {
         type: 'corrupt_quarantined',
         message: 'Stored data was corrupted and quarantined for recovery.',
@@ -190,17 +210,22 @@ export function createStore({
 
       if (migratedFromVersion !== null) {
         adapter.saveMigrationBackup(migratedFromVersion, rawResult.raw);
-        adapter.savePrimaryState(migrated);
+        lastPersistedRaw = adapter.savePrimaryState(migrated);
       } else if (sealedOnInit) {
-        adapter.savePrimaryState(migrated);
+        lastPersistedRaw = adapter.savePrimaryState(migrated);
+      } else {
+        lastPersistedRaw = rawResult.raw;
       }
 
       currentState = migrated;
+      quarantinedRawAtInit = null;
       startupNotice = null;
       return { status: 'loaded', notice: null };
     } catch (err) {
       adapter.quarantineCorruptPayload(rawResult.raw, err.message);
       currentState = createInitialAppState();
+      lastPersistedRaw = null;
+      quarantinedRawAtInit = rawResult.raw;
       startupNotice = {
         type: 'invalid_quarantined',
         message: `Stored data failed validation (${err.message}) and was quarantined.`,
@@ -209,7 +234,111 @@ export function createStore({
     }
   }
 
-  function commitMutation(mutatorFn, { saveRecovery = false, todayOverride } = {}) {
+  function syncFromExternalStorageIfChanged() {
+    const rawResult = adapter.loadPrimaryRaw();
+    if (rawResult.status === 'empty') {
+      return false;
+    }
+    if (quarantinedRawAtInit !== null && rawResult.raw === quarantinedRawAtInit) {
+      return false;
+    }
+    if (rawResult.status === 'corrupt') {
+      throw new Error(
+        `Persisted state is corrupted (${rawResult.error.message}); refusing mutation over corrupt persisted state`
+      );
+    }
+    if (rawResult.raw === lastPersistedRaw) {
+      return false;
+    }
+    const today = getToday();
+    const { state: migrated } = migrateState(rawResult.data);
+    validateStateInvariants(migrated, { today });
+    currentState = migrated;
+    lastPersistedRaw = rawResult.raw;
+    quarantinedRawAtInit = null;
+    startupNotice = null;
+    notify({ reason: 'reload' });
+    return true;
+  }
+
+  function getRecurringLocksApi() {
+    if (locks !== undefined) {
+      if (locks === null) {
+        return null;
+      }
+      if (typeof locks.request === 'function') {
+        return locks;
+      }
+      throw new TypeError('locks option must be null or expose request(name, callback)');
+    }
+    if (
+      typeof globalThis.navigator !== 'undefined' &&
+      globalThis.navigator?.locks &&
+      typeof globalThis.navigator.locks.request === 'function'
+    ) {
+      return globalThis.navigator.locks;
+    }
+    return null;
+  }
+
+  function getRecurringCoordinationCapabilities() {
+    const webLocksSupported = getRecurringLocksApi() !== null;
+    // localStorage is synchronous single-key storage and does NOT provide atomic compare-and-swap (CAS).
+    // Safe multi-tab coordination for recurring processing requires Web Locks; when unavailable,
+    // recurring confirmation and skipping are disabled rather than running uncoordinated writes.
+    return {
+      webLocksSupported,
+      recurringProcessingEnabled: webLocksSupported,
+      localStorageAtomicCAS: false,
+      lockName: RECURRING_STATE_LOCK_NAME,
+      fallbackPolicy: 'disable_when_web_locks_unavailable',
+    };
+  }
+
+  async function runWithGlobalRecurringLock(taskFn) {
+    const locksApi = getRecurringLocksApi();
+    if (!locksApi) {
+      throw new Error(
+        'Recurring occurrence processing is disabled because the Web Locks API is unavailable; multi-tab safety cannot be guaranteed with localStorage alone.'
+      );
+    }
+    const maxConflictRetries = 3;
+    return locksApi.request(RECURRING_STATE_LOCK_NAME, async () => {
+      recurringLockDepth += 1;
+      try {
+        for (let attempt = 0; attempt < maxConflictRetries; attempt += 1) {
+          syncFromExternalStorageIfChanged();
+          try {
+            return taskFn();
+          } catch (err) {
+            if (err?.code === 'CONCURRENT_STORAGE_WRITE' && attempt + 1 < maxConflictRetries) {
+              continue;
+            }
+            throw err;
+          }
+        }
+        throw new Error(
+          'Recurring occurrence operation aborted after repeated concurrent storage updates'
+        );
+      } finally {
+        recurringLockDepth -= 1;
+      }
+    });
+  }
+
+  function commitMutation(
+    mutatorFn,
+    { saveRecovery = false, todayOverride, allowDuringRecurringLock = false } = {}
+  ) {
+    if (recurringLockDepth > 0 && !allowDuringRecurringLock) {
+      throw new Error(
+        'Cannot execute an uncoordinated store mutation while this store holds the recurring Web Lock'
+      );
+    }
+
+    syncFromExternalStorageIfChanged();
+    const expectedPreWriteRaw = lastPersistedRaw;
+
     const today = todayOverride ?? getToday();
     const draft = structuredClone(currentState);
     const wasOnboarded = Boolean(draft.onboardingCompleted);
@@ -229,8 +358,21 @@ export function createStore({
 
     validateStateInvariants(draft, { today });
 
+    const latestPrimaryRaw = storage.getItem(STORAGE_KEYS.PRIMARY);
+    const isReplacingStartupQuarantine =
+      expectedPreWriteRaw === null &&
+      quarantinedRawAtInit !== null &&
+      latestPrimaryRaw === quarantinedRawAtInit;
+    if (latestPrimaryRaw !== expectedPreWriteRaw && !isReplacingStartupQuarantine) {
+      const conflictErr = new Error(
+        'Concurrent state write detected in storage during mutation; aborting to prevent data loss'
+      );
+      conflictErr.code = 'CONCURRENT_STORAGE_WRITE';
+      throw conflictErr;
+    }
+
     const prevCommitted = currentState;
-    adapter.savePrimaryState(draft);
+    const savedRaw = adapter.savePrimaryState(draft);
     if (saveRecovery) {
       try {
         adapter.saveRecoverySnapshot(prevCommitted);
@@ -240,6 +382,8 @@ export function createStore({
     }
 
     currentState = draft;
+    lastPersistedRaw = savedRaw;
+    quarantinedRawAtInit = null;
     notify({ reason: 'mutation' });
     return result;
   }
@@ -834,6 +978,11 @@ export function createStore({
   }
 
   function restoreCompleteBackup(rawJson) {
+    if (recurringLockDepth > 0) {
+      throw new Error(
+        'Cannot execute backup restore while this store holds the recurring Web Lock'
+      );
+    }
     const today = getToday();
     const validatedBackup = parseAndValidateBackup(rawJson, { today });
     validatedBackup.lastModifiedAt = new Date().toISOString();
@@ -841,28 +990,35 @@ export function createStore({
     validateStateInvariants(validatedBackup, { today });
 
     const prevCommitted = currentState;
-    adapter.savePrimaryState(validatedBackup);
+    const savedRaw = adapter.savePrimaryState(validatedBackup);
     try {
       adapter.saveRecoverySnapshot(prevCommitted);
     } catch {
       // Primary restore already committed atomically
     }
     currentState = validatedBackup;
+    lastPersistedRaw = savedRaw;
+    quarantinedRawAtInit = null;
     startupNotice = null;
     notify({ reason: 'backup_restore' });
     return structuredClone(currentState);
   }
 
   function resetAllData() {
+    if (recurringLockDepth > 0) {
+      throw new Error('Cannot execute reset while this store holds the recurring Web Lock');
+    }
     const fresh = createInitialAppState();
     const prevCommitted = currentState;
-    adapter.savePrimaryState(fresh);
+    const savedRaw = adapter.savePrimaryState(fresh);
     try {
       adapter.saveRecoverySnapshot(prevCommitted);
     } catch {
       // Primary reset already committed atomically
     }
     currentState = fresh;
+    lastPersistedRaw = savedRaw;
+    quarantinedRawAtInit = null;
     startupNotice = null;
     lastQuickSpendTap = null;
     notify({ reason: 'reset' });
@@ -1406,6 +1562,155 @@ export function createStore({
     });
   }
 
+  function advanceRuleAndRecordOccurrence({ draft, rule, occurrence }) {
+    if (!Array.isArray(draft.recurringOccurrences)) {
+      draft.recurringOccurrences = [];
+    }
+    draft.recurringOccurrences.push(occurrence);
+    rule.nextDueDate = calculateNextRecurringDueDate({
+      frequency: rule.frequency,
+      currentDueDate: rule.nextDueDate,
+      anchorDay: rule.anchorDay,
+    });
+    rule.updatedAt = nextMonotonicIso(rule.updatedAt);
+    validateRecurringRuleShape(rule);
+    return structuredClone(rule);
+  }
+
+  function buildRecurringLedgerEntry(rule, scheduledDate, effectiveDate, activePeriodKey, processedAt) {
+    const ledgerEntryId = buildDeterministicRecurringLedgerEntryId(rule.id, scheduledDate);
+    const entry = {
+      id: ledgerEntryId,
+      type: rule.kind,
+      bucket: rule.bucket,
+      amountPaise: rule.amountPaise,
+      effectiveDate,
+      periodKey: activePeriodKey,
+      note: rule.title.slice(0, MAX_NOTE_LENGTH),
+      recurringRuleId: rule.id,
+      recurringScheduledDate: scheduledDate,
+      createdAt: processedAt,
+      updatedAt: processedAt,
+    };
+    if (rule.kind === 'expense') {
+      entry.category = rule.category;
+    } else if (rule.kind === 'income') {
+      entry.source = rule.source;
+    }
+    return entry;
+  }
+
+  /**
+   * Atomically confirms a due recurring rule occurrence under the shared global Web Lock:
+   * synchronizes external storage, reads/validates the latest state, inserts the deterministic
+   * ledger entry on `today` in the active period, records a `posted` occurrence, advances
+   * `nextDueDate`, and persists the complete updated state inside one commitMutation().
+   * Disabled explicitly when Web Locks are unavailable.
+   */
+  function confirmRecurringOccurrence(ruleId, scheduledDate) {
+    return runWithGlobalRecurringLock(() =>
+      commitMutation(
+        (draft, today) => {
+          const { rule } = validateRecurringOccurrenceAction({
+            state: draft,
+            ruleId,
+            scheduledDate,
+            today,
+          });
+
+          const activePeriod = getActivePeriod(draft);
+          if (!activePeriod) {
+            throw new Error('No active period available');
+          }
+
+          const occurrenceId = buildDeterministicRecurringOccurrenceId(rule.id, scheduledDate);
+          if ((draft.recurringOccurrences || []).some((occ) => occ.id === occurrenceId)) {
+            throw new Error(`Duplicate recurringOccurrence id: "${occurrenceId}"`);
+          }
+
+          const processedAt = new Date().toISOString();
+          const entry = buildRecurringLedgerEntry(
+            rule,
+            scheduledDate,
+            today,
+            activePeriod.periodKey,
+            processedAt
+          );
+
+          if ((draft.ledger || []).some((existing) => existing.id === entry.id)) {
+            throw new Error(
+              `Duplicate recurring ledger transaction "${entry.id}" already exists`
+            );
+          }
+
+          validateEntryMutation({ state: draft, action: 'create', entry, today });
+
+          const occurrence = createRecurringOccurrenceRecord({
+            id: occurrenceId,
+            ruleId: rule.id,
+            scheduledDate,
+            status: 'posted',
+            ledgerEntryId: entry.id,
+            processedAt,
+          });
+
+          draft.ledger.push(entry);
+          const updatedRule = advanceRuleAndRecordOccurrence({ draft, rule, occurrence });
+
+          return {
+            occurrence: structuredClone(occurrence),
+            entry: structuredClone(entry),
+            rule: updatedRule,
+          };
+        },
+        { allowDuringRecurringLock: true }
+      )
+    );
+  }
+
+  /**
+   * Atomically skips a due recurring rule occurrence under the shared global Web Lock:
+   * synchronizes external storage, validates state, records a `skipped` occurrence with
+   * `ledgerEntryId: null`, and advances `nextDueDate` without altering ledger or balances.
+   * Disabled explicitly when Web Locks are unavailable.
+   */
+  function skipRecurringOccurrence(ruleId, scheduledDate) {
+    return runWithGlobalRecurringLock(() =>
+      commitMutation(
+        (draft, today) => {
+          const { rule } = validateRecurringOccurrenceAction({
+            state: draft,
+            ruleId,
+            scheduledDate,
+            today,
+          });
+
+          const occurrenceId = buildDeterministicRecurringOccurrenceId(rule.id, scheduledDate);
+          if ((draft.recurringOccurrences || []).some((occ) => occ.id === occurrenceId)) {
+            throw new Error(`Duplicate recurringOccurrence id: "${occurrenceId}"`);
+          }
+
+          const occurrence = createRecurringOccurrenceRecord({
+            id: occurrenceId,
+            ruleId: rule.id,
+            scheduledDate,
+            status: 'skipped',
+            ledgerEntryId: null,
+            processedAt: new Date().toISOString(),
+          });
+
+          const updatedRule = advanceRuleAndRecordOccurrence({ draft, rule, occurrence });
+
+          return {
+            occurrence: structuredClone(occurrence),
+            rule: updatedRule,
+          };
+        },
+        { allowDuringRecurringLock: true }
+      )
+    );
+  }
+
   return {
     init,
     reloadFromStorage,
@@ -1443,6 +1748,9 @@ export function createStore({
     pauseRecurringRule,
     resumeRecurringRule,
     deleteRecurringRule,
+    confirmRecurringOccurrence,
+    skipRecurringOccurrence,
+    getRecurringCoordinationCapabilities,
     getToday,
     getState() {
       return structuredClone(currentState);

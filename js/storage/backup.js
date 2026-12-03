@@ -417,6 +417,8 @@ export function previewBackupJSON(rawJson, { today } = {}) {
     entryCount: validatedState.ledger.length,
     periodCount: Object.keys(validatedState.periods).length,
     fixedRuleCount: validatedState.fixedExpenseRules.length,
+    recurringRuleCount: (validatedState.recurringRules || []).length,
+    recurringOccurrenceCount: (validatedState.recurringOccurrences || []).length,
     splitCount: validatedState.splitRecords.length,
     goalCount: (validatedState.savingsGoals || []).length,
     shortcutCount: (validatedState.quickSpendShortcuts || []).length,

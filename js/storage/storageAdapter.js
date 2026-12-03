@@ -60,10 +60,12 @@ export function createStorageAdapter(backend = globalThis.localStorage) {
      * Atomically replaces the single primary state key.
      * Throws on QuotaExceededError or security errors without modifying prior persisted value.
      * @param {object} state
+     * @returns {string} The serialized JSON payload persisted to primary storage
      */
     savePrimaryState(state) {
       const serialized = JSON.stringify(state);
       backend.setItem(STORAGE_KEYS.PRIMARY, serialized);
+      return serialized;
     },
 
     /**
