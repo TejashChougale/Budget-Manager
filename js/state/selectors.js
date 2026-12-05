@@ -319,6 +319,10 @@ export function selectDashboardViewModel(state, today, { summaryPeriodKey = null
   const streaks = computeStreaks(state, today);
   const monthlySummary = computeMonthlySummary(state, resolvedSummaryPeriodKey);
   const savingsGoals = selectSavingsGoalsViewModel(state);
+  const recurring = {
+    pending: selectPendingRecurringOccurrences(state, today),
+    upcoming: selectUpcomingRecurringOccurrences(state, today, { horizonDays: 30 }),
+  };
 
   const rolloverKey = state.lastCompletedRolloverPeriodKey;
   const previousPeriodSummary =
@@ -354,6 +358,7 @@ export function selectDashboardViewModel(state, today, { summaryPeriodKey = null
     streaks,
     monthlySummary,
     savingsGoals,
+    recurring,
     previousPeriodSummary,
     closedPeriods,
     recentTransactions,
@@ -681,4 +686,40 @@ export function selectRecurringOccurrencesHistory(state, { ruleId } = {}) {
       b.processedAt.localeCompare(a.processedAt) ||
       a.id.localeCompare(b.id)
   );
+}
+
+/**
+ * Joins persisted recurring occurrence history with existing rules and ledger entries
+ * purely from verifiable historical facts:
+ * - Posted occurrences use the linked ledger entry's actual type and amount when present.
+ * - Skipped occurrences and posted occurrences missing their linked ledger entry return
+ *   null for amountPaise and kind rather than falling back to mutable current rule values.
+ * @param {object} state
+ * @param {{ ruleId?: string }} [options]
+ */
+export function selectRecurringHistoryViewModel(state, { ruleId } = {}) {
+  const occurrences = selectRecurringOccurrencesHistory(state, { ruleId });
+  const rulesById = new Map((state?.recurringRules || []).map((r) => [r.id, r]));
+  const entriesById = new Map((state?.ledger || []).map((e) => [e.id, e]));
+
+  return occurrences.map((occ) => {
+    const rule = rulesById.get(occ.ruleId) ?? null;
+    const entry =
+      occ.status === 'posted' && occ.ledgerEntryId
+        ? entriesById.get(occ.ledgerEntryId) ?? null
+        : null;
+    const title = rule ? rule.title : null;
+    const kind = entry ? entry.type : null;
+    const amountPaise = entry ? entry.amountPaise : null;
+
+    return {
+      occurrence: occ,
+      ruleExists: Boolean(rule),
+      ruleStatus: rule?.status ?? null,
+      title,
+      kind,
+      amountPaise,
+      entryExists: Boolean(entry),
+    };
+  });
 }

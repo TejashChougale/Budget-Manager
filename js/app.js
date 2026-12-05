@@ -45,6 +45,10 @@ export function mountApp({ store = createStore() } = {}) {
   let prevDefaultSpendBucket = store.getState().settings.defaultSpendBucket;
   let prevOnboardingCompleted = store.getState().onboardingCompleted;
   const historyFilters = createDefaultHistoryFilters();
+  const recurringUiState = {
+    busyKeys: new Map(),
+    errorMessage: null,
+  };
 
   const mainEl = document.getElementById('app-main');
   const topNavEl = document.getElementById('top-nav');
@@ -167,6 +171,8 @@ export function mountApp({ store = createStore() } = {}) {
     if (!state.onboardingCompleted && prevOnboardingCompleted) {
       selectedQuickBucket = null;
       summaryPeriodKey = null;
+      recurringUiState.busyKeys.clear();
+      recurringUiState.errorMessage = null;
       Object.assign(historyFilters, createDefaultHistoryFilters());
     } else if (state.settings.defaultSpendBucket !== prevDefaultSpendBucket) {
       selectedQuickBucket = null;
@@ -224,6 +230,12 @@ export function mountApp({ store = createStore() } = {}) {
         onSelectQuickBucket: (bucket) => {
           selectedQuickBucket = bucket;
         },
+        recurringUiState,
+        onRecurringUiChange: () => {
+          if (activeRoute === 'dashboard') {
+            render();
+          }
+        },
       })
     );
   }
@@ -241,6 +253,9 @@ export function mountApp({ store = createStore() } = {}) {
       Object.assign(historyFilters, createDefaultHistoryFilters());
       selectedQuickBucket = null;
       summaryPeriodKey = null;
+      recurringUiState.errorMessage = null;
+    } else {
+      recurringUiState.errorMessage = null;
     }
     render();
   });

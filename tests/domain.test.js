@@ -69,6 +69,7 @@ import {
   selectHistoryGroups,
   selectHistoryResults,
   selectPendingRecurringOccurrences,
+  selectRecurringHistoryViewModel,
   selectRecurringOccurrencesHistory,
   selectUpcomingRecurringOccurrences,
 } from '../js/state/selectors.js';
@@ -4554,6 +4555,648 @@ test('recurring Phase 3A concurrency hardening: global Web Lock, public API guar
     nativeTab1.reloadFromStorage();
     assertEqual(nativeTab1.getState().recurringOccurrences.length, 3);
     assertEqual(nativeTab1.getBalances().upi, 50000 - 7500 + 25000);
+  }
+});
+
+// --- 27. Recurring Transactions Phase 3B: Dashboard & Settings UI ---
+function mountUiTestHarness(store) {
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
+    <main id="app-main" class="app-main"></main>
+    <nav id="bottom-nav" class="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region" class="toast-region"></div>
+  `;
+  const savedBody = Array.from(document.body.childNodes);
+  document.body.textContent = '';
+  document.body.appendChild(host);
+  const app = mountApp({ store });
+  return {
+    host,
+    app,
+    cleanup() {
+      document.body.textContent = '';
+      for (const node of savedBody) document.body.appendChild(node);
+    },
+  };
+}
+
+async function flushUiMicrotasks(turns = 6) {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+test('recurring Phase 3B UI: Settings rule creation, editing with schedule/anchor preservation, expense/income forms, pause/resume, and delete confirmation', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-05' });
+  const { app, cleanup } = mountUiTestHarness(store);
+
+  try {
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 150000,
+    });
+    app.navigate('settings');
+
+    const recCard = () => document.querySelector('.recurring-settings-card');
+    assert(recCard(), 'Recurring Transactions card must render in Settings');
+    assert(recCard().textContent.includes('No recurring rules configured yet.'));
+
+    // Open Create form
+    const addBtn = Array.from(recCard().querySelectorAll('button')).find((b) => b.textContent.includes('+ Add Rule'));
+    addBtn.click();
+
+    // Validation error on blank submit leaves state unchanged
+    const createForm = recCard().querySelector('.recurring-form');
+    assert(createForm, 'Recurring rule creation form should open');
+    createForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const errEl = createForm.querySelector('.form-error');
+    assertEqual(errEl.hidden, false, 'Empty submission must display validation error');
+    assertEqual(store.getState().recurringRules.length, 0);
+
+    // Accessibility check: every label[for] maps cleanly to a control
+    for (const label of createForm.querySelectorAll('label[for]')) {
+      assert(document.getElementById(label.getAttribute('for')), `Missing control for label ${label.getAttribute('for')}`);
+    }
+
+    // Create Expense rule anchored on Jan 31
+    document.getElementById('rec-create-title').value = 'Hostel Wi-Fi';
+    document.getElementById('rec-create-kind').value = 'expense';
+    document.getElementById('rec-create-kind').dispatchEvent(new Event('change', { bubbles: true }));
+    assertEqual(document.getElementById('rec-create-category').disabled, false);
+    assertEqual(document.getElementById('rec-create-source').disabled, true);
+
+    document.getElementById('rec-create-amount').value = '499';
+    document.getElementById('rec-create-frequency').value = 'monthly';
+    document.getElementById('rec-create-start').value = '2026-01-31';
+    document.getElementById('rec-create-start').dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('rec-create-bucket').value = 'upi';
+    document.getElementById('rec-create-category').value = 'utilities_recharge';
+    createForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    assertEqual(store.getState().recurringRules.length, 1);
+    const wifiRule = store.getState().recurringRules[0];
+    assertEqual(wifiRule.title, 'Hostel Wi-Fi');
+    assertEqual(wifiRule.kind, 'expense');
+    assertEqual(wifiRule.anchorDay, 31);
+    assertEqual(wifiRule.category, 'utilities_recharge');
+    assertEqual(wifiRule.source, null);
+
+    // Open form again & create Income rule -> category hides/disables and source shows/enables
+    Array.from(recCard().querySelectorAll('button')).find((b) => b.textContent.includes('+ Add Rule')).click();
+    const kindSel = document.getElementById('rec-create-kind');
+    kindSel.value = 'income';
+    kindSel.dispatchEvent(new Event('change', { bubbles: true }));
+    assertEqual(document.getElementById('rec-create-category').disabled, true);
+    assertEqual(document.getElementById('rec-create-source').disabled, false);
+
+    document.getElementById('rec-create-title').value = 'Tutoring Stipend';
+    document.getElementById('rec-create-amount').value = '2,500';
+    document.getElementById('rec-create-frequency').value = 'weekly';
+    document.getElementById('rec-create-start').value = '2026-12-08';
+    document.getElementById('rec-create-bucket').value = 'cash';
+    document.getElementById('rec-create-source').value = 'freelance';
+    recCard().querySelector('.recurring-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    assertEqual(store.getState().recurringRules.length, 2);
+    const stipendRule = store.getState().recurringRules[1];
+    assertEqual(stipendRule.kind, 'income');
+    assertEqual(stipendRule.source, 'freelance');
+    assertEqual(stipendRule.category, null);
+    assertEqual(stipendRule.amountPaise, 250000);
+
+    // Edit Hostel Wi-Fi non-schedule fields -> must preserve anchorDay 31 and nextDueDate without resetting
+    const wifiEditBtn = recCard().querySelector(`button[aria-label="Edit Hostel Wi-Fi"]`);
+    wifiEditBtn.click();
+    const editForm = recCard().querySelector('.recurring-form');
+    document.getElementById(`rec-edit-${wifiRule.id}-title`).value = 'Fast Hostel Wi-Fi';
+    document.getElementById(`rec-edit-${wifiRule.id}-amount`).value = '550';
+    editForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    const editedWifi = store.getState().recurringRules.find((r) => r.id === wifiRule.id);
+    assertEqual(editedWifi.title, 'Fast Hostel Wi-Fi');
+    assertEqual(editedWifi.amountPaise, 55000);
+    assertEqual(editedWifi.anchorDay, 31);
+    assertEqual(editedWifi.nextDueDate, '2026-01-31');
+
+    // Editing nextDueDate validates anchorDay cleanly (valid Feb 28 succeeds, invalid Feb 15 shows error)
+    recCard().querySelector(`button[aria-label="Edit Fast Hostel Wi-Fi"]`).click();
+    document.getElementById(`rec-edit-${wifiRule.id}-next-due`).value = '2026-02-15';
+    recCard().querySelector('.recurring-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(recCard().querySelector('.recurring-form .form-error').hidden, false, 'Invalid anchor-day nextDueDate edit must error');
+
+    document.getElementById(`rec-edit-${wifiRule.id}-next-due`).value = '2026-02-28';
+    recCard().querySelector('.recurring-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(store.getState().recurringRules.find((r) => r.id === wifiRule.id).nextDueDate, '2026-02-28');
+
+    // Pause and Resume actions
+    recCard().querySelector(`button[aria-label="Pause Fast Hostel Wi-Fi"]`).click();
+    assertEqual(store.getState().recurringRules.find((r) => r.id === wifiRule.id).status, 'paused');
+    assert(recCard().textContent.includes('Paused'));
+
+    recCard().querySelector(`button[aria-label="Resume Fast Hostel Wi-Fi"]`).click();
+    assertEqual(store.getState().recurringRules.find((r) => r.id === wifiRule.id).status, 'active');
+
+    // Delete with explicit confirmation (Cancel keeps rule, Confirm Delete removes rule)
+    recCard().querySelector(`button[aria-label="Delete Tutoring Stipend"]`).click();
+    const confirmBox = recCard().querySelector('.recurring-delete-confirm');
+    assert(confirmBox, 'Delete confirmation box must appear instead of immediate deletion');
+    assertEqual(store.getState().recurringRules.length, 2);
+
+    Array.from(confirmBox.querySelectorAll('button')).find((b) => b.textContent === 'Cancel').click();
+    assertEqual(recCard().querySelector('.recurring-delete-confirm'), null);
+    assertEqual(store.getState().recurringRules.length, 2);
+
+    recCard().querySelector(`button[aria-label="Delete Tutoring Stipend"]`).click();
+    Array.from(recCard().querySelectorAll('.recurring-delete-confirm button'))
+      .find((b) => b.textContent === 'Confirm Delete')
+      .click();
+    assertEqual(store.getState().recurringRules.length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('recurring Phase 3B UI: Dashboard empty/due/overdue/upcoming rendering, Confirm & Skip actions, duplicate-click guard, and async error recovery', async () => {
+  if (typeof document === 'undefined') return;
+
+  const backing = createMemoryStorage();
+  let failPrimaryWrite = false;
+  const controlledStorage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) { return backing.getItem(k); },
+    removeItem(k) { backing.removeItem(k); },
+    setItem(k, v) {
+      if (failPrimaryWrite && k === 'budget_manager_state_v1') {
+        throw new Error('Simulated storage write failure');
+      }
+      backing.setItem(k, v);
+    },
+  };
+
+  let lockCalls = 0;
+  let pendingBarrier = null;
+  const deferredLocks = {
+    async request(_name, cb) {
+      lockCalls += 1;
+      if (pendingBarrier) {
+        const waitFor = pendingBarrier;
+        pendingBarrier = null;
+        await waitFor;
+      }
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+
+  const today = '2026-12-08';
+  const store = createStore({
+    storage: controlledStorage,
+    getToday: () => today,
+    locks: deferredLocks,
+  });
+  const { cleanup } = mountUiTestHarness(store);
+
+  try {
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 60000,
+      openingUpiPaise: 100000,
+    });
+
+    // Empty state before any recurring rules exist
+    const recCardEmpty = document.querySelector('.recurring-card');
+    assert(recCardEmpty, 'Dashboard Recurring Transactions card must render');
+    assert(recCardEmpty.textContent.includes('No recurring transactions are due or upcoming'));
+
+    // Add 1 overdue weekly expense (Dec 1 -> overdue 7d), 1 due-today income, 1 future monthly, 1 paused overdue
+    const overdueRule = store.addRecurringRule({
+      id: 'rec_tiffin',
+      title: 'Weekly Tiffin',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-01',
+      amountPaise: 15000,
+      bucket: 'cash',
+      category: 'food_mess',
+    });
+    const dueIncomeRule = store.addRecurringRule({
+      id: 'rec_freelance',
+      title: 'Project Payout',
+      kind: 'income',
+      frequency: 'monthly',
+      startDate: '2026-12-08',
+      amountPaise: 50000,
+      bucket: 'upi',
+      source: 'freelance',
+    });
+    store.addRecurringRule({
+      id: 'rec_future_sub',
+      title: 'Cloud Backup',
+      kind: 'expense',
+      frequency: 'monthly',
+      startDate: '2026-12-20',
+      amountPaise: 9900,
+      bucket: 'upi',
+      category: 'subscriptions',
+    });
+    store.addRecurringRule({
+      id: 'rec_paused_due',
+      title: 'Paused Laundry',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-01',
+      amountPaise: 8000,
+      bucket: 'cash',
+      category: 'other',
+      status: 'paused',
+    });
+
+    const card = () => document.querySelector('.recurring-card');
+    assert(card().textContent.includes('1 Overdue'), 'Overdue count pill must render');
+    assert(card().textContent.includes('Weekly Tiffin'), 'Due overdue rule visible');
+    assert(card().textContent.includes('Overdue · 7d'), 'Overdue item clearly identified');
+    assert(card().textContent.includes('Project Payout') && card().textContent.includes('Due today'));
+    assert(card().textContent.includes('Cloud Backup') && card().textContent.includes('In 12d'), 'Upcoming item rendered via selector');
+    assert(!card().textContent.includes('Paused Laundry'), 'Paused rule must stay hidden from pending & upcoming');
+
+    // Upcoming rows must NOT render Confirm or Skip buttons
+    const upcomingRow = card().querySelector(`.recurring-row--upcoming[data-rule-id="rec_future_sub"]`);
+    assertEqual(upcomingRow.querySelectorAll('button').length, 0, 'Future occurrences cannot be processed');
+
+    // Hold lock open to test duplicate-click prevention while Confirm is in-flight
+    let releaseConfirmLock;
+    pendingBarrier = new Promise((resolve) => {
+      releaseConfirmLock = resolve;
+    });
+    const overdueRow = card().querySelector(`.recurring-row[data-rule-id="${overdueRule.id}"][data-scheduled-date="2026-12-01"]`);
+    const confirmBtn = Array.from(overdueRow.querySelectorAll('button')).find((b) => b.textContent === 'Confirm');
+    const skipBtn = Array.from(overdueRow.querySelectorAll('button')).find((b) => b.textContent === 'Skip');
+
+    const lockCallsBeforeClick = lockCalls;
+    confirmBtn.click();
+    assertEqual(lockCalls, lockCallsBeforeClick + 1);
+
+    // Controls disabled synchronously on the row while async Confirm runs; second click cannot double-fire
+    const disabledRow = card().querySelector(`.recurring-row[data-rule-id="${overdueRule.id}"][data-scheduled-date="2026-12-01"]`);
+    const disabledBtns = disabledRow.querySelectorAll('button');
+    assertEqual(disabledBtns[0].disabled, true, 'Confirm button must disable while processing');
+    assertEqual(disabledBtns[1].disabled, true, 'Skip button must disable while processing');
+    assert(disabledBtns[0].textContent.includes('Confirming'));
+    disabledBtns[0].click();
+    assertEqual(lockCalls, lockCallsBeforeClick + 1, 'Duplicate click must not invoke store again');
+
+    releaseConfirmLock();
+    await flushUiMicrotasks();
+
+    // Ledger entry created on today (2026-12-08) via store, Cash balance reduced, Tiffin advanced to Dec 8
+    assertEqual(store.getBalances().cash, 60000 - 15000);
+    const tiffinEntry = store.getState().ledger.find((e) => e.recurringRuleId === overdueRule.id);
+    assertEqual(tiffinEntry.effectiveDate, '2026-12-08');
+    assert(
+      card().querySelector(`.recurring-row[data-rule-id="${overdueRule.id}"][data-scheduled-date="2026-12-08"]`),
+      'After Dec 1 confirmed, next overdue/due Dec 8 occurrence becomes available'
+    );
+
+    // Skip Dec 8 Weekly Tiffin -> advances to Dec 15 (Upcoming) without modifying ledger or balances
+    const ledgerCountBeforeSkip = store.getState().ledger.length;
+    const tiffinDec8Row = card().querySelector(`.recurring-row[data-rule-id="${overdueRule.id}"][data-scheduled-date="2026-12-08"]`);
+    Array.from(tiffinDec8Row.querySelectorAll('button')).find((b) => b.textContent === 'Skip').click();
+    await flushUiMicrotasks();
+
+    assertEqual(store.getState().ledger.length, ledgerCountBeforeSkip, 'Skip must not create a ledger entry');
+    assertEqual(store.getBalances().cash, 45000);
+    assert(
+      card().querySelector(`.recurring-row--upcoming[data-rule-id="${overdueRule.id}"][data-scheduled-date="2026-12-15"]`),
+      'Skipped weekly rule moves cleanly to upcoming Dec 15'
+    );
+
+    // Async error & recovery on Project Payout Confirm
+    failPrimaryWrite = true;
+    const payoutRow = card().querySelector(`.recurring-row[data-rule-id="${dueIncomeRule.id}"][data-scheduled-date="2026-12-08"]`);
+    Array.from(payoutRow.querySelectorAll('button')).find((b) => b.textContent === 'Confirm').click();
+    await flushUiMicrotasks();
+
+    const alertEl = card().querySelector('.form-error[role="alert"]');
+    assert(alertEl && alertEl.textContent.includes('Simulated storage write failure'), 'Async store error must display cleanly');
+    const recoveredPayoutRow = card().querySelector(`.recurring-row[data-rule-id="${dueIncomeRule.id}"][data-scheduled-date="2026-12-08"]`);
+    assertEqual(recoveredPayoutRow.querySelectorAll('button')[0].disabled, false, 'Controls must re-enable after async failure');
+
+    // Retry cleanly after storage recovers
+    failPrimaryWrite = false;
+    Array.from(recoveredPayoutRow.querySelectorAll('button')).find((b) => b.textContent === 'Confirm').click();
+    await flushUiMicrotasks();
+
+    assertEqual(card().querySelector('.form-error[role="alert"]'), null, 'Error banner clears on recovery');
+    assertEqual(store.getBalances().upi, 100000 + 50000);
+    assertEqual(store.getState().recurringOccurrences.length, 3);
+  } finally {
+    cleanup();
+  }
+});
+
+test('recurring Phase 3B UI: Web Locks unavailable state, deleted/paused occurrence history without invented fields, mobile layout & keyboard accessibility', async () => {
+  if (typeof document === 'undefined') return;
+
+  // 1. Web Locks unavailable disables Confirm & Skip with clear explanation and no bypass
+  const noLockStore = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-12-08',
+    locks: null,
+  });
+  let harness = mountUiTestHarness(noLockStore);
+  try {
+    noLockStore.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 50000 });
+    noLockStore.addRecurringRule({
+      id: 'rec_nolock_due',
+      title: 'Blocked Tiffin',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-08',
+      amountPaise: 12000,
+      bucket: 'cash',
+      category: 'food_mess',
+    });
+
+    const lockBanner = document.querySelector('.recurring-lock-notice');
+    assert(lockBanner && lockBanner.textContent.includes('Web Locks'), 'Missing Web Locks notice must explain safe policy');
+    const actionBtns = document.querySelectorAll('.recurring-row__actions button');
+    assertEqual(actionBtns.length, 2);
+    assertEqual(actionBtns[0].disabled, true, 'Confirm disabled without Web Locks');
+    assertEqual(actionBtns[1].disabled, true, 'Skip disabled without Web Locks');
+    actionBtns[0].click();
+    actionBtns[1].click();
+    await flushUiMicrotasks();
+    assertEqual(noLockStore.getState().recurringOccurrences.length, 0);
+    assertEqual(noLockStore.getBalances().cash, 50000);
+  } finally {
+    harness.cleanup();
+  }
+
+  // 2. Settings occurrence history across active, paused, and deleted rules + mobile 375px & keyboard accessibility
+  const mockLocks = {
+    async request(_name, cb) {
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-12-08',
+    locks: mockLocks,
+  });
+
+  // Load real CSS for layout measurement at 375px mobile width
+  const extraLinks = [];
+  for (const href of ['../css/layout.css', '../css/components.css']) {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = href;
+    await new Promise((resolve) => {
+      link.addEventListener('load', resolve, { once: true });
+      link.addEventListener('error', resolve, { once: true });
+      document.head.appendChild(link);
+    });
+    extraLinks.push(link);
+  }
+
+  harness = mountUiTestHarness(store);
+  try {
+    harness.host.style.width = '375px';
+    harness.host.style.maxWidth = '375px';
+    harness.host.style.overflowX = 'auto';
+
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 80000,
+      openingUpiPaise: 120000,
+    });
+    const activePass = store.addRecurringRule({
+      id: 'rec_hist_active',
+      title: 'Monthly Metro Pass',
+      kind: 'expense',
+      frequency: 'monthly',
+      startDate: '2026-12-01',
+      amountPaise: 30000,
+      bucket: 'upi',
+      category: 'travel',
+    });
+    const pausedRule = store.addRecurringRule({
+      id: 'rec_hist_paused',
+      title: 'Paused Chai Plan',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-01',
+      amountPaise: 5000,
+      bucket: 'cash',
+      category: 'chai_snacks',
+    });
+    const deletedPostedRule = store.addRecurringRule({
+      id: 'rec_hist_deleted_posted',
+      title: 'Secret Deleted Posted Rule',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-01',
+      amountPaise: 12000,
+      bucket: 'cash',
+      category: 'other',
+    });
+    const deletedSkippedRule = store.addRecurringRule({
+      id: 'rec_hist_deleted_skipped',
+      title: 'Secret Deleted Skipped Rule',
+      kind: 'income',
+      frequency: 'weekly',
+      startDate: '2026-12-01',
+      amountPaise: 40000,
+      bucket: 'upi',
+      source: 'gift',
+    });
+
+    await store.confirmRecurringOccurrence(activePass.id, '2026-12-01');
+    await store.skipRecurringOccurrence(pausedRule.id, '2026-12-01');
+    store.pauseRecurringRule(pausedRule.id);
+
+    await store.confirmRecurringOccurrence(deletedPostedRule.id, '2026-12-01');
+    store.deleteRecurringRule(deletedPostedRule.id);
+
+    await store.skipRecurringOccurrence(deletedSkippedRule.id, '2026-12-01');
+    store.deleteRecurringRule(deletedSkippedRule.id);
+
+    // Dashboard 375px check with due & upcoming items
+    assert(
+      harness.host.scrollWidth <= 375,
+      `Dashboard mobile scrollWidth (${harness.host.scrollWidth}) must fit cleanly inside 375px`
+    );
+
+    // Navigate to Settings & check history + mobile 375px + Escape key accessibility
+    harness.app.navigate('settings');
+    const historyBlock = document.querySelector('.recurring-history-block');
+    assert(historyBlock, 'Occurrence History block must render in Settings');
+    const histRows = historyBlock.querySelectorAll('.recurring-history-row');
+    assertEqual(histRows.length, 4, 'All 4 historical occurrences must remain visible');
+
+    const activeHist = historyBlock.querySelector(`[data-rule-id="${activePass.id}"]`);
+    assert(activeHist.textContent.includes('Monthly Metro Pass') && activeHist.textContent.includes('Posted'));
+    assert(activeHist.textContent.includes('₹300'));
+
+    const pausedHist = historyBlock.querySelector(`[data-rule-id="${pausedRule.id}"]`);
+    assert(pausedHist.textContent.includes('Paused Chai Plan') && pausedHist.textContent.includes('Skipped'));
+    assert(pausedHist.textContent.includes('Rule paused'));
+    assert(pausedHist.textContent.includes('Amount unavailable') && !pausedHist.textContent.includes('₹50'), 'Skipped occurrence must not display mutable rule amount');
+
+    // Deleted posted rule: must not invent deleted rule title, uses real ledger amount & type
+    const delPostedHist = historyBlock.querySelector(`[data-rule-id="${deletedPostedRule.id}"]`);
+    assert(delPostedHist.textContent.includes('Deleted recurring rule'));
+    assert(!delPostedHist.textContent.includes('Secret Deleted Posted Rule'), 'Must not invent deleted rule title');
+    assert(delPostedHist.textContent.includes('₹120') && delPostedHist.textContent.includes('Expense'));
+
+    // Deleted skipped rule: neither rule nor ledger entry exists -> no invented title/amount/type
+    const delSkippedHist = historyBlock.querySelector(`[data-rule-id="${deletedSkippedRule.id}"]`);
+    assert(delSkippedHist.textContent.includes('Deleted recurring rule'));
+    assert(!delSkippedHist.textContent.includes('Secret Deleted Skipped Rule'));
+    assert(!delSkippedHist.textContent.includes('₹400'), 'Must not invent missing amount for deleted skipped rule');
+    assert(delSkippedHist.textContent.includes('Amount unavailable'));
+
+    // Zero inline event-handler attributes in DOM
+    assertEqual(
+      harness.host.querySelectorAll('[onclick],[onchange],[onsubmit],[onkeydown]').length,
+      0,
+      'Must never use inline event-handler attributes'
+    );
+
+    // Keyboard Escape closes open Create form and open Delete confirmation cleanly
+    Array.from(document.querySelectorAll('.recurring-settings-card button'))
+      .find((b) => b.textContent.includes('+ Add Rule'))
+      .click();
+    assert(document.querySelector('.recurring-form'), 'Add form opens cleanly');
+    assert(
+      harness.host.scrollWidth <= 375,
+      `Settings recurring form mobile scrollWidth (${harness.host.scrollWidth}) must fit cleanly inside 375px`
+    );
+    document
+      .querySelector('.recurring-form')
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assertEqual(document.querySelector('.recurring-form'), null, 'Escape key must close open recurring rule form');
+
+    document.querySelector(`button[aria-label="Delete Monthly Metro Pass"]`).click();
+    assert(document.querySelector('.recurring-delete-confirm'));
+    document
+      .querySelector('.recurring-delete-confirm')
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assertEqual(document.querySelector('.recurring-delete-confirm'), null, 'Escape key must cancel delete confirmation');
+  } finally {
+    harness.cleanup();
+    for (const link of extraLinks) link.remove();
+  }
+});
+
+test('recurring Phase 3B UI regression: skipped occurrence with edited rule amount and posted occurrence with unavailable ledger entry avoid mutable rule fallback', async () => {
+  const mockLocks = {
+    async request(_name, cb) {
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-12-08',
+    locks: mockLocks,
+  });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 100000,
+  });
+
+  // 1. Skip an occurrence, then edit both the rule's amount and kind
+  const skipEditedRule = store.addRecurringRule({
+    id: 'rec_hist_skip_edit',
+    title: 'Weekly Bus Pass',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 10000,
+    bucket: 'cash',
+    category: 'travel',
+  });
+  await store.skipRecurringOccurrence(skipEditedRule.id, '2026-12-01');
+  store.updateRecurringRule(skipEditedRule.id, {
+    amountPaise: 27500,
+    kind: 'income',
+    source: 'cashback',
+  });
+
+  // 2. Confirm an occurrence (posting actual ledger entry), then edit the rule's amount & kind, then later delete the ledger entry
+  const postedEditedRule = store.addRecurringRule({
+    id: 'rec_hist_posted_missing_entry',
+    title: 'Monthly Hostel Wi-Fi',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 49900,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+  });
+  const postedResult = await store.confirmRecurringOccurrence(postedEditedRule.id, '2026-12-01');
+  store.updateRecurringRule(postedEditedRule.id, {
+    amountPaise: 99900,
+    kind: 'income',
+    source: 'gift',
+  });
+
+  // While linked ledger entry exists: uses linked ledger entry's actual historical amount (₹499) and type (expense), NOT edited rule (₹999 / income)
+  const vmWhileLinked = selectRecurringHistoryViewModel(store.getState());
+  const skipItemBefore = vmWhileLinked.find((i) => i.occurrence.ruleId === skipEditedRule.id);
+  const postedLinkedItem = vmWhileLinked.find((i) => i.occurrence.ruleId === postedEditedRule.id);
+
+  assertEqual(skipItemBefore.title, 'Weekly Bus Pass');
+  assertEqual(skipItemBefore.amountPaise, null, 'Skipped occurrence must not fall back to current rule amount');
+  assertEqual(skipItemBefore.kind, null, 'Skipped occurrence must not invent historical type from edited rule');
+  assertEqual(skipItemBefore.entryExists, false);
+
+  assertEqual(postedLinkedItem.title, 'Monthly Hostel Wi-Fi');
+  assertEqual(postedLinkedItem.amountPaise, 49900, 'Posted occurrence must use linked ledger entry actual amount');
+  assertEqual(postedLinkedItem.kind, 'expense', 'Posted occurrence must use linked ledger entry actual type');
+  assertEqual(postedLinkedItem.entryExists, true);
+
+  // Now remove the linked ledger entry -> posted occurrence survives, but amountPaise & kind must become null instead of falling back to ₹999/income!
+  store.deleteEntry(postedResult.entry.id);
+  const vmAfterEntryRemoved = selectRecurringHistoryViewModel(store.getState());
+  const postedUnavailableItem = vmAfterEntryRemoved.find((i) => i.occurrence.ruleId === postedEditedRule.id);
+
+  assertEqual(postedUnavailableItem.title, 'Monthly Hostel Wi-Fi');
+  assertEqual(postedUnavailableItem.occurrence.status, 'posted');
+  assertEqual(postedUnavailableItem.entryExists, false);
+  assertEqual(postedUnavailableItem.amountPaise, null, 'Posted occurrence missing ledger entry must not fall back to rule amount');
+  assertEqual(postedUnavailableItem.kind, null, 'Posted occurrence missing ledger entry must not invent rule type');
+
+  // Verify Settings UI renders "Amount unavailable" without showing edited/invented ₹275, ₹100, or ₹999 amounts
+  if (typeof document !== 'undefined') {
+    const { app, cleanup } = mountUiTestHarness(store);
+    try {
+      app.navigate('settings');
+      const historyBlock = document.querySelector('.recurring-history-block');
+      const skipRow = historyBlock.querySelector(`[data-rule-id="${skipEditedRule.id}"]`);
+      const postedUnavailableRow = historyBlock.querySelector(`[data-rule-id="${postedEditedRule.id}"]`);
+
+      assert(skipRow.textContent.includes('Weekly Bus Pass') && skipRow.textContent.includes('Skipped'));
+      assert(skipRow.textContent.includes('Amount unavailable'));
+      assert(!skipRow.textContent.includes('₹275') && !skipRow.textContent.includes('₹100'));
+
+      assert(postedUnavailableRow.textContent.includes('Monthly Hostel Wi-Fi') && postedUnavailableRow.textContent.includes('Posted'));
+      assert(postedUnavailableRow.textContent.includes('Amount unavailable'));
+      assert(!postedUnavailableRow.textContent.includes('₹999') && !postedUnavailableRow.textContent.includes('₹499'));
+    } finally {
+      cleanup();
+    }
   }
 });
 

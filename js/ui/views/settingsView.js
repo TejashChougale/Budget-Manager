@@ -1,16 +1,305 @@
 import {
   EXPENSE_CATEGORIES,
+  INCOME_SOURCES,
   MAX_CYCLE_START_DAY,
   MAX_QUICK_SPEND_SHORTCUTS,
   MAX_SHORTCUT_NAME_LENGTH,
+  MAX_TITLE_LENGTH,
   MIN_CYCLE_START_DAY,
+  RECURRING_FREQUENCIES,
 } from '../../domain/constants.js';
+import { isValidCivilDate, parseCivilDate } from '../../domain/dates.js';
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
 import { getActivePeriod, getSortedPeriods } from '../../domain/periods.js';
+import { selectRecurringHistoryViewModel } from '../../state/selectors.js';
 import { previewBackupJSON, parseAndValidateCSVImport } from '../../storage/backup.js';
 import { downloadBlob, el, showToast } from '../dom.js';
-import { CATEGORY_LABELS, formatCivilDateHuman, paiseToEditableString } from '../formatters.js';
+import {
+  BUCKET_LABELS,
+  CATEGORY_LABELS,
+  INCOME_SOURCE_LABELS,
+  RECURRING_FREQUENCY_LABELS,
+  RECURRING_KIND_LABELS,
+  formatCivilDateHuman,
+  formatIsoDateLocalHuman,
+  formatRecurringDetailLabel,
+  paiseToEditableString,
+} from '../formatters.js';
 import { createIcon } from '../icons.js';
+
+const MONTH_SHORT_NAMES = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+function describeScheduleRule(frequency, startDateStr, existingRule = null) {
+  if (frequency === 'weekly') {
+    return 'Repeats every 7 days from start date (no fixed day-of-month anchor).';
+  }
+  const anchor = isValidCivilDate(startDateStr)
+    ? parseCivilDate(startDateStr).day
+    : existingRule?.anchorDay ?? null;
+  if (frequency === 'monthly') {
+    return anchor
+      ? `Anchored to day ${anchor} of each month (clamped on shorter months).`
+      : 'Repeats monthly preserving the start date day of month.';
+  }
+  if (isValidCivilDate(startDateStr)) {
+    const parsed = parseCivilDate(startDateStr);
+    return `Anchored to ${MONTH_SHORT_NAMES[parsed.month - 1]} ${parsed.day} each year (Feb 29 uses Feb 28 in non-leap years).`;
+  }
+  return 'Repeats yearly on the start month and day.';
+}
+
+function buildRecurringRuleForm({
+  mode,
+  existingRule = null,
+  defaultBucket = 'upi',
+  today,
+  onSubmitRule,
+  onCancel,
+}) {
+  const isEdit = mode === 'edit' && Boolean(existingRule);
+  const idPrefix = isEdit ? `rec-edit-${existingRule.id}` : 'rec-create';
+  const formError = el('div', { className: 'form-error', role: 'alert', hidden: true });
+
+  const initialKind = isEdit ? existingRule.kind : 'expense';
+  const titleInput = el('input', {
+    id: `${idPrefix}-title`,
+    type: 'text',
+    maxLength: MAX_TITLE_LENGTH,
+    placeholder: 'e.g. Hostel Wi-Fi, Pocket Allowance',
+    value: isEdit ? existingRule.title : '',
+    required: true,
+  });
+
+  const kindOptions = [
+    el('option', { value: 'expense', selected: initialKind === 'expense' }, 'Expense'),
+    el('option', { value: 'income', selected: initialKind === 'income' }, 'Income'),
+  ];
+  if (initialKind === 'allowance') {
+    kindOptions.push(el('option', { value: 'allowance', selected: true }, 'Allowance'));
+  }
+  const kindSelect = el('select', { id: `${idPrefix}-kind` }, kindOptions);
+
+  const amountInput = el('input', {
+    id: `${idPrefix}-amount`,
+    type: 'text',
+    inputMode: 'decimal',
+    placeholder: 'e.g. 499',
+    value: isEdit ? paiseToEditableString(existingRule.amountPaise) : '',
+    required: true,
+  });
+
+  const frequencySelect = el('select', { id: `${idPrefix}-frequency` });
+  for (const freq of RECURRING_FREQUENCIES) {
+    frequencySelect.appendChild(
+      el(
+        'option',
+        { value: freq, selected: (isEdit ? existingRule.frequency : 'monthly') === freq },
+        RECURRING_FREQUENCY_LABELS[freq]
+      )
+    );
+  }
+
+  const startDateInput = el('input', {
+    id: `${idPrefix}-start`,
+    type: 'date',
+    value: isEdit ? existingRule.startDate : today,
+    required: true,
+  });
+
+  const nextDueDateInput = isEdit
+    ? el('input', {
+        id: `${idPrefix}-next-due`,
+        type: 'date',
+        value: existingRule.nextDueDate,
+        required: true,
+      })
+    : null;
+
+  const bucketSelect = el(
+    'select',
+    { id: `${idPrefix}-bucket` },
+    el('option', { value: 'upi', selected: (isEdit ? existingRule.bucket : defaultBucket) === 'upi' }, 'UPI'),
+    el('option', { value: 'cash', selected: (isEdit ? existingRule.bucket : defaultBucket) === 'cash' }, 'Cash')
+  );
+
+  const categorySelect = el('select', { id: `${idPrefix}-category` });
+  for (const cat of EXPENSE_CATEGORIES) {
+    categorySelect.appendChild(
+      el('option', { value: cat, selected: isEdit ? existingRule.category === cat : cat === 'other' }, CATEGORY_LABELS[cat])
+    );
+  }
+  const categoryField = el(
+    'div',
+    { className: 'field recurring-category-field' },
+    el('label', { for: `${idPrefix}-category` }, 'Expense Category'),
+    categorySelect
+  );
+
+  const sourceSelect = el('select', { id: `${idPrefix}-source` });
+  for (const src of INCOME_SOURCES) {
+    sourceSelect.appendChild(
+      el('option', { value: src, selected: isEdit ? existingRule.source === src : src === 'other' }, INCOME_SOURCE_LABELS[src])
+    );
+  }
+  const sourceField = el(
+    'div',
+    { className: 'field recurring-source-field' },
+    el('label', { for: `${idPrefix}-source` }, 'Income Source'),
+    sourceSelect
+  );
+
+  function syncKindFields() {
+    const isExpense = kindSelect.value === 'expense';
+    categoryField.hidden = !isExpense;
+    categorySelect.disabled = !isExpense;
+    sourceField.hidden = isExpense;
+    sourceSelect.disabled = isExpense;
+  }
+  syncKindFields();
+  kindSelect.addEventListener('change', syncKindFields);
+
+  const scheduleHint = el('span', { className: 'field-hint recurring-schedule-hint' });
+  function syncScheduleHint() {
+    scheduleHint.textContent = describeScheduleRule(
+      frequencySelect.value,
+      startDateInput.value,
+      existingRule
+    );
+  }
+  syncScheduleHint();
+  frequencySelect.addEventListener('change', syncScheduleHint);
+  startDateInput.addEventListener('change', syncScheduleHint);
+
+  const fieldsGrid = el(
+    'div',
+    { className: 'form-grid' },
+    el('div', { className: 'field' }, el('label', { for: `${idPrefix}-title` }, 'Title'), titleInput),
+    el('div', { className: 'field' }, el('label', { for: `${idPrefix}-kind` }, 'Type'), kindSelect),
+    el('div', { className: 'field' }, el('label', { for: `${idPrefix}-amount` }, 'Amount (₹)'), amountInput),
+    el('div', { className: 'field' }, el('label', { for: `${idPrefix}-frequency` }, 'Frequency'), frequencySelect),
+    el('div', { className: 'field' }, el('label', { for: `${idPrefix}-start` }, 'Start Date'), startDateInput),
+    isEdit
+      ? el('div', { className: 'field' }, el('label', { for: `${idPrefix}-next-due` }, 'Next Due Date'), nextDueDateInput)
+      : null,
+    el('div', { className: 'field' }, el('label', { for: `${idPrefix}-bucket` }, 'Wallet'), bucketSelect),
+    categoryField,
+    sourceField
+  );
+
+  const formEl = el(
+    'form',
+    {
+      className: 'split-subcard recurring-form',
+      noValidate: true,
+      onKeyDown: (event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          onCancel?.();
+        }
+      },
+      onSubmit: (event) => {
+        event.preventDefault();
+        formError.hidden = true;
+        formError.textContent = '';
+
+        try {
+          const cleanTitle = titleInput.value.trim();
+          if (!cleanTitle || cleanTitle.length > MAX_TITLE_LENGTH) {
+            throw new TypeError(`Title is required (max ${MAX_TITLE_LENGTH} chars).`);
+          }
+          const amountPaise = parseINRToPaise(amountInput.value, { allowZero: false });
+          if (!isValidCivilDate(startDateInput.value)) {
+            throw new TypeError('Please enter a valid start date.');
+          }
+          if (isEdit && !isValidCivilDate(nextDueDateInput.value)) {
+            throw new TypeError('Please enter a valid next due date.');
+          }
+
+          const selectedKind = kindSelect.value;
+          const selectedBucket = bucketSelect.value;
+          const selectedFreq = frequencySelect.value;
+
+          if (!isEdit) {
+            const payload = {
+              title: cleanTitle,
+              kind: selectedKind,
+              frequency: selectedFreq,
+              startDate: startDateInput.value,
+              amountPaise,
+              bucket: selectedBucket,
+            };
+            if (selectedKind === 'expense') {
+              payload.category = categorySelect.value;
+            } else {
+              payload.source = sourceSelect.value;
+            }
+            onSubmitRule(payload);
+            return;
+          }
+
+          const updates = {};
+          if (cleanTitle !== existingRule.title) updates.title = cleanTitle;
+          if (selectedKind !== existingRule.kind) updates.kind = selectedKind;
+          if (amountPaise !== existingRule.amountPaise) updates.amountPaise = amountPaise;
+          if (selectedBucket !== existingRule.bucket) updates.bucket = selectedBucket;
+
+          if (selectedKind === 'expense') {
+            if (selectedKind !== existingRule.kind || categorySelect.value !== existingRule.category) {
+              updates.category = categorySelect.value;
+            }
+            if (existingRule.source !== null) {
+              updates.source = null;
+            }
+          } else {
+            if (selectedKind !== existingRule.kind || sourceSelect.value !== existingRule.source) {
+              updates.source = sourceSelect.value;
+            }
+            if (existingRule.category !== null) {
+              updates.category = null;
+            }
+          }
+
+          if (selectedFreq !== existingRule.frequency) {
+            updates.frequency = selectedFreq;
+          }
+          if (startDateInput.value !== existingRule.startDate) {
+            updates.startDate = startDateInput.value;
+          }
+          if (nextDueDateInput.value !== existingRule.nextDueDate) {
+            updates.nextDueDate = nextDueDateInput.value;
+          }
+
+          onSubmitRule(updates);
+        } catch (err) {
+          formError.textContent = err?.message || 'Unable to save recurring rule.';
+          formError.hidden = false;
+        }
+      },
+    },
+    el('strong', { className: 'recurring-form__heading' }, isEdit ? `Edit "${existingRule.title}"` : 'New Recurring Rule'),
+    formError,
+    fieldsGrid,
+    scheduleHint,
+    isEdit
+      ? el(
+          'span',
+          { className: 'field-hint' },
+          'Editing preserves historical occurrences. Schedule fields only update if explicitly modified.'
+        )
+      : null,
+    el(
+      'div',
+      { className: 'form-actions' },
+      el('button', { type: 'submit', className: 'btn btn--sm btn--primary' }, isEdit ? 'Save Rule Changes' : 'Create Rule'),
+      el('button', { type: 'button', className: 'btn btn--sm btn--ghost', onClick: () => onCancel?.() }, 'Cancel')
+    )
+  );
+
+  return formEl;
+}
 
 /**
  * Renders Settings, Period Information & Closed Summaries, JSON/CSV Export,
@@ -281,7 +570,7 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
         el(
           'p',
           {},
-          `${preview.entryCount} entries · ${preview.periodCount} periods · ${preview.fixedRuleCount} fixed bills · ${preview.splitCount} splits`
+          `${preview.entryCount} entries · ${preview.periodCount} periods · ${preview.fixedRuleCount} fixed bills · ${preview.recurringRuleCount} recurring rules · ${preview.recurringOccurrenceCount} occurrences · ${preview.splitCount} splits`
         ),
         el(
           'p',
@@ -733,5 +1022,409 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
   }
   renderShortcutsCard();
 
-  return el('div', { className: 'settings-stack' }, prefsForm, shortcutsCard, periodInfoCard, backupCard, dangerCard);
+  // Recurring Transactions Management & Occurrence History Card
+  const recurringSettingsCard = el('section', {
+    className: 'glass-card settings-card recurring-settings-card',
+    'aria-label': 'Recurring Transactions Management',
+  });
+  let showAddRecurring = false;
+  let editingRecurringId = null;
+  let confirmDeleteRecurringId = null;
+  let recurringRuleActionError = null;
+
+  function renderRecurringSettingsCard() {
+    recurringSettingsCard.textContent = '';
+    const latestState = store.getState();
+    const rules = latestState.recurringRules || [];
+    const historyItems = selectRecurringHistoryViewModel(latestState);
+    const today = store.getToday();
+
+    recurringSettingsCard.append(
+      el(
+        'div',
+        { className: 'card-head card-head--compact' },
+        el('h2', { className: 'card-title' }, 'Recurring Transactions'),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn--xs btn--primary',
+            onClick: () => {
+              showAddRecurring = !showAddRecurring;
+              if (showAddRecurring) {
+                editingRecurringId = null;
+                confirmDeleteRecurringId = null;
+              }
+              recurringRuleActionError = null;
+              renderRecurringSettingsCard();
+            },
+          },
+          showAddRecurring ? 'Close' : '+ Add Rule'
+        )
+      ),
+      el(
+        'p',
+        { className: 'field-hint' },
+        'Manage weekly, monthly, or yearly income and expense schedules. Rules prompt you to Confirm or Skip on the Dashboard and never auto-post.'
+      )
+    );
+
+    if (recurringRuleActionError) {
+      recurringSettingsCard.appendChild(
+        el('div', { className: 'form-error', role: 'alert' }, recurringRuleActionError)
+      );
+    }
+
+    if (showAddRecurring) {
+      recurringSettingsCard.appendChild(
+        buildRecurringRuleForm({
+          mode: 'create',
+          defaultBucket: latestState.settings.defaultSpendBucket,
+          today,
+          onCancel: () => {
+            showAddRecurring = false;
+            renderRecurringSettingsCard();
+          },
+          onSubmitRule: (payload) => {
+            store.addRecurringRule(payload);
+            showAddRecurring = false;
+            showToast(`Added recurring rule "${payload.title}".`, 'success');
+          },
+        })
+      );
+    }
+
+    if (rules.length === 0) {
+      recurringSettingsCard.appendChild(
+        el(
+          'p',
+          { className: 'empty-hint' },
+          'No recurring rules configured yet. Add rent, mess fees, subscriptions, or regular pocket money above.'
+        )
+      );
+    } else {
+      const ruleList = el('div', { className: 'tx-list recurring-rules-list' });
+      for (const rule of rules) {
+        const isEditing = editingRecurringId === rule.id;
+        const isConfirmingDelete = confirmDeleteRecurringId === rule.id;
+        const isPaused = rule.status === 'paused';
+        const isCredit = rule.kind === 'income' || rule.kind === 'allowance';
+        const tone = isCredit ? 'positive' : 'negative';
+        const detailLabel = formatRecurringDetailLabel(rule);
+        const freqLabel = RECURRING_FREQUENCY_LABELS[rule.frequency] || rule.frequency;
+        const anchorNote =
+          rule.frequency !== 'weekly' && Number.isInteger(rule.anchorDay)
+            ? ` (Day ${rule.anchorDay})`
+            : '';
+
+        const metaParts = [
+          RECURRING_KIND_LABELS[rule.kind] || rule.kind,
+          BUCKET_LABELS[rule.bucket] || rule.bucket,
+          detailLabel,
+          `${freqLabel}${anchorNote}`,
+          `Starts ${formatCivilDateHuman(rule.startDate)}`,
+          `Next due ${formatCivilDateHuman(rule.nextDueDate)}`,
+        ].filter(Boolean);
+
+        const wrap = el('div', {
+          className: `bill-row-wrap recurring-rule-wrap ${isPaused ? 'recurring-rule-wrap--paused' : ''}`,
+          dataset: { ruleId: rule.id },
+        });
+
+        wrap.appendChild(
+          el(
+            'div',
+            { className: 'tx-row' },
+            el(
+              'div',
+              { className: 'tx-row__main' },
+              el(
+                'div',
+                { className: 'recurring-row__title-line' },
+                el('span', { className: 'tx-row__title' }, rule.title),
+                el(
+                  'span',
+                  { className: `pill ${isPaused ? 'pill--warning' : 'pill--accent'}` },
+                  isPaused ? 'Paused' : 'Active'
+                )
+              ),
+              el('div', { className: 'tx-row__sub recurring-row__meta' }, metaParts.join(' · '))
+            ),
+            el(
+              'div',
+              { className: 'tx-row__right' },
+              el(
+                'div',
+                { className: `tx-row__amt tabular tx-amt--${tone}` },
+                `${isCredit ? '+' : '-'}${formatPaiseINR(rule.amountPaise)}`
+              ),
+              el(
+                'div',
+                { className: 'tx-actions' },
+                isPaused
+                  ? el(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'btn btn--xs btn--primary',
+                        'aria-label': `Resume ${rule.title}`,
+                        onClick: () => {
+                          recurringRuleActionError = null;
+                          try {
+                            store.resumeRecurringRule(rule.id);
+                            showToast(`Resumed "${rule.title}".`, 'success');
+                          } catch (err) {
+                            recurringRuleActionError = err?.message || 'Unable to resume rule.';
+                            renderRecurringSettingsCard();
+                          }
+                        },
+                      },
+                      'Resume'
+                    )
+                  : el(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'btn btn--xs btn--ghost',
+                        'aria-label': `Pause ${rule.title}`,
+                        onClick: () => {
+                          recurringRuleActionError = null;
+                          try {
+                            store.pauseRecurringRule(rule.id);
+                            showToast(`Paused "${rule.title}".`, 'info');
+                          } catch (err) {
+                            recurringRuleActionError = err?.message || 'Unable to pause rule.';
+                            renderRecurringSettingsCard();
+                          }
+                        },
+                      },
+                      'Pause'
+                    ),
+                el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'icon-btn',
+                    'aria-label': `Edit ${rule.title}`,
+                    onClick: () => {
+                      recurringRuleActionError = null;
+                      editingRecurringId = isEditing ? null : rule.id;
+                      if (editingRecurringId) {
+                        showAddRecurring = false;
+                        confirmDeleteRecurringId = null;
+                      }
+                      renderRecurringSettingsCard();
+                    },
+                  },
+                  createIcon('edit', 14)
+                ),
+                el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'icon-btn icon-btn--danger',
+                    'aria-label': `Delete ${rule.title}`,
+                    onClick: () => {
+                      recurringRuleActionError = null;
+                      confirmDeleteRecurringId = isConfirmingDelete ? null : rule.id;
+                      if (confirmDeleteRecurringId) {
+                        editingRecurringId = null;
+                        showAddRecurring = false;
+                      }
+                      renderRecurringSettingsCard();
+                    },
+                  },
+                  createIcon('trash', 14)
+                )
+              )
+            )
+          )
+        );
+
+        if (isEditing) {
+          wrap.appendChild(
+            buildRecurringRuleForm({
+              mode: 'edit',
+              existingRule: rule,
+              defaultBucket: latestState.settings.defaultSpendBucket,
+              today,
+              onCancel: () => {
+                editingRecurringId = null;
+                renderRecurringSettingsCard();
+              },
+              onSubmitRule: (updates) => {
+                if (Object.keys(updates).length === 0) {
+                  editingRecurringId = null;
+                  renderRecurringSettingsCard();
+                  showToast('No changes to save.', 'info');
+                  return;
+                }
+                store.updateRecurringRule(rule.id, updates);
+                editingRecurringId = null;
+                showToast(`Updated recurring rule "${updates.title || rule.title}".`, 'success');
+              },
+            })
+          );
+        }
+
+        if (isConfirmingDelete) {
+          wrap.appendChild(
+            el(
+              'div',
+              {
+                className: 'confirm-box confirm-box--danger recurring-delete-confirm',
+                role: 'region',
+                'aria-label': `Confirm deletion of ${rule.title}`,
+                onKeyDown: (event) => {
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    confirmDeleteRecurringId = null;
+                    renderRecurringSettingsCard();
+                  }
+                },
+              },
+              el(
+                'p',
+                {},
+                `Delete recurring rule "${rule.title}"? Past occurrence records and previously posted transactions remain preserved in history.`
+              ),
+              el(
+                'div',
+                { className: 'confirm-box__actions' },
+                el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'btn btn--xs btn--danger',
+                    onClick: () => {
+                      recurringRuleActionError = null;
+                      try {
+                        const removed = store.deleteRecurringRule(rule.id);
+                        confirmDeleteRecurringId = null;
+                        showToast(`Deleted recurring rule "${removed.title}".`, 'info');
+                      } catch (err) {
+                        recurringRuleActionError = err?.message || 'Unable to delete recurring rule.';
+                        renderRecurringSettingsCard();
+                      }
+                    },
+                  },
+                  'Confirm Delete'
+                ),
+                el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'btn btn--xs btn--ghost',
+                    onClick: () => {
+                      confirmDeleteRecurringId = null;
+                      renderRecurringSettingsCard();
+                    },
+                  },
+                  'Cancel'
+                )
+              )
+            )
+          );
+        }
+
+        ruleList.appendChild(wrap);
+      }
+      recurringSettingsCard.appendChild(ruleList);
+    }
+
+    // Occurrence History Subsection
+    const historyBlock = el(
+      'div',
+      { className: 'recurring-history-block', 'aria-label': 'Recurring Occurrence History' },
+      el('h3', { className: 'recurring-section-label' }, `Occurrence History (${historyItems.length})`)
+    );
+
+    if (historyItems.length === 0) {
+      historyBlock.appendChild(
+        el(
+          'p',
+          { className: 'empty-hint' },
+          'No recurring occurrences have been confirmed or skipped yet.'
+        )
+      );
+    } else {
+      const historyList = el('div', { className: 'tx-list recurring-history-list' });
+      for (const item of historyItems) {
+        const occ = item.occurrence;
+        const isPosted = occ.status === 'posted';
+        const isCredit = item.kind === 'income' || item.kind === 'allowance';
+        const typeText = item.kind ? (RECURRING_KIND_LABELS[item.kind] || item.kind) : null;
+
+        const metaParts = [
+          typeText,
+          `Scheduled ${formatCivilDateHuman(occ.scheduledDate)}`,
+          `Processed ${formatIsoDateLocalHuman(occ.processedAt)}`,
+        ].filter(Boolean);
+
+        const statePill = !item.ruleExists
+          ? el('span', { className: 'pill pill--neutral' }, 'Rule deleted')
+          : item.ruleStatus === 'paused'
+            ? el('span', { className: 'pill pill--warning' }, 'Rule paused')
+            : null;
+
+        const amountNode =
+          item.amountPaise !== null
+            ? el(
+                'div',
+                {
+                  className: `tx-row__amt tabular ${
+                    isPosted ? (isCredit ? 'tx-amt--positive' : 'tx-amt--negative') : 'tx-amt--neutral'
+                  }`,
+                },
+                isCredit ? `+${formatPaiseINR(item.amountPaise)}` : `-${formatPaiseINR(item.amountPaise)}`
+              )
+            : el('span', { className: 'field-hint' }, 'Amount unavailable');
+
+        historyList.appendChild(
+          el(
+            'div',
+            {
+              className: 'tx-row recurring-history-row',
+              dataset: { occurrenceId: occ.id, ruleId: occ.ruleId },
+            },
+            el(
+              'div',
+              { className: 'tx-row__main' },
+              el(
+                'div',
+                { className: 'recurring-row__title-line' },
+                el(
+                  'span',
+                  { className: 'tx-row__title' },
+                  item.title !== null ? item.title : 'Deleted recurring rule'
+                ),
+                el(
+                  'span',
+                  { className: `pill ${isPosted ? 'pill--accent' : 'pill--neutral'}` },
+                  isPosted ? 'Posted' : 'Skipped'
+                ),
+                statePill
+              ),
+              el('div', { className: 'tx-row__sub recurring-row__meta' }, metaParts.join(' · '))
+            ),
+            el('div', { className: 'tx-row__right' }, amountNode)
+          )
+        );
+      }
+      historyBlock.appendChild(historyList);
+    }
+    recurringSettingsCard.appendChild(historyBlock);
+  }
+  renderRecurringSettingsCard();
+
+  return el(
+    'div',
+    { className: 'settings-stack' },
+    prefsForm,
+    shortcutsCard,
+    recurringSettingsCard,
+    periodInfoCard,
+    backupCard,
+    dangerCard
+  );
 }

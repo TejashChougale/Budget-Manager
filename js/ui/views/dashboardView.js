@@ -5,9 +5,13 @@ import { selectDashboardViewModel } from '../../state/selectors.js';
 import { generateMonthlyReportPdf } from '../../storage/pdfReport.js';
 import { downloadBlob, el, showToast } from '../dom.js';
 import {
+  BUCKET_LABELS,
   CATEGORY_LABELS,
+  RECURRING_FREQUENCY_LABELS,
+  RECURRING_KIND_LABELS,
   describeLedgerEntry,
   formatCivilDateHuman,
+  formatRecurringDetailLabel,
   paiseToEditableString,
 } from '../formatters.js';
 import { createIcon } from '../icons.js';
@@ -35,6 +39,8 @@ export function renderDashboardView(
     onSelectSummaryPeriod,
     selectedQuickBucket = null,
     onSelectQuickBucket,
+    recurringUiState = null,
+    onRecurringUiChange = null,
   } = {}
 ) {
   const state = store.getState();
@@ -1090,6 +1096,313 @@ export function renderDashboardView(
     recentList
   );
 
+  // Recurring Transactions Card (Due, Overdue & Upcoming — explicit Web-Lock protected Confirm/Skip)
+  const localRecurringUi = recurringUiState ?? { busyKeys: new Map(), errorMessage: null };
+  const recurringCard = el('section', {
+    className: 'glass-card recurring-card',
+    'aria-label': 'Recurring Transactions',
+  });
+
+  function renderRecurringCard() {
+    recurringCard.textContent = '';
+    const latestState = store.getState();
+    const latestToday = store.getToday();
+    const latestVm = selectDashboardViewModel(latestState, latestToday, { summaryPeriodKey });
+    const { pending, upcoming } = latestVm.recurring;
+    const coordination = store.getRecurringCoordinationCapabilities();
+    const processingEnabled = Boolean(coordination.recurringProcessingEnabled);
+    const overdueCount = pending.filter((item) => item.isOverdue).length;
+
+    let headBadge = null;
+    if (overdueCount > 0) {
+      headBadge = el('span', { className: 'pill pill--danger' }, `${overdueCount} Overdue`);
+    } else if (pending.length > 0) {
+      headBadge = el('span', { className: 'pill pill--accent' }, `${pending.length} Due`);
+    }
+
+    recurringCard.appendChild(
+      el(
+        'div',
+        { className: 'card-head' },
+        el('div', { className: 'recurring-card__title-wrap' }, el('h2', { className: 'card-title' }, 'Recurring Transactions'), headBadge),
+        el(
+          'button',
+          { type: 'button', className: 'link-btn', onClick: () => onNavigate?.('settings') },
+          'Manage'
+        )
+      )
+    );
+
+    if (!processingEnabled && pending.length > 0) {
+      recurringCard.appendChild(
+        el(
+          'div',
+          { className: 'confirm-box recurring-lock-notice', role: 'status' },
+          el('strong', {}, 'Recurring actions disabled in this environment'),
+          el(
+            'p',
+            {},
+            'Safe recurring Confirm and Skip require browser Web Locks support (navigator.locks) so concurrent tabs cannot corrupt state.'
+          )
+        )
+      );
+    } else if (!processingEnabled) {
+      recurringCard.appendChild(
+        el(
+          'p',
+          { className: 'field-hint recurring-lock-hint', role: 'status' },
+          'Browser Web Locks support (navigator.locks) is required before confirming or skipping due recurring transactions.'
+        )
+      );
+    }
+
+    if (localRecurringUi.errorMessage) {
+      recurringCard.appendChild(
+        el('div', { className: 'form-error', role: 'alert' }, localRecurringUi.errorMessage)
+      );
+    }
+
+    if (pending.length === 0 && upcoming.length === 0) {
+      recurringCard.appendChild(
+        el(
+          'div',
+          { className: 'recurring-empty' },
+          el(
+            'p',
+            { className: 'empty-hint' },
+            'No recurring transactions are due or upcoming in the next 30 days.'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--xs btn--secondary',
+              onClick: () => onNavigate?.('settings'),
+            },
+            'Set up recurring rules'
+          )
+        )
+      );
+      return;
+    }
+
+    async function handleRecurringAction(actionType, item) {
+      const opKey = `${item.ruleId}::${item.scheduledDate}`;
+      if (localRecurringUi.busyKeys.has(opKey)) return;
+
+      const latestCaps = store.getRecurringCoordinationCapabilities();
+      if (!latestCaps.recurringProcessingEnabled) {
+        localRecurringUi.errorMessage =
+          'Recurring processing is disabled because browser Web Locks support is unavailable.';
+        showToast(localRecurringUi.errorMessage, 'danger');
+        if (recurringCard.isConnected) renderRecurringCard();
+        else onRecurringUiChange?.();
+        return;
+      }
+
+      localRecurringUi.busyKeys.set(opKey, actionType);
+      localRecurringUi.errorMessage = null;
+      if (recurringCard.isConnected) renderRecurringCard();
+
+      try {
+        if (actionType === 'confirm') {
+          await store.confirmRecurringOccurrence(item.ruleId, item.scheduledDate);
+          showToast(
+            `Confirmed "${item.title}" (${formatCivilDateHuman(item.scheduledDate)}).`,
+            'success'
+          );
+        } else {
+          await store.skipRecurringOccurrence(item.ruleId, item.scheduledDate);
+          showToast(
+            `Skipped "${item.title}" (${formatCivilDateHuman(item.scheduledDate)}).`,
+            'info'
+          );
+        }
+      } catch (err) {
+        const msg = err?.message || `Unable to ${actionType} recurring transaction.`;
+        localRecurringUi.errorMessage = msg;
+        showToast(msg, 'danger');
+      } finally {
+        localRecurringUi.busyKeys.delete(opKey);
+        if (recurringCard.isConnected) {
+          renderRecurringCard();
+        } else {
+          onRecurringUiChange?.();
+        }
+      }
+    }
+
+    if (pending.length > 0) {
+      const pendingHeader = el(
+        'h3',
+        { className: 'recurring-section-label' },
+        `Due & Overdue (${pending.length})`
+      );
+      const pendingList = el('div', { className: 'recurring-list' });
+
+      for (const item of pending) {
+        const opKey = `${item.ruleId}::${item.scheduledDate}`;
+        const activeAction = localRecurringUi.busyKeys.get(opKey) || null;
+        const isRowBusy = Boolean(activeAction);
+        const controlsDisabled = !processingEnabled || isRowBusy;
+
+        const isCredit = item.kind === 'income' || item.kind === 'allowance';
+        const tone = isCredit ? 'positive' : 'negative';
+        const signedAmount = `${isCredit ? '+' : '-'}${fmt(item.amountPaise)}`;
+        const detailLabel = formatRecurringDetailLabel(item);
+        const metaParts = [
+          RECURRING_KIND_LABELS[item.kind] || item.kind,
+          BUCKET_LABELS[item.bucket] || item.bucket,
+          detailLabel,
+          RECURRING_FREQUENCY_LABELS[item.frequency] || item.frequency,
+          `Scheduled ${formatCivilDateHuman(item.scheduledDate)}`,
+        ].filter(Boolean);
+
+        const dueStatusBadge = item.isOverdue
+          ? el(
+              'span',
+              { className: 'pill pill--danger recurring-status-pill' },
+              item.overdueDays > 0 ? `Overdue · ${item.overdueDays}d` : 'Overdue'
+            )
+          : el('span', { className: 'pill pill--accent recurring-status-pill' }, 'Due today');
+
+        const confirmBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn--xs btn--primary',
+            disabled: controlsDisabled,
+            'aria-busy': activeAction === 'confirm' ? 'true' : undefined,
+            'aria-label': `Confirm ${item.title} scheduled ${formatCivilDateHuman(item.scheduledDate)}`,
+            onClick: () => {
+              void handleRecurringAction('confirm', item);
+            },
+          },
+          activeAction === 'confirm' ? 'Confirming…' : 'Confirm'
+        );
+
+        const skipBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn--xs btn--ghost',
+            disabled: controlsDisabled,
+            'aria-busy': activeAction === 'skip' ? 'true' : undefined,
+            'aria-label': `Skip ${item.title} scheduled ${formatCivilDateHuman(item.scheduledDate)}`,
+            onClick: () => {
+              void handleRecurringAction('skip', item);
+            },
+          },
+          activeAction === 'skip' ? 'Skipping…' : 'Skip'
+        );
+
+        pendingList.appendChild(
+          el(
+            'div',
+            {
+              className: `recurring-row ${item.isOverdue ? 'recurring-row--overdue' : ''}`,
+              dataset: { ruleId: item.ruleId, scheduledDate: item.scheduledDate },
+            },
+            el(
+              'div',
+              { className: 'recurring-row__top' },
+              el(
+                'span',
+                { className: `tx-icon tx-icon--${tone}` },
+                createIcon(isCredit ? 'income' : 'expense', 16)
+              ),
+              el(
+                'div',
+                { className: 'tx-row__main' },
+                el(
+                  'div',
+                  { className: 'recurring-row__title-line' },
+                  el('span', { className: 'tx-row__title' }, item.title),
+                  dueStatusBadge
+                ),
+                el('div', { className: 'tx-row__sub recurring-row__meta' }, metaParts.join(' · '))
+              ),
+              el('div', { className: `tx-row__amt tabular tx-amt--${tone}` }, signedAmount)
+            ),
+            el('div', { className: 'recurring-row__actions' }, confirmBtn, skipBtn)
+          )
+        );
+      }
+
+      recurringCard.append(pendingHeader, pendingList);
+    } else {
+      recurringCard.appendChild(
+        el('p', { className: 'field-hint recurring-caught-up' }, 'All caught up — no due recurring transactions today.')
+      );
+    }
+
+    if (upcoming.length > 0) {
+      const visibleUpcoming = upcoming.slice(0, 8);
+      const upcomingHeader = el(
+        'h3',
+        { className: 'recurring-section-label' },
+        `Upcoming (Next 30 Days · ${upcoming.length})`
+      );
+      const upcomingList = el('div', { className: 'recurring-list recurring-list--upcoming' });
+
+      for (const item of visibleUpcoming) {
+        const isCredit = item.kind === 'income' || item.kind === 'allowance';
+        const tone = isCredit ? 'positive' : 'negative';
+        const signedAmount = `${isCredit ? '+' : '-'}${fmt(item.amountPaise)}`;
+        const detailLabel = formatRecurringDetailLabel(item);
+        const metaParts = [
+          RECURRING_KIND_LABELS[item.kind] || item.kind,
+          BUCKET_LABELS[item.bucket] || item.bucket,
+          detailLabel,
+          formatCivilDateHuman(item.scheduledDate),
+        ].filter(Boolean);
+
+        upcomingList.appendChild(
+          el(
+            'div',
+            {
+              className: 'recurring-row recurring-row--upcoming',
+              dataset: { ruleId: item.ruleId, scheduledDate: item.scheduledDate },
+            },
+            el(
+              'div',
+              { className: 'recurring-row__top' },
+              el('span', { className: 'tx-icon tx-icon--neutral' }, createIcon(isCredit ? 'income' : 'expense', 16)),
+              el(
+                'div',
+                { className: 'tx-row__main' },
+                el(
+                  'div',
+                  { className: 'recurring-row__title-line' },
+                  el('span', { className: 'tx-row__title' }, item.title),
+                  el(
+                    'span',
+                    { className: 'pill pill--neutral recurring-status-pill' },
+                    item.daysUntilDue === 1 ? 'Tomorrow' : `In ${item.daysUntilDue}d`
+                  )
+                ),
+                el('div', { className: 'tx-row__sub recurring-row__meta' }, metaParts.join(' · '))
+              ),
+              el('div', { className: `tx-row__amt tabular tx-amt--${tone}` }, signedAmount)
+            )
+          )
+        );
+      }
+
+      recurringCard.append(upcomingHeader, upcomingList);
+      if (upcoming.length > visibleUpcoming.length) {
+        recurringCard.appendChild(
+          el(
+            'p',
+            { className: 'field-hint' },
+            `+${upcoming.length - visibleUpcoming.length} more scheduled within the next 30 days.`
+          )
+        );
+      }
+    }
+  }
+  renderRecurringCard();
+
   const leftCol = el(
     'div',
     { className: 'dashboard-col' },
@@ -1103,6 +1416,7 @@ export function renderDashboardView(
   const rightCol = el(
     'div',
     { className: 'dashboard-col' },
+    recurringCard,
     overviewCard,
     monthlySummaryCard,
     catCard,

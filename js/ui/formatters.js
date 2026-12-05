@@ -1,4 +1,4 @@
-import { addDays, parseCivilDate } from '../domain/dates.js';
+import { addDays, formatCivilDate, parseCivilDate } from '../domain/dates.js';
 import { formatPaiseINR } from '../domain/money.js';
 
 export const CATEGORY_LABELS = Object.freeze({
@@ -27,6 +27,18 @@ export const BUCKET_LABELS = Object.freeze({
   cash: 'Cash',
   upi: 'UPI',
   savings: 'Savings',
+});
+
+export const RECURRING_KIND_LABELS = Object.freeze({
+  expense: 'Expense',
+  income: 'Income',
+  allowance: 'Allowance',
+});
+
+export const RECURRING_FREQUENCY_LABELS = Object.freeze({
+  weekly: 'Weekly',
+  monthly: 'Monthly',
+  yearly: 'Yearly',
 });
 
 const SHORT_MONTHS = [
@@ -68,6 +80,33 @@ export function paiseToEditableString(paise) {
   const rem = p % 100n;
   if (rem === 0n) return whole.toString();
   return `${whole.toString()}.${rem.toString().padStart(2, '0')}`;
+}
+
+/**
+ * Formats an ISO timestamp into the local calendar date using human civil format (e.g., "5 Dec 2026").
+ * @param {string} isoTimestamp
+ * @returns {string}
+ */
+export function formatIsoDateLocalHuman(isoTimestamp) {
+  const ms = typeof isoTimestamp === 'string' ? Date.parse(isoTimestamp) : Number.NaN;
+  if (!Number.isFinite(ms)) return 'Unknown date';
+  const d = new Date(ms);
+  return formatCivilDateHuman(formatCivilDate(d.getFullYear(), d.getMonth() + 1, d.getDate()));
+}
+
+/**
+ * Resolves a human-readable category or income source label for a recurring rule or occurrence.
+ * @param {{ kind?: string | null, category?: string | null, source?: string | null }} item
+ * @returns {string | null}
+ */
+export function formatRecurringDetailLabel({ kind, category, source }) {
+  if (kind === 'expense' && category) {
+    return CATEGORY_LABELS[category] || category;
+  }
+  if ((kind === 'income' || kind === 'allowance') && source) {
+    return INCOME_SOURCE_LABELS[source] || source;
+  }
+  return null;
 }
 
 /**
