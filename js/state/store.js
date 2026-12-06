@@ -44,6 +44,7 @@ import {
   calculateNextRecurringDueDate,
   createRecurringOccurrenceRecord,
   createRecurringRuleRecord,
+  findRecurringOccurrence,
   nextMonotonicIso,
   validateRecurringOccurrenceAction,
   validateRecurringRuleShape,
@@ -97,8 +98,13 @@ export function createStore({
   let quarantinedRawAtInit = null;
   let recurringLockDepth = 0;
 
-  function generateUniqueRecurringId(existingRules) {
+  function generateUniqueRecurringId(existingRules, existingOccurrences = []) {
     const existingIds = new Set((existingRules || []).map((r) => r.id));
+    for (const occ of existingOccurrences || []) {
+      if (occ && typeof occ.ruleId === 'string') {
+        existingIds.add(occ.ruleId);
+      }
+    }
     for (let attempt = 0; attempt < MAX_RECURRING_ID_RETRIES; attempt += 1) {
       const candidate = generateRecurringId();
       if (
@@ -1396,8 +1402,13 @@ export function createStore({
         if ((draft.recurringRules || []).some((r) => r.id === id)) {
           throw new Error(`Duplicate recurringRule id: "${id}"`);
         }
+        if ((draft.recurringOccurrences || []).some((occ) => occ.ruleId === id)) {
+          throw new Error(
+            `Cannot reuse recurringRule id "${id}" because historical occurrences already exist for this rule id`
+          );
+        }
       } else {
-        id = generateUniqueRecurringId(draft.recurringRules);
+        id = generateUniqueRecurringId(draft.recurringRules, draft.recurringOccurrences);
       }
       const nowIso = new Date().toISOString();
       const rule = createRecurringRuleRecord({ ...input, id }, nowIso);
@@ -1495,6 +1506,20 @@ export function createStore({
       };
 
       validateRecurringRuleShape(updatedRule);
+
+      if (updates.nextDueDate !== undefined) {
+        const processedOccurrence = findRecurringOccurrence(
+          draft.recurringOccurrences,
+          existing.id,
+          updatedRule.nextDueDate
+        );
+        if (processedOccurrence) {
+          throw new RangeError(
+            `Cannot set recurring.nextDueDate to ${updatedRule.nextDueDate}: occurrence on that date has already been ${processedOccurrence.status}`
+          );
+        }
+      }
+
       list[idx] = updatedRule;
       return structuredClone(updatedRule);
     });
@@ -1618,7 +1643,7 @@ export function createStore({
             today,
           });
 
-          const activePeriod = getActivePeriod(draft);
+          let activePeriod = getActivePeriod(draft);
           if (!activePeriod) {
             throw new Error('No active period available');
           }
@@ -1629,6 +1654,15 @@ export function createStore({
           }
 
           const processedAt = new Date().toISOString();
+          if (activePeriod.endDate < today) {
+            advancePeriodsWithRollover(draft, today, processedAt);
+            sealMissingPastDailyCaps(draft, today);
+            activePeriod = getActivePeriod(draft);
+            if (!activePeriod) {
+              throw new Error('No active period available');
+            }
+          }
+
           const entry = buildRecurringLedgerEntry(
             rule,
             scheduledDate,

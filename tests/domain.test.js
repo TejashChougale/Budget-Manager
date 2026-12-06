@@ -5192,12 +5192,369 @@ test('recurring Phase 3B UI regression: skipped occurrence with edited rule amou
       assert(!skipRow.textContent.includes('₹275') && !skipRow.textContent.includes('₹100'));
 
       assert(postedUnavailableRow.textContent.includes('Monthly Hostel Wi-Fi') && postedUnavailableRow.textContent.includes('Posted'));
+      assert(postedUnavailableRow.textContent.includes('Monthly Hostel Wi-Fi') && postedUnavailableRow.textContent.includes('Posted'));
       assert(postedUnavailableRow.textContent.includes('Amount unavailable'));
       assert(!postedUnavailableRow.textContent.includes('₹999') && !postedUnavailableRow.textContent.includes('₹499'));
     } finally {
       cleanup();
     }
   }
+});
+
+test('recurring Phase 3C Stage 1 (H1 & M3): prevent processed occurrence date reuse, deleted historical ID reuse, and protect generated IDs', async () => {
+  const today = '2026-12-08';
+  const mockLocks = {
+    async request(_name, cb) {
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+  const idSequence = [];
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => today,
+    locks: mockLocks,
+    generateRecurringId: () => idSequence.shift() ?? 'rec_deleted_gig',
+  });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 60000,
+    openingUpiPaise: 150000,
+  });
+
+  const wifiRule = store.addRecurringRule({
+    id: 'rec_wifi_h1',
+    title: 'Hostel Wi-Fi',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 49900,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+  });
+  const gigRule = store.addRecurringRule({
+    id: 'rec_deleted_gig',
+    title: 'Weekly Tutoring',
+    kind: 'income',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 25000,
+    bucket: 'cash',
+    source: 'freelance',
+  });
+
+  // Posted occurrence on Dec 1 for rec_wifi_h1 -> nextDueDate advances to 2027-01-01
+  await store.confirmRecurringOccurrence(wifiRule.id, '2026-12-01');
+  // Skipped Dec 1 + Posted Dec 8 for rec_deleted_gig -> nextDueDate advances to 2026-12-15
+  await store.skipRecurringOccurrence(gigRule.id, '2026-12-01');
+  await store.confirmRecurringOccurrence(gigRule.id, '2026-12-08');
+
+  // 1. Editing nextDueDate to an already posted or skipped date for the same rule must reject cleanly
+  let errPostedReuse = null;
+  try {
+    store.updateRecurringRule(wifiRule.id, { nextDueDate: '2026-12-01' });
+  } catch (err) {
+    errPostedReuse = err;
+  }
+  assert(
+    errPostedReuse && errPostedReuse.message.includes('2026-12-01') && errPostedReuse.message.includes('posted'),
+    'Setting nextDueDate to an already posted date must throw clear error'
+  );
+  assertEqual(
+    store.getState().recurringRules.find((r) => r.id === wifiRule.id).nextDueDate,
+    '2027-01-01',
+    'Rejected update must leave nextDueDate unchanged'
+  );
+
+  let errSkippedReuse = null;
+  try {
+    store.updateRecurringRule(gigRule.id, { nextDueDate: '2026-12-01' });
+  } catch (err) {
+    errSkippedReuse = err;
+  }
+  assert(
+    errSkippedReuse && errSkippedReuse.message.includes('2026-12-01') && errSkippedReuse.message.includes('skipped'),
+    'Setting nextDueDate to an already skipped date must throw clear error'
+  );
+  assertThrows(
+    () => store.updateRecurringRule(gigRule.id, { nextDueDate: '2026-12-08' }),
+    'Setting weekly rule nextDueDate back to another processed date must reject'
+  );
+  assertEqual(store.getState().recurringOccurrences.length, 3, 'Rejected schedule edits must preserve occurrences');
+
+  // Moving to an unprocessed future valid date still succeeds
+  const movedForward = store.updateRecurringRule(gigRule.id, { nextDueDate: '2026-12-22' });
+  assertEqual(movedForward.nextDueDate, '2026-12-22');
+
+  // A different rule can still hold 2026-12-01 because processed history is scoped per ruleId
+  const separateRule = store.addRecurringRule({
+    id: 'rec_separate_rule',
+    title: 'Mess Pass',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 30000,
+    bucket: 'cash',
+    category: 'food_mess',
+  });
+  assertEqual(separateRule.nextDueDate, '2026-12-01');
+
+  // 2. Normal non-schedule edits continue to work seamlessly and preserve schedule & occurrences
+  const updatedNormal = store.updateRecurringRule(wifiRule.id, {
+    title: 'Fiber Hostel Wi-Fi',
+    amountPaise: 59900,
+    bucket: 'cash',
+    category: 'other',
+    status: 'paused',
+  });
+  assertEqual(updatedNormal.title, 'Fiber Hostel Wi-Fi');
+  assertEqual(updatedNormal.amountPaise, 59900);
+  assertEqual(updatedNormal.bucket, 'cash');
+  assertEqual(updatedNormal.category, 'other');
+  assertEqual(updatedNormal.status, 'paused');
+  assertEqual(updatedNormal.startDate, '2026-12-01');
+  assertEqual(updatedNormal.nextDueDate, '2027-01-01');
+  assertEqual(updatedNormal.anchorDay, 1);
+  const resumedNormal = store.updateRecurringRule(wifiRule.id, { status: 'active' });
+  assertEqual(resumedNormal.status, 'active');
+
+  // 3. Adding a new rule with a deleted historical rule ID must reject without losing history
+  store.deleteRecurringRule(gigRule.id);
+  assertEqual(
+    store.getState().recurringOccurrences.filter((o) => o.ruleId === gigRule.id).length,
+    2,
+    'Deleted rule occurrences must survive deletion'
+  );
+  let errIdReuse = null;
+  try {
+    store.addRecurringRule({
+      id: gigRule.id,
+      title: 'Recreated Historical ID',
+      kind: 'income',
+      frequency: 'weekly',
+      startDate: '2026-12-15',
+      amountPaise: 30000,
+      bucket: 'upi',
+      source: 'freelance',
+    });
+  } catch (err) {
+    errIdReuse = err;
+  }
+  assert(
+    errIdReuse && errIdReuse.message.includes(gigRule.id) && /historical occurrences/i.test(errIdReuse.message),
+    'Explicit reuse of deleted historical rule ID must throw actionable error'
+  );
+  assertEqual(
+    store.getState().recurringRules.some((r) => r.id === gigRule.id),
+    false,
+    'Rejected ID reuse must not add rule'
+  );
+
+  // 4. Generated IDs avoid both active rule IDs and deleted-rule IDs in recurringOccurrences
+  idSequence.push(gigRule.id, wifiRule.id, gigRule.id, 'rec_fresh_avoided_id');
+  const freshAutoRule = store.addRecurringRule({
+    title: 'Auto Generated Safe ID',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-10',
+    amountPaise: 15000,
+    bucket: 'upi',
+    category: 'subscriptions',
+  });
+  assertEqual(freshAutoRule.id, 'rec_fresh_avoided_id', 'Generated ID must skip historical deleted-rule IDs');
+
+  // When generator keeps returning only deleted-rule historical ID, retries exhaust cleanly
+  idSequence.length = 0;
+  assertThrows(
+    () =>
+      store.addRecurringRule({
+        title: 'Should Exhaust On Historical ID',
+        kind: 'expense',
+        frequency: 'monthly',
+        startDate: '2026-12-11',
+        amountPaise: 10000,
+        bucket: 'cash',
+        category: 'other',
+      }),
+    'Exhausting retries against historical occurrence ruleId must throw'
+  );
+  validateStateInvariants(store.getState(), { today });
+});
+
+test('recurring Phase 3C Stage 1 (H3): confirmRecurringOccurrence after expired period rolls atomically, preserves invariants, and rolls back on write failure', async () => {
+  // Part 1: Single-period expiry with sweep_to_savings -> rolls period before posting recurring expense on actual confirmation date
+  const backing1 = createMemoryStorage();
+  let primaryWrites1 = 0;
+  const countedStorage1 = {
+    get length() { return backing1.length; },
+    clear() { backing1.clear(); },
+    key(i) { return backing1.key(i); },
+    getItem(k) { return backing1.getItem(k); },
+    removeItem(k) { backing1.removeItem(k); },
+    setItem(k, v) {
+      if (k === 'budget_manager_state_v1') primaryWrites1 += 1;
+      backing1.setItem(k, v);
+    },
+  };
+  const lockNames1 = [];
+  const locks1 = {
+    async request(name, cb) {
+      lockNames1.push(name);
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+  let today1 = '2026-12-15';
+  const store1 = createStore({ storage: countedStorage1, getToday: () => today1, locks: locks1 });
+  store1.init();
+  store1.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+    rolloverMode: 'sweep_to_savings',
+    protectedReservePaise: 20000,
+  });
+
+  const subRule = store1.addRecurringRule({
+    id: 'rec_expired_sub',
+    title: 'Cloud Storage',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-20',
+    amountPaise: 30000,
+    bucket: 'upi',
+    category: 'subscriptions',
+  });
+
+  // Tab stays open past Dec 31 without manual syncPeriodsToDate()
+  today1 = '2027-01-06';
+  assertEqual(getActivePeriod(store1.getState()).periodKey, '2026-12-01');
+
+  const writesBeforeConfirm = primaryWrites1;
+  const confirmRes = await store1.confirmRecurringOccurrence(subRule.id, '2026-12-20');
+
+  assertEqual(primaryWrites1, writesBeforeConfirm + 1, 'Rollover and recurring ledger entry must commit in a single atomic write');
+  assertEqual(lockNames1[0], RECURRING_STATE_LOCK_NAME, 'Must hold shared global Web Lock');
+
+  const afterConfirmState = store1.getState();
+  const decPeriod = afterConfirmState.periods['2026-12-01'];
+  const janPeriod = getActivePeriod(afterConfirmState);
+  assertEqual(decPeriod.status, 'closed');
+  assertEqual(decPeriod.rolloverApplied, true);
+  // Pre-expense spendable (200000) - protectedReserve (20000) = 180000 swept cleanly at Dec close
+  assertEqual(decPeriod.rolloverSweptPaise, 180000);
+  assertEqual(decPeriod.summary.variableExpensePaise, 0, 'Jan confirmation must not pollute Dec summary');
+  assertEqual(janPeriod.periodKey, '2027-01-01');
+  assertEqual(janPeriod.status, 'active');
+
+  // Ledger entry preserves actual confirmation date (today = 2027-01-06) inside Jan active period
+  assertEqual(confirmRes.entry.effectiveDate, '2027-01-06');
+  assertEqual(confirmRes.entry.periodKey, '2027-01-01');
+  assertEqual(confirmRes.entry.recurringRuleId, subRule.id);
+  assertEqual(confirmRes.entry.recurringScheduledDate, '2026-12-20');
+  assertEqual(confirmRes.occurrence.status, 'posted');
+  assertEqual(confirmRes.occurrence.ledgerEntryId, confirmRes.entry.id);
+  assertEqual(confirmRes.rule.nextDueDate, '2027-01-20');
+
+  // Verify persisted state reloaded in fresh store matches balances, Safe-to-Spend, and invariants
+  const verifier1 = createStore({ storage: backing1, getToday: () => today1 });
+  verifier1.init();
+  const reloadedBalances = computeBucketBalances(verifier1.getState().ledger);
+  // UPI opened 150000 -> swept 150000 to savings -> spent 30000 in Jan => -30000 UPI; Cash swept 30000 -> 20000 left; Savings 180000
+  assertEqual(reloadedBalances.savings, 180000);
+  assertEqual(reloadedBalances.cash, 20000);
+  assertEqual(reloadedBalances.upi, -30000);
+  assertEqual(computeSafeToSpend(verifier1.getState(), today1).hasActivePeriod, true);
+  validateStateInvariants(verifier1.getState(), { today: today1 });
+
+  // Part 2: Multi-period expiration (Dec -> Mar), Skip isolation, and storage write failure rollback
+  const backing2 = createMemoryStorage();
+  let failWrite2 = false;
+  const flakyStorage2 = {
+    get length() { return backing2.length; },
+    clear() { backing2.clear(); },
+    key(i) { return backing2.key(i); },
+    getItem(k) { return backing2.getItem(k); },
+    removeItem(k) { backing2.removeItem(k); },
+    setItem(k, v) {
+      if (failWrite2 && k === 'budget_manager_state_v1') {
+        throw new Error('Simulated storage write failure during rollover confirm');
+      }
+      backing2.setItem(k, v);
+    },
+  };
+  let today2 = '2026-12-10';
+  const store2 = createStore({ storage: flakyStorage2, getToday: () => today2, locks: locks1 });
+  store2.init();
+  store2.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 100000,
+    rolloverMode: 'carry_forward',
+  });
+
+  const overdueIncome = store2.addRecurringRule({
+    id: 'rec_expired_inc',
+    title: 'Monthly Stipend',
+    kind: 'income',
+    frequency: 'monthly',
+    startDate: '2026-12-10',
+    amountPaise: 40000,
+    bucket: 'cash',
+    source: 'freelance',
+  });
+  const skipOnlyRule = store2.addRecurringRule({
+    id: 'rec_expired_skip',
+    title: 'Optional Pass',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-12',
+    amountPaise: 10000,
+    bucket: 'upi',
+    category: 'other',
+  });
+
+  // Jump across 3 boundaries to March 2027 without calling syncPeriodsToDate()
+  today2 = '2027-03-05';
+
+  // Skip behavior stays unchanged: records skip without altering balances or forcing rollover
+  await store2.skipRecurringOccurrence(skipOnlyRule.id, '2026-12-12');
+  assertEqual(Object.keys(store2.getState().periods).length, 1, 'Skip must not mutate period rollover');
+  assertEqual(store2.getBalances().cash, 50000);
+
+  // Inject primary persistence failure before Confirm -> BOTH period rollover AND recurring entry/occurrence roll back cleanly
+  const snapshotBeforeFail = store2.getState();
+  const rawBeforeFail = backing2.getItem('budget_manager_state_v1');
+  failWrite2 = true;
+  await assertRejects(
+    () => store2.confirmRecurringOccurrence(overdueIncome.id, '2026-12-10'),
+    'Persistence write error must reject expired-period confirmation'
+  );
+  failWrite2 = false;
+
+  assertEqual(backing2.getItem('budget_manager_state_v1'), rawBeforeFail, 'Storage must remain unchanged on write failure');
+  assertEqual(Object.keys(store2.getState().periods).length, 1, 'Periods in memory must roll back on failure');
+  assertEqual(getActivePeriod(store2.getState()).periodKey, '2026-12-01');
+  assertEqual(store2.getState().ledger.length, snapshotBeforeFail.ledger.length);
+  assertEqual(store2.getState().recurringOccurrences.length, 1);
+  assertEqual(store2.getState().recurringRules.find((r) => r.id === overdueIncome.id).nextDueDate, '2026-12-10');
+
+  // Retry after storage recovers -> multi-period rollover + confirmation commit atomically together
+  const retryRes = await store2.confirmRecurringOccurrence(overdueIncome.id, '2026-12-10');
+  const recoveredState = store2.getState();
+  assertEqual(recoveredState.periods['2026-12-01'].status, 'closed');
+  assertEqual(recoveredState.periods['2027-01-01'].status, 'closed');
+  assertEqual(recoveredState.periods['2027-02-01'].status, 'closed');
+  assertEqual(getActivePeriod(recoveredState).periodKey, '2027-03-01');
+  assertEqual(retryRes.entry.effectiveDate, '2027-03-05');
+  assertEqual(retryRes.entry.periodKey, '2027-03-01');
+  assertEqual(retryRes.occurrence.ledgerEntryId, retryRes.entry.id);
+  assertEqual(store2.getBalances().cash, 50000 + 40000);
+  assertEqual(store2.getBalances().upi, 100000);
+  assert(computeSafeToSpend(recoveredState, today2).safeToSpendTodayPaise > 0);
+  validateStateInvariants(recoveredState, { today: today2 });
 });
 
 export async function runFoundationTests() {
