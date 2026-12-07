@@ -49,6 +49,10 @@ export function mountApp({ store = createStore() } = {}) {
     busyKeys: new Map(),
     errorMessage: null,
   };
+  const settingsUiState = {
+    restoreError: null,
+    resetError: null,
+  };
 
   const mainEl = document.getElementById('app-main');
   const topNavEl = document.getElementById('top-nav');
@@ -56,6 +60,8 @@ export function mountApp({ store = createStore() } = {}) {
 
   function navigate(route) {
     activeRoute = route;
+    settingsUiState.restoreError = null;
+    settingsUiState.resetError = null;
     render();
   }
 
@@ -173,6 +179,8 @@ export function mountApp({ store = createStore() } = {}) {
       summaryPeriodKey = null;
       recurringUiState.busyKeys.clear();
       recurringUiState.errorMessage = null;
+      settingsUiState.restoreError = null;
+      settingsUiState.resetError = null;
       Object.assign(historyFilters, createDefaultHistoryFilters());
     } else if (state.settings.defaultSpendBucket !== prevDefaultSpendBucket) {
       selectedQuickBucket = null;
@@ -212,6 +220,12 @@ export function mountApp({ store = createStore() } = {}) {
         renderSettingsView(store, {
           installPrompt: deferredInstallPrompt,
           onTriggerInstall: triggerInstall,
+          settingsUiState,
+          onSettingsUiChange: () => {
+            if (activeRoute === 'settings') {
+              render();
+            }
+          },
         })
       );
       return;
@@ -254,8 +268,12 @@ export function mountApp({ store = createStore() } = {}) {
       selectedQuickBucket = null;
       summaryPeriodKey = null;
       recurringUiState.errorMessage = null;
+      settingsUiState.restoreError = null;
+      settingsUiState.resetError = null;
     } else {
       recurringUiState.errorMessage = null;
+      settingsUiState.restoreError = null;
+      settingsUiState.resetError = null;
     }
     render();
   });

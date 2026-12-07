@@ -301,6 +301,20 @@ export function createStore({
     };
   }
 
+  function createConcurrentWriteError(message) {
+    const conflictErr = new Error(message);
+    conflictErr.code = 'CONCURRENT_STORAGE_WRITE';
+    return conflictErr;
+  }
+
+  function hasExternalStorageDiverged(expectedPreWriteRaw, latestPrimaryRaw) {
+    const isReplacingStartupQuarantine =
+      expectedPreWriteRaw === null &&
+      quarantinedRawAtInit !== null &&
+      latestPrimaryRaw === quarantinedRawAtInit;
+    return latestPrimaryRaw !== expectedPreWriteRaw && !isReplacingStartupQuarantine;
+  }
+
   async function runWithGlobalRecurringLock(taskFn) {
     const locksApi = getRecurringLocksApi();
     if (!locksApi) {
@@ -326,6 +340,36 @@ export function createStore({
         throw new Error(
           'Recurring occurrence operation aborted after repeated concurrent storage updates'
         );
+      } finally {
+        recurringLockDepth -= 1;
+      }
+    });
+  }
+
+  /**
+   * Coordinates store-wide destructive operations (backup restore / reset) with the shared
+   * global Web Lock (`RECURRING_STATE_LOCK_NAME`) when available. Preserves restore/reset
+   * functionality when Web Locks are unavailable while keeping same-tab re-entrancy guards
+   * and external-storage conflict detection active in every path.
+   *
+   * Note: When Web Locks are unavailable (`locks: null`), localStorage provides no cross-process
+   * atomic CAS; synchronous `getItem()` -> `setItem()` checks catch prior external writes cleanly
+   * but retain an unavoidable browser microsecond TOCTOU window across processes.
+   */
+  async function runWithOptionalGlobalLock(taskFn) {
+    if (recurringLockDepth > 0) {
+      throw new Error(
+        'Cannot execute restore or reset while this store holds the recurring Web Lock'
+      );
+    }
+    const locksApi = getRecurringLocksApi();
+    if (!locksApi) {
+      return taskFn();
+    }
+    return locksApi.request(RECURRING_STATE_LOCK_NAME, async () => {
+      recurringLockDepth += 1;
+      try {
+        return await taskFn();
       } finally {
         recurringLockDepth -= 1;
       }
@@ -365,16 +409,10 @@ export function createStore({
     validateStateInvariants(draft, { today });
 
     const latestPrimaryRaw = storage.getItem(STORAGE_KEYS.PRIMARY);
-    const isReplacingStartupQuarantine =
-      expectedPreWriteRaw === null &&
-      quarantinedRawAtInit !== null &&
-      latestPrimaryRaw === quarantinedRawAtInit;
-    if (latestPrimaryRaw !== expectedPreWriteRaw && !isReplacingStartupQuarantine) {
-      const conflictErr = new Error(
+    if (hasExternalStorageDiverged(expectedPreWriteRaw, latestPrimaryRaw)) {
+      throw createConcurrentWriteError(
         'Concurrent state write detected in storage during mutation; aborting to prevent data loss'
       );
-      conflictErr.code = 'CONCURRENT_STORAGE_WRITE';
-      throw conflictErr;
     }
 
     const prevCommitted = currentState;
@@ -983,52 +1021,84 @@ export function createStore({
     );
   }
 
-  function restoreCompleteBackup(rawJson) {
-    if (recurringLockDepth > 0) {
-      throw new Error(
-        'Cannot execute backup restore while this store holds the recurring Web Lock'
+  function assertFreshPrimaryStorageForDestructiveWrite() {
+    const expectedPreWriteRaw = lastPersistedRaw;
+    const latestPrimaryRaw = storage.getItem(STORAGE_KEYS.PRIMARY);
+    if (hasExternalStorageDiverged(expectedPreWriteRaw, latestPrimaryRaw)) {
+      let syncedExternal = false;
+      try {
+        syncedExternal = syncFromExternalStorageIfChanged();
+      } catch {
+        // External storage may be corrupt or empty; still abort destructive overwrite cleanly
+      }
+      throw createConcurrentWriteError(
+        syncedExternal
+          ? 'Concurrent state write detected in storage (another tab updated your data and this tab has now synced); aborting to prevent overwriting newer data'
+          : 'Concurrent state write detected in storage; aborting to prevent overwriting newer data'
       );
     }
-    const today = getToday();
-    const validatedBackup = parseAndValidateBackup(rawJson, { today });
-    validatedBackup.lastModifiedAt = new Date().toISOString();
-    syncDailyCapSnapshots(validatedBackup, today);
-    validateStateInvariants(validatedBackup, { today });
-
-    const prevCommitted = currentState;
-    const savedRaw = adapter.savePrimaryState(validatedBackup);
-    try {
-      adapter.saveRecoverySnapshot(prevCommitted);
-    } catch {
-      // Primary restore already committed atomically
-    }
-    currentState = validatedBackup;
-    lastPersistedRaw = savedRaw;
-    quarantinedRawAtInit = null;
-    startupNotice = null;
-    notify({ reason: 'backup_restore' });
-    return structuredClone(currentState);
   }
 
+  async function commitDestructiveReplacement({ buildNextState, reason, clearQuickSpendTap = false }) {
+    return runWithOptionalGlobalLock(() => {
+      assertFreshPrimaryStorageForDestructiveWrite();
+
+      const today = getToday();
+      const nextState = buildNextState(today);
+
+      assertFreshPrimaryStorageForDestructiveWrite();
+
+      const prevCommitted = currentState;
+      const savedRaw = adapter.savePrimaryState(nextState);
+      try {
+        adapter.saveRecoverySnapshot(prevCommitted);
+      } catch {
+        // Primary state replacement already committed atomically
+      }
+      currentState = nextState;
+      lastPersistedRaw = savedRaw;
+      quarantinedRawAtInit = null;
+      startupNotice = null;
+      if (clearQuickSpendTap) {
+        lastQuickSpendTap = null;
+      }
+      notify({ reason });
+      return structuredClone(currentState);
+    });
+  }
+
+  /**
+   * Validates/migrates a JSON backup and replaces primary state atomically, coordinated
+   * with `RECURRING_STATE_LOCK_NAME` when available and checking external storage staleness
+   * in all paths so newer cross-tab writes are synced and never silently overwritten.
+   * @param {string} rawJson
+   * @returns {Promise<object>}
+   */
+  function restoreCompleteBackup(rawJson) {
+    return commitDestructiveReplacement({
+      reason: 'backup_restore',
+      buildNextState: (today) => {
+        const validatedBackup = parseAndValidateBackup(rawJson, { today });
+        validatedBackup.lastModifiedAt = new Date().toISOString();
+        syncDailyCapSnapshots(validatedBackup, today);
+        validateStateInvariants(validatedBackup, { today });
+        return validatedBackup;
+      },
+    });
+  }
+
+  /**
+   * Resets application state back to initial defaults cleanly, coordinated with
+   * `RECURRING_STATE_LOCK_NAME` when available and checking external storage staleness
+   * in all paths so newer cross-tab commits are synced and never silently overwritten.
+   * @returns {Promise<object>}
+   */
   function resetAllData() {
-    if (recurringLockDepth > 0) {
-      throw new Error('Cannot execute reset while this store holds the recurring Web Lock');
-    }
-    const fresh = createInitialAppState();
-    const prevCommitted = currentState;
-    const savedRaw = adapter.savePrimaryState(fresh);
-    try {
-      adapter.saveRecoverySnapshot(prevCommitted);
-    } catch {
-      // Primary reset already committed atomically
-    }
-    currentState = fresh;
-    lastPersistedRaw = savedRaw;
-    quarantinedRawAtInit = null;
-    startupNotice = null;
-    lastQuickSpendTap = null;
-    notify({ reason: 'reset' });
-    return structuredClone(currentState);
+    return commitDestructiveReplacement({
+      reason: 'reset',
+      clearQuickSpendTap: true,
+      buildNextState: () => createInitialAppState(),
+    });
   }
 
   /**

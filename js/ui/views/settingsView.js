@@ -305,9 +305,22 @@ function buildRecurringRuleForm({
  * Renders Settings, Period Information & Closed Summaries, JSON/CSV Export,
  * Validated Backup Import with Preview, PWA Install, and Reset controls.
  * @param {object} store
- * @param {{ installPrompt?: object | null, onTriggerInstall?: () => void }} [pwaOpts]
+ * @param {{
+ *   installPrompt?: object | null,
+ *   onTriggerInstall?: () => void,
+ *   settingsUiState?: { restoreError: string | null, resetError: string | null },
+ *   onSettingsUiChange?: () => void
+ * }} [options]
  */
-export function renderSettingsView(store, { installPrompt = null, onTriggerInstall } = {}) {
+export function renderSettingsView(
+  store,
+  {
+    installPrompt = null,
+    onTriggerInstall,
+    settingsUiState = { restoreError: null, resetError: null },
+    onSettingsUiChange,
+  } = {}
+) {
   const state = store.getState();
   const activePeriod = getActivePeriod(state);
   const closedPeriods = getSortedPeriods(state)
@@ -546,12 +559,19 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
     accept: '.json,application/json',
     className: 'sr-only',
   });
-  const restoreError = el('div', { className: 'form-error', role: 'alert', hidden: true });
+  const restoreError = el(
+    'div',
+    { className: 'form-error', role: 'alert', hidden: !settingsUiState.restoreError },
+    settingsUiState.restoreError || ''
+  );
   const restoreConfirmBox = el('div', { className: 'confirm-box', hidden: true });
   let pendingBackupText = null;
+  let isRestoring = false;
 
   restoreInput.addEventListener('change', async () => {
+    settingsUiState.restoreError = null;
     restoreError.hidden = true;
+    restoreError.textContent = '';
     restoreConfirmBox.hidden = true;
     const file = restoreInput.files?.[0];
     if (!file) return;
@@ -561,6 +581,70 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
       const preview = previewBackupJSON(text, { today: store.getToday() });
       pendingBackupText = text;
       restoreConfirmBox.textContent = '';
+      let cancelRestoreBtn = null;
+      const confirmRestoreBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn--sm btn--primary',
+          onClick: async () => {
+            if (isRestoring || !pendingBackupText) return;
+            isRestoring = true;
+            settingsUiState.restoreError = null;
+            restoreError.hidden = true;
+            confirmRestoreBtn.disabled = true;
+            confirmRestoreBtn.textContent = 'Restoring...';
+            if (cancelRestoreBtn) cancelRestoreBtn.disabled = true;
+            restoreInput.disabled = true;
+            try {
+              await store.restoreCompleteBackup(pendingBackupText);
+              pendingBackupText = null;
+              restoreInput.value = '';
+              showToast('Backup restored successfully.', 'success');
+            } catch (err) {
+              const isConflict = err?.code === 'CONCURRENT_STORAGE_WRITE';
+              const msg = isConflict
+                ? 'Restore aborted: another tab modified your data. This tab has synced to the latest data; review it before restoring again.'
+                : `Restore failed: ${err?.message || 'Unable to restore backup.'}`;
+              if (isConflict) {
+                pendingBackupText = null;
+                restoreInput.value = '';
+              }
+              settingsUiState.restoreError = msg;
+              showToast(msg, 'danger');
+              if (restoreError.isConnected) {
+                restoreError.textContent = msg;
+                restoreError.hidden = false;
+                restoreConfirmBox.hidden = true;
+              } else {
+                onSettingsUiChange?.();
+              }
+            } finally {
+              isRestoring = false;
+              if (confirmRestoreBtn.isConnected) {
+                confirmRestoreBtn.disabled = false;
+                confirmRestoreBtn.textContent = 'Confirm Replace Data';
+                if (cancelRestoreBtn) cancelRestoreBtn.disabled = false;
+                restoreInput.disabled = false;
+              }
+            }
+          },
+        },
+        'Confirm Replace Data'
+      );
+      cancelRestoreBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn--sm btn--ghost',
+          onClick: () => {
+            pendingBackupText = null;
+            restoreInput.value = '';
+            restoreConfirmBox.hidden = true;
+          },
+        },
+        'Cancel'
+      );
       restoreConfirmBox.append(
         el(
           'strong',
@@ -577,49 +661,15 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
           { className: 'tabular' },
           `Balances: Cash ${formatPaiseINR(preview.balances.cash)} · UPI ${formatPaiseINR(preview.balances.upi)} · Savings ${formatPaiseINR(preview.balances.savings)}`
         ),
-        el(
-          'div',
-          { className: 'confirm-box__actions' },
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn--sm btn--primary',
-              onClick: () => {
-                try {
-                  store.restoreCompleteBackup(pendingBackupText);
-                  pendingBackupText = null;
-                  restoreInput.value = '';
-                  showToast('Backup restored successfully.', 'success');
-                } catch (err) {
-                  restoreError.textContent = `Restore failed: ${err.message}`;
-                  restoreError.hidden = false;
-                  restoreConfirmBox.hidden = true;
-                }
-              },
-            },
-            'Confirm Replace Data'
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn--sm btn--ghost',
-              onClick: () => {
-                pendingBackupText = null;
-                restoreInput.value = '';
-                restoreConfirmBox.hidden = true;
-              },
-            },
-            'Cancel'
-          )
-        )
+        el('div', { className: 'confirm-box__actions' }, confirmRestoreBtn, cancelRestoreBtn)
       );
       restoreConfirmBox.hidden = false;
     } catch (err) {
       pendingBackupText = null;
       restoreInput.value = '';
-      restoreError.textContent = `Backup validation failed: ${err.message}`;
+      const msg = `Backup validation failed: ${err?.message || 'Invalid backup file.'}`;
+      settingsUiState.restoreError = msg;
+      restoreError.textContent = msg;
       restoreError.hidden = false;
     }
   });
@@ -783,47 +833,86 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
   );
 
   // Reset Data Card
+  const resetError = el(
+    'div',
+    { className: 'form-error', role: 'alert', hidden: !settingsUiState.resetError },
+    settingsUiState.resetError || ''
+  );
   const resetConfirmBox = el('div', { className: 'confirm-box confirm-box--danger', hidden: true });
+  let isResetting = false;
   const resetBtn = el(
     'button',
     {
       type: 'button',
       className: 'btn btn--danger-outline',
       onClick: () => {
+        settingsUiState.resetError = null;
+        resetError.hidden = true;
+        resetError.textContent = '';
         resetConfirmBox.textContent = '';
+        let cancelResetBtn = null;
+        const confirmResetBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn--sm btn--danger',
+            onClick: async () => {
+              if (isResetting) return;
+              isResetting = true;
+              settingsUiState.resetError = null;
+              resetError.hidden = true;
+              confirmResetBtn.disabled = true;
+              confirmResetBtn.textContent = 'Resetting...';
+              if (cancelResetBtn) cancelResetBtn.disabled = true;
+              resetBtn.disabled = true;
+              try {
+                await store.resetAllData();
+                showToast('All data reset.', 'info');
+              } catch (err) {
+                const isConflict = err?.code === 'CONCURRENT_STORAGE_WRITE';
+                const msg = isConflict
+                  ? 'Reset aborted: another tab modified your data. This tab has synced to the latest data; review it before resetting again.'
+                  : `Reset failed: ${err?.message || 'Unable to reset data.'}`;
+                settingsUiState.resetError = msg;
+                showToast(msg, 'danger');
+                if (resetError.isConnected) {
+                  resetError.textContent = msg;
+                  resetError.hidden = false;
+                  resetConfirmBox.hidden = true;
+                } else {
+                  onSettingsUiChange?.();
+                }
+              } finally {
+                isResetting = false;
+                if (confirmResetBtn.isConnected) {
+                  confirmResetBtn.disabled = false;
+                  confirmResetBtn.textContent = 'Yes, Reset Everything';
+                  if (cancelResetBtn) cancelResetBtn.disabled = false;
+                  resetBtn.disabled = false;
+                }
+              }
+            },
+          },
+          'Yes, Reset Everything'
+        );
+        cancelResetBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn--sm btn--ghost',
+            onClick: () => {
+              resetConfirmBox.hidden = true;
+            },
+          },
+          'Cancel'
+        );
         resetConfirmBox.append(
           el(
             'p',
             {},
             'This clears all transactions, fixed bills, splits, periods, and settings back to onboarding.'
           ),
-          el(
-            'div',
-            { className: 'confirm-box__actions' },
-            el(
-              'button',
-              {
-                type: 'button',
-                className: 'btn btn--sm btn--danger',
-                onClick: () => {
-                  store.resetAllData();
-                  showToast('All data reset.', 'info');
-                },
-              },
-              'Yes, Reset Everything'
-            ),
-            el(
-              'button',
-              {
-                type: 'button',
-                className: 'btn btn--sm btn--ghost',
-                onClick: () => {
-                  resetConfirmBox.hidden = true;
-                },
-              },
-              'Cancel'
-            )
-          )
+          el('div', { className: 'confirm-box__actions' }, confirmResetBtn, cancelResetBtn)
         );
         resetConfirmBox.hidden = false;
       },
@@ -834,9 +923,10 @@ export function renderSettingsView(store, { installPrompt = null, onTriggerInsta
 
   const dangerCard = el(
     'section',
-    { className: 'glass-card settings-card' },
+    { className: 'glass-card settings-card reset-data-card' },
     el('h2', { className: 'card-title text-danger' }, 'Reset Data'),
     el('p', { className: 'field-hint' }, 'Export a JSON backup before resetting if you want to keep your history.'),
+    resetError,
     resetConfirmBox,
     el('div', { className: 'button-row' }, resetBtn)
   );

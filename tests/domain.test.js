@@ -374,7 +374,7 @@ test('splits: Lent/Split expense, partial Settle Up, over-settlement guard, and 
 });
 
 // --- 6. Backward-Compatible v1 Backup Migration, CSV Export & Corrupted Restore Rejection ---
-test('backup: v1 JSON migration, CSV export, backup preview, and corrupted import rejection', () => {
+test('backup: v1 JSON migration, CSV export, backup preview, and corrupted import rejection', async () => {
   const storage = createMemoryStorage();
   const store = createStore({ storage, getToday: () => '2026-11-27' });
   store.init();
@@ -451,13 +451,13 @@ test('backup: v1 JSON migration, CSV export, backup preview, and corrupted impor
   assertEqual(preview.migratedFromV1, true);
   assertEqual(preview.balances.upi, 300000);
 
-  store.restoreCompleteBackup(JSON.stringify(v1Backup));
+  await store.restoreCompleteBackup(JSON.stringify(v1Backup));
   assertEqual(store.getBalances().upi, 300000);
   assertEqual(store.getState().schemaVersion, SCHEMA_VERSION);
 
   // Corrupted or negative-savings import must reject without overwriting existing state
-  assertThrows(() => store.restoreCompleteBackup('{broken json'));
-  assertThrows(() =>
+  await assertRejects(() => store.restoreCompleteBackup('{broken json'));
+  await assertRejects(() =>
     store.restoreCompleteBackup(JSON.stringify({ ...v1Backup, schemaVersion: 99 }))
   );
   assertEqual(store.getBalances().upi, 300000);
@@ -750,7 +750,7 @@ test('rollover: cap_carryover enforces cap below, equal to, and above configured
   assertThrows(() => advancePeriodsWithRollover(badDraft, '2027-01-05'), 'Missing cap must throw');
 });
 
-test('migrations: Phase 1 v1 cap_carryover and Phase 2 v2 backups restore cleanly', () => {
+test('migrations: Phase 1 v1 cap_carryover and Phase 2 v2 backups restore cleanly', async () => {
   const v1CapBackup = {
     schemaVersion: 1,
     appVersion: '0.1.0',
@@ -802,7 +802,7 @@ test('migrations: Phase 1 v1 cap_carryover and Phase 2 v2 backups restore cleanl
 
   const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
   store.init();
-  store.restoreCompleteBackup(JSON.stringify(v1CapBackup));
+  await store.restoreCompleteBackup(JSON.stringify(v1CapBackup));
   assertEqual(store.getState().schemaVersion, SCHEMA_VERSION);
   assertEqual(store.getState().settings.carryoverCapPaise, 50000);
 
@@ -815,7 +815,7 @@ test('migrations: Phase 1 v1 cap_carryover and Phase 2 v2 backups restore cleanl
   const v2Json = store.exportBackup();
   const s2 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
   s2.init();
-  s2.restoreCompleteBackup(v2Json);
+  await s2.restoreCompleteBackup(v2Json);
   assertEqual(s2.getBalances().upi, 50000);
   assertEqual(s2.getBalances().savings, 70000);
 });
@@ -1178,7 +1178,7 @@ test('monthlySummary: top category, 100% Cash/UPI split, weekday, fixed bills, r
 });
 
 // --- 19. Migration v2 -> v3 & JSON Backup Round-Trip ---
-test('migration & backup: upgrades v2 state cleanly and round-trips v3 JSON with goals & shortcuts', () => {
+test('migration & backup: upgrades v2 state cleanly and round-trips v3 JSON with goals & shortcuts', async () => {
   const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
   store.completeOnboarding({
     onboardingDate: '2026-11-15',
@@ -1193,7 +1193,7 @@ test('migration & backup: upgrades v2 state cleanly and round-trips v3 JSON with
 
   const exported = store.exportBackup();
   const store2 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
-  store2.restoreCompleteBackup(exported);
+  await store2.restoreCompleteBackup(exported);
   assertEqual(store2.getState().quickSpendShortcuts.length, 5);
   assertEqual(store2.getState().savingsGoals[0].savedPaise, 15000);
 
@@ -1280,7 +1280,7 @@ test('e2e ui upgrades: quick chips, streaks, pending paybacks, goals, monthly su
 });
 
 // --- 21. Audit Regression Tests (H-1, H-2, M-1, M-2) ---
-test('streaks H-1: spending on period endDate followed by sweep_to_savings & cap_carryover preserves withinBudgetStreak', () => {
+test('streaks H-1: spending on period endDate followed by sweep_to_savings & cap_carryover preserves withinBudgetStreak', async () => {
   for (const mode of ['sweep_to_savings', 'cap_carryover']) {
     let today = '2026-11-30';
     const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
@@ -1309,7 +1309,7 @@ test('streaks H-1: spending on period endDate followed by sweep_to_savings & cap
     const raw = JSON.parse(store.exportBackup());
     delete raw.dailyCapSnapshots['2026-11-30'];
     const storeNext = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-01' });
-    storeNext.restoreCompleteBackup(JSON.stringify(raw));
+    await storeNext.restoreCompleteBackup(JSON.stringify(raw));
 
     // Rollover sweeps excess UPI on Dec 1 -> must NOT retroactively shrink Nov 30 cap to 0
     storeNext.syncPeriodsToDate('2026-12-01');
@@ -1334,7 +1334,7 @@ test('streaks H-1: spending on period endDate followed by sweep_to_savings & cap
   }
 });
 
-test('streaks H-2: restoreCompleteBackup seals missing past caps before subsequent settings change and never overwrites sealed caps', () => {
+test('streaks H-2: restoreCompleteBackup seals missing past caps before subsequent settings change and never overwrites sealed caps', async () => {
   const sOrig = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-28' });
   sOrig.completeOnboarding({
     onboardingDate: '2026-11-25',
@@ -1358,7 +1358,7 @@ test('streaks H-2: restoreCompleteBackup seals missing past caps before subseque
   delete unsealedBackup.onboardingDate;
 
   const restored = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-29' });
-  restored.restoreCompleteBackup(JSON.stringify(unsealedBackup));
+  await restored.restoreCompleteBackup(JSON.stringify(unsealedBackup));
   const sealedBeforeChange = restored.getState().dailyCapSnapshots['2026-11-27'];
   assert(sealedBeforeChange >= 9000, 'Nov 27 snapshot must be sealed immediately on restore');
 
@@ -1411,7 +1411,7 @@ test('monthlySummary M-1: cross-wallet unlinked refund keeps category, weekday, 
   assertEqual(ms.cashPercent + ms.upiPercent, 100);
 });
 
-test('quickSpend M-2: preserves selected Cash/UPI wallet across multiple consecutive Quick Spend taps', () => {
+test('quickSpend M-2: preserves selected Cash/UPI wallet across multiple consecutive Quick Spend taps', async () => {
   if (typeof document === 'undefined') return;
 
   const host = document.createElement('div');
@@ -1456,7 +1456,7 @@ test('quickSpend M-2: preserves selected Cash/UPI wallet across multiple consecu
 
     // Resetting all data clears temporary selection
     Array.from(document.querySelectorAll('.quick-bucket-btn')).find((b) => b.textContent === 'Cash').click();
-    store.resetAllData();
+    await store.resetAllData();
     store.completeOnboarding({
       onboardingDate: '2026-11-25',
       cycleStartDay: 1,
@@ -2091,7 +2091,7 @@ test('history selector: multi-field search, combined filters, sorting, invalid/i
   );
 });
 
-test('history UI: pagination (>50), focus retention while typing, filter persistence, edit/delete, locks, Clear All, and reset', () => {
+test('history UI: pagination (>50), focus retention while typing, filter persistence, edit/delete, locks, Clear All, and reset', async () => {
   const host = document.createElement('div');
   host.innerHTML = `
     <header id="app-header"><nav id="top-nav"></nav></header>
@@ -2201,7 +2201,7 @@ test('history UI: pagination (>50), focus retention while typing, filter persist
     assertEqual(document.querySelectorAll('.tx-row--history .lock-tag').length, 2, 'Opening balances must remain locked');
 
     // Reset all data clears persisted historyFilters cleanly
-    store.resetAllData();
+    await store.resetAllData();
     store.completeOnboarding({ onboardingDate: '2026-11-25', cycleStartDay: 1, openingUpiPaise: 10000 });
     app.navigate('history');
     assertEqual(
@@ -2216,7 +2216,7 @@ test('history UI: pagination (>50), focus retention while typing, filter persist
   }
 });
 
-test('history review: advanced filter badge ignores sorting and JSON backup restore resets all temporary History filters safely', () => {
+test('history review: advanced filter badge ignores sorting and JSON backup restore resets all temporary History filters safely', async () => {
   // 1. Unit verification for countAdvancedHistoryFilters (excludes sortBy outside drawer)
   assertEqual(
     countAdvancedHistoryFilters({ sortBy: 'highest_amount' }),
@@ -2364,12 +2364,12 @@ test('history review: advanced filter badge ignores sorting and JSON backup rest
     assertEqual(document.getElementById('history-filter-category').value, 'food_mess');
 
     // Invalid backup restoration fails cleanly WITHOUT wiping filters
-    assertThrows(() => store.restoreCompleteBackup('{"broken":true}'));
+    await assertRejects(() => store.restoreCompleteBackup('{"broken":true}'));
     assertEqual(document.querySelector('.history-search-row input[type="search"]').value, 'Temporary Workspace');
 
     // Successful complete JSON backup restoration resets ALL temporary History filters & pending delete
     app.navigate('settings');
-    store.restoreCompleteBackup(backupJson);
+    await store.restoreCompleteBackup(backupJson);
     app.navigate('history');
 
     assertEqual(document.querySelector('.history-search-row input[type="search"]').value, '', 'Search query must reset');
@@ -2576,7 +2576,7 @@ test('recurring Phase 1: rejects invalid fields, categories/sources, anchor mism
   assertThrows(() => validateStateInvariants(badState, { today: '2026-12-02' }));
 });
 
-test('recurring Phase 1: v1, v2, and v3 backups migrate to v4 and v4 backups round-trip without affecting Fixed Bills or balances', () => {
+test('recurring Phase 1: v1, v2, and v3 backups migrate to v4 and v4 backups round-trip without affecting Fixed Bills or balances', async () => {
   // Build a v3 backup (explicitly without recurringRules) from an active store with a fixed bill
   const src = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
   src.init();
@@ -2685,7 +2685,7 @@ test('recurring Phase 1: v1, v2, and v3 backups migrate to v4 and v4 backups rou
 
   const restoredStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-02' });
   restoredStore.init();
-  restoredStore.restoreCompleteBackup(JSON.stringify(v4Doc));
+  await restoredStore.restoreCompleteBackup(JSON.stringify(v4Doc));
   const restored = restoredStore.getState();
   assertEqual(restored.schemaVersion, SCHEMA_VERSION);
   assertEqual(restored.recurringRules.length, 2);
@@ -3306,7 +3306,7 @@ test('recurring hardening: persistence failure safety, schedule edits, leap-year
   );
 });
 
-test('recurring final audit: max-boundary timestamps via store CRUD and recovery snapshot safety across primary persistence failure & reload', () => {
+test('recurring final audit: max-boundary timestamps via store CRUD and recovery snapshot safety across primary persistence failure & reload', async () => {
   // 1. Store-level max Date boundary test (one-below-max succeeds, exact-max fails explicitly without moving backward)
   const boundaryStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-03' });
   boundaryStore.init();
@@ -3336,7 +3336,7 @@ test('recurring final audit: max-boundary timestamps via store CRUD and recovery
       oneBelowMaxIso
     )
   );
-  boundaryStore.restoreCompleteBackup(JSON.stringify(docNearMax));
+  await boundaryStore.restoreCompleteBackup(JSON.stringify(docNearMax));
 
   const steppedToMax = boundaryStore.updateRecurringRule('rec_max_edge', { title: 'At Max Now' });
   assertEqual(steppedToMax.updatedAt, maxIso, 'Update from MAX-1 must advance cleanly to MAX');
@@ -3416,7 +3416,7 @@ test('recurring final audit: max-boundary timestamps via store CRUD and recovery
 
   // Perform one genuine committed restoreCompleteBackup so RECOVERY legitimately stores the pre-restore state
   const backupS1 = live.exportBackup();
-  live.restoreCompleteBackup(backupS1);
+  await live.restoreCompleteBackup(backupS1);
   assertEqual(recoveryWrites, 1, 'Successful restoreCompleteBackup should capture one recovery snapshot');
   const legitimateRecoveryRaw = splitStorage.getItem('budget_manager_recovery_v1');
   const authoritativePrimaryRaw = splitStorage.getItem('budget_manager_state_v1');
@@ -3434,8 +3434,8 @@ test('recurring final audit: max-boundary timestamps via store CRUD and recovery
   failPrimaryOnly = true;
   assertThrows(() => live.importTransactionsFromCSV(csvRow));
   assertThrows(() => live.syncPeriodsToDate('2027-01-05'));
-  assertThrows(() => live.restoreCompleteBackup(altBackupS2));
-  assertThrows(() => live.resetAllData());
+  await assertRejects(() => live.restoreCompleteBackup(altBackupS2));
+  await assertRejects(() => live.resetAllData());
   assertThrows(() =>
     live.addRecurringRule({
       title: 'Uncommitted Rule',
@@ -3629,7 +3629,7 @@ test('recurring Phase 3A: schema v5 migration, initial state, occurrence validat
 
   const restoredStore = createStore({ storage: createMemoryStorage(), getToday: () => today });
   restoredStore.init();
-  restoredStore.restoreCompleteBackup(backupJson);
+  await restoredStore.restoreCompleteBackup(backupJson);
   const restored = restoredStore.getState();
   assertEqual(restored.schemaVersion, 5);
   assertEqual(restored.recurringOccurrences.length, 1);
@@ -5555,6 +5555,535 @@ test('recurring Phase 3C Stage 1 (H3): confirmRecurringOccurrence after expired 
   assertEqual(store2.getBalances().upi, 100000);
   assert(computeSafeToSpend(recoveredState, today2).safeToSpendTodayPaise > 0);
   validateStateInvariants(recoveredState, { today: today2 });
+});
+
+test('recurring Phase 3C Stage 2: stale restore & reset detect concurrent recurring commits, preserve recovery, serialize with global Web Lock, and roll back on write failure', async () => {
+  const today = '2026-12-08';
+
+  function createBarrierLockManager() {
+    let queue = Promise.resolve();
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    const lockNames = [];
+    let holdPromise = null;
+    let onNextAcquire = null;
+    return {
+      lockNames,
+      getActiveCount: () => activeCount,
+      getMaxConcurrent: () => maxConcurrent,
+      setHold(promise, onAcquire = null) {
+        holdPromise = promise;
+        onNextAcquire = onAcquire;
+      },
+      request(name, callback) {
+        lockNames.push(name);
+        const myHold = holdPromise;
+        const myAcquire = onNextAcquire;
+        holdPromise = null;
+        onNextAcquire = null;
+        const run = queue.then(async () => {
+          activeCount += 1;
+          if (activeCount > maxConcurrent) maxConcurrent = activeCount;
+          try {
+            if (myAcquire) myAcquire();
+            if (myHold) await myHold;
+            return await callback({ name, mode: 'exclusive' });
+          } finally {
+            activeCount -= 1;
+          }
+        });
+        queue = run.catch(() => {});
+        return run;
+      },
+    };
+  }
+
+  // Alternate valid backup S0 for restore race tests
+  const backupSrc = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  backupSrc.init();
+  backupSrc.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 90000,
+    openingUpiPaise: 10000,
+  });
+  const altBackupS0 = backupSrc.exportBackup();
+
+  // 1. Stale tab restore & stale tab reset after Tab A confirms a recurring transaction
+  const shared = createMemoryStorage();
+  const locks = createBarrierLockManager();
+  const tabA = createStore({ storage: shared, getToday: () => today, locks });
+  tabA.init();
+  tabA.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 120000,
+  });
+  const tiffinRule = tabA.addRecurringRule({
+    id: 'rec_stage2_race',
+    title: 'Hostel Tiffin',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 15000,
+    bucket: 'upi',
+    category: 'food_mess',
+  });
+  tabA.saveRecoveryBaseline = await tabA.exportBackup();
+  // Seed a distinct recovery snapshot via a prior clean reset/restore on tabA so RECOVERY preservation is observable
+  await tabA.restoreCompleteBackup(tabA.saveRecoveryBaseline);
+  const authoritativeRecoveryBeforeConfirm = shared.getItem('budget_manager_recovery_v1');
+
+  const tabB = createStore({ storage: shared, getToday: () => today, locks });
+  tabB.init();
+
+  // Tab A confirms recurring occurrence -> advances nextDueDate & deducts UPI
+  const confirmedA = await tabA.confirmRecurringOccurrence(tiffinRule.id, '2026-12-01');
+  const authoritativePrimaryAfterA = shared.getItem('budget_manager_state_v1');
+
+  // Stale Tab B attempts restoreCompleteBackup(altBackupS0) -> must sync Tab A commit and reject with CONCURRENT_STORAGE_WRITE
+  let restoreConflictErr = null;
+  try {
+    await tabB.restoreCompleteBackup(altBackupS0);
+  } catch (err) {
+    restoreConflictErr = err;
+  }
+  assert(restoreConflictErr && restoreConflictErr.code === 'CONCURRENT_STORAGE_WRITE', 'Stale restore must fail with CONCURRENT_STORAGE_WRITE');
+  assertEqual(shared.getItem('budget_manager_state_v1'), authoritativePrimaryAfterA, 'Primary storage must retain Tab A recurring commit');
+  assertEqual(shared.getItem('budget_manager_recovery_v1'), authoritativeRecoveryBeforeConfirm, 'Conflict must never overwrite recovery snapshot with stale state');
+  assertEqual(tabB.getBalances().upi, 120000 - 15000, 'Aborted stale restore must sync Tab B to newer external commit');
+  assertEqual(tabB.getState().recurringOccurrences[0].ledgerEntryId, confirmedA.entry.id);
+
+  // Explicit retry on synced Tab B succeeds cleanly
+  await tabB.restoreCompleteBackup(altBackupS0);
+  assertEqual(tabB.getBalances().cash, 90000);
+  assertEqual(tabB.getBalances().upi, 10000);
+
+  // Stale Tab A attempts resetAllData() without having synced Tab B's restore -> must sync & abort cleanly
+  const authoritativePrimaryAfterRestore = shared.getItem('budget_manager_state_v1');
+  const recoveryAfterRestore = shared.getItem('budget_manager_recovery_v1');
+  let resetConflictErr = null;
+  try {
+    await tabA.resetAllData();
+  } catch (err) {
+    resetConflictErr = err;
+  }
+  assert(resetConflictErr && resetConflictErr.code === 'CONCURRENT_STORAGE_WRITE', 'Stale reset must fail with CONCURRENT_STORAGE_WRITE');
+  assertEqual(shared.getItem('budget_manager_state_v1'), authoritativePrimaryAfterRestore, 'Conflict reset must preserve storage');
+  assertEqual(shared.getItem('budget_manager_recovery_v1'), recoveryAfterRestore, 'Conflict reset must preserve recovery snapshot');
+  assertEqual(tabA.getBalances().cash, 90000, 'Aborted stale reset must sync Tab A cleanly');
+
+  // 2. Active global Web Lock barrier race: restore & reset serialize behind held recurring confirm & vice versa
+  const raceStorage = createMemoryStorage();
+  const raceLocks = createBarrierLockManager();
+  const raceTab1 = createStore({ storage: raceStorage, getToday: () => today, locks: raceLocks });
+  raceTab1.init();
+  raceTab1.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 40000,
+    openingUpiPaise: 80000,
+  });
+  const rLock = raceTab1.addRecurringRule({
+    id: 'rec_lock_bar',
+    title: 'Active Lock Race',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 10000,
+    bucket: 'cash',
+    category: 'travel',
+  });
+  const raceTab2 = createStore({ storage: raceStorage, getToday: () => today, locks: raceLocks });
+  raceTab2.init();
+
+  // Ensure raceTab1 hits external sync inside runWithGlobalRecurringLock so subscribe observes recurringLockDepth === 1
+  raceTab2.updateRecurringRule(rLock.id, { title: 'Active Lock Race Synced' });
+  const raceTab3 = createStore({ storage: raceStorage, getToday: () => today, locks: raceLocks });
+  raceTab3.init();
+
+  let reentrantRestorePromise = null;
+  let reentrantResetPromise = null;
+  const unsubReentrant = raceTab1.subscribe((_state, meta) => {
+    if (meta?.reason === 'reload') {
+      reentrantRestorePromise = raceTab1.restoreCompleteBackup(altBackupS0);
+      reentrantResetPromise = raceTab1.resetAllData();
+    }
+  });
+
+  let releaseHold1;
+  const hold1 = new Promise((r) => { releaseHold1 = r; });
+  let acquiredResolve1;
+  const lockAcquired1 = new Promise((r) => { acquiredResolve1 = r; });
+  raceLocks.setHold(hold1, acquiredResolve1);
+
+  const pendingConfirm = raceTab1.confirmRecurringOccurrence(rLock.id, '2026-12-01');
+  await lockAcquired1;
+  assertEqual(raceLocks.getActiveCount(), 1, 'Global recurring lock must be actively held');
+
+  // Concurrent Tab 2 restore & Tab 3 reset queue cleanly behind active lock, then detect Tab 1 commit and abort
+  const pendingRestore2 = raceTab2.restoreCompleteBackup(altBackupS0);
+  const pendingReset3 = raceTab3.resetAllData();
+  releaseHold1();
+
+  const [confirmOut, restoreOut, resetOut] = await Promise.allSettled([
+    pendingConfirm,
+    pendingRestore2,
+    pendingReset3,
+  ]);
+  unsubReentrant();
+  assert(reentrantRestorePromise !== null && reentrantResetPromise !== null, 'Reentrant promises must be captured while lock held');
+  await assertRejects(() => reentrantRestorePromise, 'Re-entrant restore on lock-holding store must reject');
+  await assertRejects(() => reentrantResetPromise, 'Re-entrant reset on lock-holding store must reject');
+  assertEqual(confirmOut.status, 'fulfilled');
+  assertEqual(restoreOut.status, 'rejected');
+  assertEqual(restoreOut.reason.code, 'CONCURRENT_STORAGE_WRITE');
+  assertEqual(resetOut.status, 'rejected');
+  assertEqual(resetOut.reason.code, 'CONCURRENT_STORAGE_WRITE');
+  assertEqual(raceLocks.getMaxConcurrent(), 1, 'Confirm, restore, and reset must share mutual exclusion on RECURRING_STATE_LOCK_NAME');
+  assert(raceLocks.lockNames.every((n) => n === RECURRING_STATE_LOCK_NAME));
+  assertEqual(raceTab2.getBalances().cash, 30000);
+  assertEqual(raceTab3.getBalances().cash, 30000);
+  assertEqual(raceTab2.getState().recurringOccurrences.length, 1);
+
+  // Explicit synced reset succeeds cleanly when queued behind lock ahead of another confirm
+  let releaseResetHold;
+  const resetHold = new Promise((r) => { releaseResetHold = r; });
+  let resetAcquiredResolve;
+  const resetAcquired = new Promise((r) => { resetAcquiredResolve = r; });
+  raceLocks.setHold(resetHold, resetAcquiredResolve);
+
+  const pendingResetSynced = raceTab2.resetAllData();
+  await resetAcquired;
+  const pendingConfirmAfterReset = raceTab1.confirmRecurringOccurrence(rLock.id, '2026-12-08');
+  releaseResetHold();
+  await pendingResetSynced;
+  await assertRejects(() => pendingConfirmAfterReset, 'Post-reset confirm must sync fresh pre-onboarding state and reject cleanly');
+  assertEqual(raceTab2.getState().onboardingCompleted, false);
+
+  // 3. Persistence write failure during locked restore & reset leaves primary, recovery, memory, and lock untouched
+  const failBacking = createMemoryStorage();
+  const failLocks = createBarrierLockManager();
+  let failPrimaryWrite = false;
+  const flakyStorage = {
+    get length() { return failBacking.length; },
+    clear() { failBacking.clear(); },
+    key(i) { return failBacking.key(i); },
+    getItem(k) { return failBacking.getItem(k); },
+    removeItem(k) { failBacking.removeItem(k); },
+    setItem(k, v) {
+      if (failPrimaryWrite && k === 'budget_manager_state_v1') {
+        throw new Error('Simulated QuotaExceededError');
+      }
+      failBacking.setItem(k, v);
+    },
+  };
+  const failStore = createStore({ storage: flakyStorage, getToday: () => today, locks: failLocks });
+  failStore.init();
+  failStore.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 55000 });
+  const baselinePrimary = failBacking.getItem('budget_manager_state_v1');
+  await failStore.restoreCompleteBackup(failStore.exportBackup());
+  const baselineRecovery = failBacking.getItem('budget_manager_recovery_v1');
+  const baselineAfterRestore = failBacking.getItem('budget_manager_state_v1');
+
+  failPrimaryWrite = true;
+  await assertRejects(() => failStore.restoreCompleteBackup(altBackupS0));
+  assertEqual(failLocks.getActiveCount(), 0, 'Lock must release after failed restore');
+  await assertRejects(() => failStore.resetAllData());
+  assertEqual(failLocks.getActiveCount(), 0, 'Lock must release after failed reset');
+  failPrimaryWrite = false;
+
+  assertEqual(failBacking.getItem('budget_manager_state_v1'), baselineAfterRestore, 'Primary storage must remain unchanged');
+  assertEqual(failBacking.getItem('budget_manager_recovery_v1'), baselineRecovery, 'Recovery snapshot must remain untouched');
+  assertEqual(failStore.getBalances().cash, 55000, 'In-memory state must remain unchanged');
+  assert(baselinePrimary);
+});
+
+test('recurring Phase 3C Stage 2: locks:null preserves restore/reset usability, stale detection, quarantine replacement, and CRUD concurrency', async () => {
+  const today = '2026-12-08';
+
+  const seedStore = createStore({ storage: createMemoryStorage(), getToday: () => today, locks: null });
+  seedStore.init();
+  seedStore.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 70000 });
+  const backupJson = seedStore.exportBackup();
+
+  // 1. With locks: null, restore and reset work cleanly while recurring confirm/skip remain disabled
+  const shared = createMemoryStorage();
+  const writerTab = createStore({
+    storage: shared,
+    getToday: () => today,
+    locks: {
+      async request(_name, cb) {
+        return await cb({ mode: 'exclusive' });
+      },
+    },
+  });
+  writerTab.init();
+  writerTab.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 40000, openingUpiPaise: 60000 });
+  const rule = writerTab.addRecurringRule({
+    id: 'rec_nolock_race',
+    title: 'Weekly Fee',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 10000,
+    bucket: 'upi',
+    category: 'other',
+  });
+
+  const noLockTab = createStore({ storage: shared, getToday: () => today, locks: null });
+  noLockTab.init();
+  await assertRejects(() => noLockTab.confirmRecurringOccurrence(rule.id, '2026-12-01'), 'Confirm stays disabled without Web Locks');
+  await assertRejects(() => noLockTab.skipRecurringOccurrence(rule.id, '2026-12-01'), 'Skip stays disabled without Web Locks');
+
+  // External tab commits recurring confirm -> stale locks:null tab must catch CONCURRENT_STORAGE_WRITE on restore & reset
+  await writerTab.confirmRecurringOccurrence(rule.id, '2026-12-01');
+  const latestRaw = shared.getItem('budget_manager_state_v1');
+
+  let noLockRestoreErr = null;
+  try {
+    await noLockTab.restoreCompleteBackup(backupJson);
+  } catch (err) {
+    noLockRestoreErr = err;
+  }
+  assert(noLockRestoreErr && noLockRestoreErr.code === 'CONCURRENT_STORAGE_WRITE');
+  assertEqual(shared.getItem('budget_manager_state_v1'), latestRaw);
+  assertEqual(noLockTab.getBalances().upi, 50000, 'locks:null tab synced external recurring confirm cleanly');
+
+  // Once synced, restore and reset succeed cleanly even with locks:null
+  await noLockTab.restoreCompleteBackup(backupJson);
+  assertEqual(noLockTab.getBalances().cash, 70000);
+  await noLockTab.resetAllData();
+  assertEqual(noLockTab.getState().onboardingCompleted, false);
+
+  // 2. Startup quarantine replacement still works for corrupt primary, AND catches external repair if another tab fixed it first
+  const corruptStorage = createMemoryStorage();
+  corruptStorage.setItem('budget_manager_state_v1', '{not valid json');
+  const qStore = createStore({ storage: corruptStorage, getToday: () => today, locks: null });
+  const qInit = qStore.init();
+  assertEqual(qInit.status, 'quarantined');
+  await qStore.restoreCompleteBackup(backupJson);
+  assertEqual(qStore.getBalances().cash, 70000, 'Local quarantine replacement succeeds cleanly');
+  assertEqual(qStore.getStartupNotice(), null);
+
+  const repairedStorage = createMemoryStorage();
+  repairedStorage.setItem('budget_manager_state_v1', '{still corrupt');
+  const qStale = createStore({ storage: repairedStorage, getToday: () => today, locks: null });
+  assertEqual(qStale.init().status, 'quarantined');
+  const externalRepairer = createStore({ storage: repairedStorage, getToday: () => today, locks: null });
+  externalRepairer.init();
+  await externalRepairer.restoreCompleteBackup(backupJson);
+  let qConflictErr = null;
+  try {
+    await qStale.resetAllData();
+  } catch (err) {
+    qConflictErr = err;
+  }
+  assert(qConflictErr && qConflictErr.code === 'CONCURRENT_STORAGE_WRITE', 'Repaired storage stops stale quarantined reset');
+  assertEqual(qStale.getBalances().cash, 70000);
+
+  // 3. Synchronous recurring CRUD preserves contract and safely coordinates on mid-commit storage interleave
+  const crudStorage = createMemoryStorage();
+  let injectBeforeWrite = null;
+  const hookedStorage = {
+    get length() { return crudStorage.length; },
+    clear() { crudStorage.clear(); },
+    key(i) { return crudStorage.key(i); },
+    getItem(k) {
+      if (injectBeforeWrite && k === 'budget_manager_state_v1') {
+        const fn = injectBeforeWrite;
+        injectBeforeWrite = null;
+        fn();
+      }
+      return crudStorage.getItem(k);
+    },
+    removeItem(k) { crudStorage.removeItem(k); },
+    setItem(k, v) { crudStorage.setItem(k, v); },
+  };
+  let midLockCalls = 0;
+  const crudLocks = {
+    async request(_name, cb) {
+      midLockCalls += 1;
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+  const crudTabA = createStore({ storage: hookedStorage, getToday: () => today, locks: crudLocks });
+  crudTabA.init();
+  crudTabA.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 50000 });
+  const crudRule = crudTabA.addRecurringRule({
+    id: 'rec_crud_race',
+    title: 'CRUD Race Rule',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 8000,
+    bucket: 'cash',
+    category: 'other',
+  });
+  const crudTabB = createStore({ storage: hookedStorage, getToday: () => today, locks: crudLocks });
+  crudTabB.init();
+
+  // Synchronous pauseRecurringRule interleaves right before lock commit -> confirmRecurringOccurrence retries & rejects paused rule cleanly
+  let callSeen = 0;
+  hookedStorage.getItem = function (k) {
+    if (injectBeforeWrite && k === 'budget_manager_state_v1') {
+      callSeen += 1;
+      if (callSeen === 3) {
+        const fn = injectBeforeWrite;
+        injectBeforeWrite = null;
+        fn();
+      }
+    }
+    return crudStorage.getItem(k);
+  };
+  injectBeforeWrite = () => {
+    const paused = crudTabB.pauseRecurringRule(crudRule.id);
+    assertEqual(paused.status, 'paused', 'pauseRecurringRule remains synchronous and preserves state');
+  };
+  await assertRejects(
+    () => crudTabA.confirmRecurringOccurrence(crudRule.id, '2026-12-01'),
+    'Retry inside global Web Lock must observe synchronous pause and abort confirm'
+  );
+  assert(midLockCalls >= 1);
+  assertEqual(crudTabA.getState().recurringRules[0].status, 'paused');
+  assertEqual(crudTabA.getBalances().cash, 50000);
+});
+
+test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surface cross-tab conflicts and persistence failures without data loss', async () => {
+  if (typeof document === 'undefined') return;
+
+  const backing = createMemoryStorage();
+  let failPrimaryWrite = false;
+  const controlledStorage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) { return backing.getItem(k); },
+    removeItem(k) { backing.removeItem(k); },
+    setItem(k, v) {
+      if (failPrimaryWrite && k === 'budget_manager_state_v1') {
+        throw new Error('Simulated reset persistence error');
+      }
+      backing.setItem(k, v);
+    },
+  };
+  const sharedLocks = {
+    async request(_name, cb) {
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+  const today = '2026-12-08';
+
+  const tabA = createStore({ storage: controlledStorage, getToday: () => today, locks: sharedLocks });
+  tabA.init();
+  tabA.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 120000,
+  });
+  const rule = tabA.addRecurringRule({
+    id: 'rec_ui_stage2',
+    title: 'Hostel Electricity',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 20000,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+  });
+  const validBackupJson = tabA.exportBackup();
+
+  const tabB = createStore({ storage: controlledStorage, getToday: () => today, locks: sharedLocks });
+  const { app, cleanup } = mountUiTestHarness(tabB);
+
+  try {
+    app.navigate('settings');
+
+    // 1. Settings Reset failure on storage throw displays inline error cleanly instead of throwing uncaught
+    failPrimaryWrite = true;
+    const resetTrigger = Array.from(document.querySelectorAll('.reset-data-card button')).find((b) =>
+      b.textContent.includes('Reset All Data')
+    );
+    resetTrigger.click();
+    const confirmResetBtn1 = Array.from(document.querySelectorAll('.reset-data-card button')).find((b) =>
+      b.textContent.includes('Yes, Reset Everything')
+    );
+    confirmResetBtn1.click();
+    await flushUiMicrotasks();
+
+    const resetErr1 = document.querySelector('.reset-data-card .form-error[role="alert"]');
+    assert(resetErr1 && !resetErr1.hidden && resetErr1.textContent.includes('Simulated reset persistence error'), 'Reset UI must display inline persistence error');
+    assertEqual(tabB.getState().onboardingCompleted, true);
+    failPrimaryWrite = false;
+
+    // 2. Stale Reset UI click after Tab A confirms recurring tx -> syncs Tab B & shows Reset aborted error
+    await tabA.confirmRecurringOccurrence(rule.id, '2026-12-01');
+    const authPrimaryAfterConfirm = backing.getItem('budget_manager_state_v1');
+
+    Array.from(document.querySelectorAll('.reset-data-card button')).find((b) =>
+      b.textContent.includes('Reset All Data')
+    ).click();
+    Array.from(document.querySelectorAll('.reset-data-card button')).find((b) =>
+      b.textContent.includes('Yes, Reset Everything')
+    ).click();
+    await flushUiMicrotasks();
+
+    const resetErr2 = document.querySelector('.reset-data-card .form-error[role="alert"]');
+    assert(resetErr2 && !resetErr2.hidden && /Reset aborted/i.test(resetErr2.textContent), 'Reset UI must show cross-tab conflict alert after reload');
+    assertEqual(backing.getItem('budget_manager_state_v1'), authPrimaryAfterConfirm, 'Conflicted UI reset must not overwrite Tab A recurring commit');
+    assertEqual(tabB.getBalances().upi, 100000);
+
+    // 3. Stale Restore UI click after another Tab A transaction -> syncs Tab B & surfaces Restore aborted error cleanly
+    const rule2 = tabA.addRecurringRule({
+      id: 'rec_ui_stage2_second',
+      title: 'Library Pass',
+      kind: 'expense',
+      frequency: 'weekly',
+      startDate: '2026-12-08',
+      amountPaise: 5000,
+      bucket: 'cash',
+      category: 'academics',
+    });
+
+    const restoreInput = document.getElementById('restore-file-input');
+    const mockFile = { name: 'old-backup.json', text: async () => validBackupJson };
+    Object.defineProperty(restoreInput, 'files', { configurable: true, get: () => [mockFile] });
+    restoreInput.dispatchEvent(new Event('change'));
+    await flushUiMicrotasks();
+
+    // Now Tab A confirms rule2 AFTER Tab B generated its backup preview
+    await tabA.confirmRecurringOccurrence(rule2.id, '2026-12-08');
+    const authPrimaryAfterSecondConfirm = backing.getItem('budget_manager_state_v1');
+
+    const confirmReplaceBtn = Array.from(document.querySelectorAll('.confirm-box button')).find((b) =>
+      b.textContent.includes('Confirm Replace Data')
+    );
+    assert(confirmReplaceBtn, 'Backup preview confirmation button must render');
+    confirmReplaceBtn.click();
+    await flushUiMicrotasks();
+
+    const restoreErr = Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find((el) =>
+      /Restore aborted/i.test(el.textContent)
+    );
+    assert(restoreErr && !restoreErr.hidden, 'Restore UI must display cross-tab conflict alert after reload');
+    assertEqual(backing.getItem('budget_manager_state_v1'), authPrimaryAfterSecondConfirm, 'Conflicted UI restore must preserve Tab A recurring commit');
+    assertEqual(tabB.getBalances().cash, 45000);
+
+    // 4. Clean normal UI Reset succeeds once synced
+    Array.from(document.querySelectorAll('.reset-data-card button')).find((b) =>
+      b.textContent.includes('Reset All Data')
+    ).click();
+    Array.from(document.querySelectorAll('.reset-data-card button')).find((b) =>
+      b.textContent.includes('Yes, Reset Everything')
+    ).click();
+    await flushUiMicrotasks();
+
+    assertEqual(tabB.getState().onboardingCompleted, false, 'Clean synced Reset UI must complete onboarding reset');
+  } finally {
+    cleanup();
+  }
 });
 
 export async function runFoundationTests() {
