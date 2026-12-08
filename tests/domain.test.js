@@ -78,7 +78,7 @@ import { parseAndValidateCSVImport, parseRFC4180CSV, previewBackupJSON } from '.
 import { migrateState } from '../js/storage/migrations.js';
 import { formatPaisePDF, generateMonthlyReportPdf } from '../js/storage/pdfReport.js';
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
-import { mountApp } from '../js/app.js';
+import { mountApp, registerServiceWorker } from '../js/app.js';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message || 'Assertion failed');
@@ -6084,6 +6084,610 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   } finally {
     cleanup();
   }
+});
+
+test('serviceWorker script: v10 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+  if (typeof fetch !== 'function') return;
+
+  const swResp = await fetch('../sw.js');
+  assertEqual(swResp.ok, true, 'sw.js must be readable from app root');
+  const swSource = await swResp.text();
+
+  // Execute actual sw.js code in an isolated ServiceWorkerGlobalScope harness backed by mock CacheStorage
+  const backingCaches = new Map([
+    ['budget-manager-shell-v8', new Map([['./old-v8', 'v8-data']])],
+    ['budget-manager-shell-v9', new Map([['./index.html', 'v9-index'], ['./js/state/store.js', 'v9-store']])],
+    ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
+    ['thirdparty-assets', new Map([['./other', 'keep']])],
+  ]);
+  const addedAllUrls = [];
+  const fakeCaches = {
+    async open(name) {
+      if (!backingCaches.has(name)) backingCaches.set(name, new Map());
+      const storeMap = backingCaches.get(name);
+      return {
+        async addAll(urls) {
+          for (const url of urls) {
+            addedAllUrls.push(url);
+            storeMap.set(url, `cached:${url}`);
+          }
+        },
+        async match(req) {
+          const url = typeof req === 'string' ? req : req.url;
+          const relKey = url.startsWith('http://127.0.0.1')
+            ? '.' + new URL(url).pathname
+            : url;
+          const hit = storeMap.get(url) ?? storeMap.get(relKey);
+          return hit ? { fromCache: name, body: hit } : undefined;
+        },
+      };
+    },
+    async keys() {
+      return Array.from(backingCaches.keys());
+    },
+    async delete(name) {
+      return backingCaches.delete(name);
+    },
+    async match(req) {
+      const url = typeof req === 'string' ? req : req.url;
+      const relKey = url.startsWith('http://127.0.0.1')
+        ? '.' + new URL(url).pathname
+        : url;
+      for (const [name, storeMap] of backingCaches.entries()) {
+        if (!name.startsWith('budget-manager-shell-')) continue;
+        const hit = storeMap.get(url) ?? storeMap.get(relKey);
+        if (hit) return { fromCache: name, body: hit };
+      }
+      return undefined;
+    },
+  };
+
+  let skipWaitingCalls = 0;
+  let claimCalls = 0;
+  let networkFetchCalls = 0;
+  const listeners = new Map();
+  const fakeSelf = {
+    location: { origin: 'http://127.0.0.1' },
+    caches: fakeCaches,
+    clients: {
+      async claim() {
+        claimCalls += 1;
+      },
+    },
+    skipWaiting() {
+      skipWaitingCalls += 1;
+      return Promise.resolve();
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+  };
+  fakeSelf.self = fakeSelf;
+  const fakeFetch = async (req) => {
+    networkFetchCalls += 1;
+    return { fromNetwork: true, url: typeof req === 'string' ? req : req.url };
+  };
+
+  const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
+  evaluateSw(fakeSelf, fakeCaches, fakeFetch);
+
+  // 1. Install caches complete shell under budget-manager-shell-v10 (NOT v9)
+  let installPromise = null;
+  for (const fn of listeners.get('install') || []) {
+    fn({ waitUntil(p) { installPromise = p; } });
+  }
+  await installPromise;
+  assert(backingCaches.has('budget-manager-shell-v10'), 'Install must open budget-manager-shell-v10 cache');
+  assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
+  for (const requiredAsset of [
+    './',
+    './index.html',
+    './js/app.js',
+    './js/state/store.js',
+    './js/domain/recurring.js',
+    './js/ui/views/settingsView.js',
+    './js/ui/views/dashboardView.js',
+    './css/components.css',
+  ]) {
+    assert(addedAllUrls.includes(requiredAsset), `v10 cache must include ${requiredAsset}`);
+  }
+  assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
+
+  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v10 and unrelated caches untouched
+  let activatePromise = null;
+  for (const fn of listeners.get('activate') || []) {
+    fn({ waitUntil(p) { activatePromise = p; } });
+  }
+  await activatePromise;
+  assertEqual(backingCaches.has('budget-manager-shell-v8'), false, 'Obsolete v8 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v9'), false, 'Obsolete v9 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v10'), true, 'Active v10 cache must remain');
+  assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
+  assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
+  assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
+
+  // 3. Offline cache-first fetch behavior preserved
+  let cacheHitResp = null;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({
+      request: { method: 'GET', url: 'http://127.0.0.1/js/state/store.js' },
+      respondWith(p) { cacheHitResp = p; },
+    });
+  }
+  const resolvedHit = await cacheHitResp;
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v10');
+  assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
+
+  let cacheMissResp = null;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({
+      request: { method: 'GET', url: 'http://127.0.0.1/not-cached.json' },
+      respondWith(p) { cacheMissResp = p; },
+    });
+  }
+  const resolvedMiss = await cacheMissResp;
+  assertEqual(resolvedMiss.fromNetwork, true);
+  assertEqual(networkFetchCalls, 1);
+
+  let nonGetHandled = false;
+  let crossOriginHandled = false;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({ request: { method: 'POST', url: 'http://127.0.0.1/index.html' }, respondWith() { nonGetHandled = true; } });
+    fn({ request: { method: 'GET', url: 'https://example.com/other.js' }, respondWith() { crossOriginHandled = true; } });
+  }
+  assertEqual(nonGetHandled, false);
+  assertEqual(crossOriginHandled, false);
+
+  // 4. SKIP_WAITING message triggers skipWaiting only for SKIP_WAITING messages
+  for (const fn of listeners.get('message') || []) {
+    fn({ data: { type: 'OTHER_MESSAGE' } });
+  }
+  assertEqual(skipWaitingCalls, 0);
+  for (const fn of listeners.get('message') || []) {
+    fn({ data: { type: 'SKIP_WAITING' } });
+  }
+  assertEqual(skipWaitingCalls, 1, 'SKIP_WAITING message must trigger self.skipWaiting()');
+});
+
+function createMockSwHarness({ controller = null, waiting = null, installing = null } = {}) {
+  function createEventEmitter() {
+    const map = new Map();
+    return {
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type).add(fn);
+      },
+      dispatch(type, event = {}) {
+        for (const fn of Array.from(map.get(type) || [])) {
+          fn(event);
+        }
+      },
+    };
+  }
+
+  function createMockWorker(initialState = 'installing') {
+    const emitter = createEventEmitter();
+    const postedMessages = [];
+    let throwOnPost = false;
+    return {
+      state: initialState,
+      postedMessages,
+      setThrowOnPost(flag) { throwOnPost = flag; },
+      addEventListener: emitter.addEventListener,
+      setState(nextState) {
+        this.state = nextState;
+        emitter.dispatch('statechange');
+      },
+      postMessage(msg) {
+        if (throwOnPost) throw new Error('Simulated postMessage error');
+        postedMessages.push(msg);
+      },
+    };
+  }
+
+  const swEmitter = createEventEmitter();
+  const regEmitter = createEventEmitter();
+  const registration = {
+    waiting,
+    installing,
+    active: controller,
+    addEventListener: regEmitter.addEventListener,
+    triggerUpdateFound(nextInstalling) {
+      this.installing = nextInstalling;
+      regEmitter.dispatch('updatefound');
+    },
+  };
+  const container = {
+    controller,
+    addEventListener: swEmitter.addEventListener,
+    async register() {
+      return registration;
+    },
+    triggerControllerChange(nextController) {
+      this.controller = nextController;
+      registration.waiting = null;
+      registration.active = nextController;
+      swEmitter.dispatch('controllerchange');
+    },
+  };
+  return { container, registration, createMockWorker };
+}
+
+test('serviceWorker update flow: detects waiting worker, sends SKIP_WAITING only on reload action, waits for controllerchange without reload loops, and handles edge transitions', async () => {
+  if (typeof document === 'undefined') return;
+
+  const { createMockWorker } = createMockSwHarness();
+
+  // 1. Pre-existing waiting worker detected immediately -> banner renders without wiping active UI -> SKIP_WAITING -> controllerchange reloads once
+  const oldCtrl = createMockWorker('activated');
+  const alreadyWaiting = createMockWorker('installed');
+  const env1 = createMockSwHarness({ controller: oldCtrl, waiting: alreadyWaiting });
+  let reloadCount1 = 0;
+
+  const store1 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-08' });
+  const host1 = document.createElement('div');
+  host1.innerHTML = `
+    <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
+    <main id="app-main" class="app-main"></main>
+    <nav id="bottom-nav" class="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region" class="toast-region"></div>
+  `;
+  const savedBody1 = Array.from(document.body.childNodes);
+  document.body.textContent = '';
+  document.body.appendChild(host1);
+  try {
+    store1.init();
+    store1.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 50000 });
+    const app1 = mountApp({
+      store: store1,
+      serviceWorker: env1.container,
+      reloadPage: () => { reloadCount1 += 1; },
+    });
+    await flushUiMicrotasks();
+
+    // Update banner visible immediately for pre-existing waiting worker
+    const banner = document.querySelector('.sw-update-banner');
+    assert(banner && banner.textContent.includes('App update ready'), 'Already waiting SW must show Reload banner');
+    assertEqual(reloadCount1, 0, 'Must never auto-reload before user acts');
+
+    // Verify background state does not interrupt unrelated DOM inputs when later updated
+    const reloadBtn = Array.from(banner.querySelectorAll('button')).find((b) => b.textContent.includes('Reload to Update'));
+    reloadBtn.click();
+
+    assertEqual(alreadyWaiting.postedMessages.length, 1, 'Reload click must send SKIP_WAITING once');
+    assertEqual(alreadyWaiting.postedMessages[0].type, 'SKIP_WAITING');
+    assertEqual(reloadCount1, 0, 'Must wait for controllerchange before reloading');
+    const updatingBtn = Array.from(document.querySelector('.sw-update-banner').querySelectorAll('button')).find((b) => b.textContent.includes('Updating'));
+    assert(updatingBtn && updatingBtn.disabled === true, 'Reload button disables cleanly while activating');
+    updatingBtn.click();
+    assertEqual(alreadyWaiting.postedMessages.length, 1, 'Duplicate click must not send duplicate SKIP_WAITING');
+
+    // Controller changes -> activates single reload only (even if controllerchange fires again)
+    alreadyWaiting.setState('activating');
+    alreadyWaiting.setState('activated');
+    env1.container.triggerControllerChange(alreadyWaiting);
+    env1.container.triggerControllerChange(alreadyWaiting);
+    assertEqual(reloadCount1, 1, 'Must reload exactly once after controllerchange');
+    assertEqual(app1.swUpdater.getState().status, 'idle');
+  } finally {
+    document.body.textContent = '';
+    for (const node of savedBody1) document.body.appendChild(node);
+  }
+
+  // 2. Background updatefound preserves in-progress form DOM, Later dismisses cleanly, and external controllerchange does NOT interrupt user
+  const ctrl2 = createMockWorker('activated');
+  const env2 = createMockSwHarness({ controller: ctrl2 });
+  let reloadCount2 = 0;
+  const store2 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-08' });
+  const host2 = document.createElement('div');
+  host2.innerHTML = `
+    <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
+    <main id="app-main" class="app-main"></main>
+    <nav id="bottom-nav" class="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region" class="toast-region"></div>
+  `;
+  const savedBody2 = Array.from(document.body.childNodes);
+  document.body.textContent = '';
+  document.body.appendChild(host2);
+  try {
+    store2.init();
+    store2.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 50000 });
+    const app2 = mountApp({
+      store: store2,
+      serviceWorker: env2.container,
+      reloadPage: () => { reloadCount2 += 1; },
+    });
+    await flushUiMicrotasks();
+    app2.navigate('settings');
+    const allowanceInput = document.getElementById('set-allowance');
+    allowanceInput.value = '12345';
+
+    const workerV10 = createMockWorker('installing');
+    env2.registration.triggerUpdateFound(workerV10);
+    env2.registration.waiting = workerV10;
+    workerV10.setState('installed');
+
+    // Active form DOM element and typed value remain untouched (not wiped!)
+    assertEqual(document.getElementById('set-allowance'), allowanceInput, 'Background update banner must not destroy active form DOM');
+    assertEqual(allowanceInput.value, '12345');
+    assert(document.querySelector('.sw-update-banner'));
+
+    // Dismiss via Later -> hides without sending SKIP_WAITING
+    Array.from(document.querySelector('.sw-update-banner').querySelectorAll('button')).find((b) => b.textContent === 'Later').click();
+    assertEqual(document.querySelector('.sw-update-banner'), null);
+    assertEqual(workerV10.postedMessages.length, 0);
+
+    // Subsequent newer worker v11 surfaces cleanly again; external controllerchange clears UI without auto-reload
+    const workerV11 = createMockWorker('installing');
+    env2.registration.triggerUpdateFound(workerV11);
+    env2.registration.waiting = workerV11;
+    workerV11.setState('installed');
+    assert(document.querySelector('.sw-update-banner'), 'Newer update after Later dismiss must reappear');
+
+    env2.container.triggerControllerChange(workerV11);
+    assertEqual(reloadCount2, 0, 'External controllerchange must NOT auto-reload an active tab');
+    assertEqual(document.querySelector('.sw-update-banner'), null, 'Stale update banner clears when another tab applied update');
+  } finally {
+    document.body.textContent = '';
+    for (const node of savedBody2) document.body.appendChild(node);
+  }
+
+  // 3. Edge cases: no waiting worker, redundant transition before/during apply, and postMessage error handling
+  const ctrl3 = createMockWorker('activated');
+  const env3 = createMockSwHarness({ controller: ctrl3 });
+  let reloadCount3 = 0;
+  const toasts3 = [];
+  const updater3 = registerServiceWorker({
+    serviceWorker: env3.container,
+    reloadPage: () => { reloadCount3 += 1; },
+    onStatusToast: (msg) => toasts3.push(msg),
+  });
+  await flushUiMicrotasks();
+
+  // No waiting worker -> applyUpdate returns false safely
+  assertEqual(updater3.applyUpdate(), false);
+  assertEqual(reloadCount3, 0);
+
+  // Worker becomes redundant BEFORE user acts -> clears to idle and applyUpdate returns false
+  const flakyWorkerA = createMockWorker('installing');
+  env3.registration.triggerUpdateFound(flakyWorkerA);
+  env3.registration.waiting = flakyWorkerA;
+  flakyWorkerA.setState('installed');
+  assertEqual(updater3.getState().status, 'available');
+  env3.registration.waiting = null;
+  flakyWorkerA.setState('redundant');
+  assertEqual(updater3.getState().status, 'idle');
+  assertEqual(updater3.applyUpdate(), false);
+
+  // postMessage failure recovers safely without getting stuck in 'applying'
+  const flakyWorkerB = createMockWorker('installing');
+  flakyWorkerB.setThrowOnPost(true);
+  env3.registration.triggerUpdateFound(flakyWorkerB);
+  env3.registration.waiting = flakyWorkerB;
+  flakyWorkerB.setState('installed');
+  assertEqual(updater3.applyUpdate(), false);
+  assertEqual(updater3.getState().status, 'available');
+  assertEqual(reloadCount3, 0);
+
+  // Worker turns redundant AFTER SKIP_WAITING was sent -> cancels pending reload cleanly without getting stuck
+  flakyWorkerB.setThrowOnPost(false);
+  assertEqual(updater3.applyUpdate(), true);
+  assertEqual(updater3.getState().status, 'applying');
+  env3.registration.waiting = null;
+  flakyWorkerB.setState('redundant');
+  assertEqual(updater3.getState().status, 'idle');
+  assertEqual(reloadCount3, 0);
+  env3.container.triggerControllerChange(createMockWorker('activated'));
+  assertEqual(reloadCount3, 0, 'Cancelled pending reload must not fire later on unrelated controllerchange');
+});
+
+test('serviceWorker no-controller edge cases: sends SKIP_WAITING, reloads once only after activation without controllerchange, recovers on redundant or postMessage error', async () => {
+  // 0. Clean first-ever uncontrolled install (no waiting worker) must stay idle with zero auto-reload
+  const envInitial = createMockSwHarness({ controller: null, waiting: null });
+  const firstInstall = envInitial.createMockWorker('installing');
+  let initialReloads = 0;
+  const initialUpdater = registerServiceWorker({
+    serviceWorker: envInitial.container,
+    reloadPage: () => { initialReloads += 1; },
+    onStatusToast: () => {},
+  });
+  await flushUiMicrotasks();
+  envInitial.registration.triggerUpdateFound(firstInstall);
+  firstInstall.setState('installed');
+  firstInstall.setState('activating');
+  firstInstall.setState('activated');
+  envInitial.container.triggerControllerChange(firstInstall);
+  assertEqual(initialUpdater.getState().status, 'idle');
+  assertEqual(initialReloads, 0, 'First-ever uncontrolled install must never auto-reload');
+
+  // 1. Waiting worker with NO current controller: must NOT auto-reload, sends SKIP_WAITING on applyUpdate,
+  //    waits through activating, and reloads once upon activated even with NO controllerchange event
+  const env1 = createMockSwHarness({ controller: null });
+  const waitingNoCtrl = env1.createMockWorker('installed');
+  env1.registration.waiting = waitingNoCtrl;
+  let reloadCount1 = 0;
+  const updater1 = registerServiceWorker({
+    serviceWorker: env1.container,
+    reloadPage: () => { reloadCount1 += 1; },
+    onStatusToast: () => {},
+  });
+  await flushUiMicrotasks();
+
+  assertEqual(updater1.getState().status, 'available', 'Waiting SW with no controller should surface available state');
+  assertEqual(reloadCount1, 0, 'Presence of waiting worker on uncontrolled page must not auto-reload');
+  assertEqual(waitingNoCtrl.postedMessages.length, 0);
+
+  // User acts -> sends SKIP_WAITING, does NOT reload before activation is confirmed
+  assertEqual(updater1.applyUpdate(), true);
+  assertEqual(updater1.getState().status, 'applying');
+  assertEqual(waitingNoCtrl.postedMessages.length, 1);
+  assertEqual(waitingNoCtrl.postedMessages[0].type, 'SKIP_WAITING');
+  assertEqual(reloadCount1, 0, 'Must NOT reload immediately when postMessage sends SKIP_WAITING');
+  assertEqual(updater1.applyUpdate(), false, 'Duplicate applyUpdate while activating must no-op');
+  assertEqual(waitingNoCtrl.postedMessages.length, 1);
+
+  waitingNoCtrl.setState('activating');
+  assertEqual(reloadCount1, 0, 'Must NOT reload while worker is still activating');
+
+  // Activation completes WITHOUT any controllerchange event -> reloads once cleanly
+  env1.registration.waiting = null;
+  waitingNoCtrl.setState('activated');
+  assertEqual(reloadCount1, 1, 'Must reload once after uncontrolled waiting worker activates without controllerchange');
+  assertEqual(updater1.getState().status, 'idle');
+
+  // Subsequent controllerchange or activated signals must never cause a duplicate reload
+  env1.container.triggerControllerChange(waitingNoCtrl);
+  waitingNoCtrl.setState('activated');
+  assertEqual(updater1.applyUpdate(), false);
+  assertEqual(reloadCount1, 1, 'Must never reload more than once');
+
+  // 2. Uncontrolled: controllerchange observed before worker statechange('activated') waits for activation, then reloads once
+  const env2 = createMockSwHarness({ controller: null });
+  const waitingBoth = env2.createMockWorker('installed');
+  env2.registration.waiting = waitingBoth;
+  let reloadCount2 = 0;
+  const updater2 = registerServiceWorker({
+    serviceWorker: env2.container,
+    reloadPage: () => { reloadCount2 += 1; },
+    onStatusToast: () => {},
+  });
+  await flushUiMicrotasks();
+  assertEqual(updater2.applyUpdate(), true);
+  waitingBoth.setState('activating');
+  env2.container.triggerControllerChange(waitingBoth);
+  assertEqual(reloadCount2, 0, 'Must wait for applying worker to reach activated before reloading');
+  waitingBoth.setState('activated');
+  assertEqual(reloadCount2, 1, 'Reloads once after both controllerchange and activated are confirmed');
+  env2.container.triggerControllerChange(waitingBoth);
+  assertEqual(reloadCount2, 1, 'Duplicate controllerchange must never reload again');
+
+  // 3. Uncontrolled worker becoming redundant before activation recovers cleanly without reloading or sticking
+  const env3 = createMockSwHarness({ controller: null });
+  const redWorker = env3.createMockWorker('installed');
+  env3.registration.waiting = redWorker;
+  let reloadCount3 = 0;
+  const toasts3 = [];
+  const updater3 = registerServiceWorker({
+    serviceWorker: env3.container,
+    reloadPage: () => { reloadCount3 += 1; },
+    onStatusToast: (msg) => toasts3.push(msg),
+  });
+  await flushUiMicrotasks();
+  assertEqual(updater3.applyUpdate(), true);
+  assertEqual(redWorker.postedMessages[0].type, 'SKIP_WAITING');
+  redWorker.setState('activating');
+  env3.registration.waiting = null;
+  redWorker.setState('redundant');
+  assertEqual(updater3.getState().status, 'idle', 'Redundant worker during uncontrolled apply must reset state');
+  assertEqual(reloadCount3, 0, 'Redundant worker must never trigger reload');
+  assert(toasts3.some((m) => /could not be applied/i.test(m)));
+
+  // 4. Uncontrolled postMessage failure resets UI cleanly and permits successful retry
+  const env4 = createMockSwHarness({ controller: null });
+  const postErrWorker = env4.createMockWorker('installed');
+  postErrWorker.setThrowOnPost(true);
+  env4.registration.waiting = postErrWorker;
+  let reloadCount4 = 0;
+  const toasts4 = [];
+  const updater4 = registerServiceWorker({
+    serviceWorker: env4.container,
+    reloadPage: () => { reloadCount4 += 1; },
+    onStatusToast: (msg) => toasts4.push(msg),
+  });
+  await flushUiMicrotasks();
+  assertEqual(updater4.applyUpdate(), false);
+  assertEqual(updater4.getState().status, 'available', 'postMessage failure keeps update available without getting stuck in applying');
+  assertEqual(reloadCount4, 0);
+  assert(toasts4.some((m) => /Unable to signal update/i.test(m)));
+
+  postErrWorker.setThrowOnPost(false);
+  assertEqual(updater4.applyUpdate(), true);
+  assertEqual(postErrWorker.postedMessages.length, 1);
+  postErrWorker.setState('activated');
+  assertEqual(reloadCount4, 1);
+});
+
+test('serviceWorker controllerchange guard: waits for applyingWorker activation and ignores unrelated controllerchange events', async () => {
+  // 1. Controlled page: controllerchange for applyingWorker observed while activating waits for state === 'activated'
+  const envCtrl = createMockSwHarness();
+  const initialCtrl = envCtrl.createMockWorker('activated');
+  const requestedSw = envCtrl.createMockWorker('installed');
+  envCtrl.container.controller = initialCtrl;
+  envCtrl.registration.active = initialCtrl;
+  envCtrl.registration.waiting = requestedSw;
+
+  let reloadCtrl = 0;
+  const updaterCtrl = registerServiceWorker({
+    serviceWorker: envCtrl.container,
+    reloadPage: () => { reloadCtrl += 1; },
+    onStatusToast: () => {},
+  });
+  await flushUiMicrotasks();
+
+  assertEqual(updaterCtrl.applyUpdate(), true);
+  assertEqual(updaterCtrl.getState().status, 'applying');
+  requestedSw.setState('activating');
+  envCtrl.container.triggerControllerChange(requestedSw);
+  assertEqual(reloadCtrl, 0, 'Must not reload while applyingWorker is still activating');
+  requestedSw.setState('activated');
+  assertEqual(reloadCtrl, 1, 'Must reload once after controller === applyingWorker and applyingWorker reaches activated');
+
+  // 2. Unrelated controllerchange must NOT trigger reload while requested worker remains unactivated
+  const envUnrel = createMockSwHarness();
+  const baseCtrl = envUnrel.createMockWorker('activated');
+  const targetSw = envUnrel.createMockWorker('installed');
+  const unrelatedSw = envUnrel.createMockWorker('activated');
+  envUnrel.container.controller = baseCtrl;
+  envUnrel.registration.active = baseCtrl;
+  envUnrel.registration.waiting = targetSw;
+
+  let reloadUnrel = 0;
+  const updaterUnrel = registerServiceWorker({
+    serviceWorker: envUnrel.container,
+    reloadPage: () => { reloadUnrel += 1; },
+    onStatusToast: () => {},
+  });
+  await flushUiMicrotasks();
+
+  assertEqual(updaterUnrel.applyUpdate(), true);
+  targetSw.setState('activating');
+  // Another unrelated worker triggers controllerchange while targetSw has not activated
+  envUnrel.container.triggerControllerChange(unrelatedSw);
+  assertEqual(reloadUnrel, 0, 'Unrelated controllerchange must not reload page while requested worker is unactivated');
+  assertEqual(updaterUnrel.getState().status, 'applying');
+
+  // Even if targetSw emits activated while unrelatedSw remains the controller, controlled update must not falsely reload for unrelatedSw
+  targetSw.setState('activated');
+  assertEqual(reloadUnrel, 0, 'Must not reload while active controller belongs to an unrelated worker');
+
+  // Reload occurs cleanly only if targetSw itself becomes controller as an activated worker
+  envUnrel.container.triggerControllerChange(targetSw);
+  assertEqual(reloadUnrel, 1);
+
+  // 3. Uncontrolled page: unrelated controllerchange while applyingWorker stays unactivated must NOT trigger reload
+  const envNoCtrlUnrel = createMockSwHarness({ controller: null });
+  const targetNoCtrl = envNoCtrlUnrel.createMockWorker('installed');
+  const otherNoCtrl = envNoCtrlUnrel.createMockWorker('activated');
+  envNoCtrlUnrel.registration.waiting = targetNoCtrl;
+
+  let reloadNoCtrlUnrel = 0;
+  const updaterNoCtrlUnrel = registerServiceWorker({
+    serviceWorker: envNoCtrlUnrel.container,
+    reloadPage: () => { reloadNoCtrlUnrel += 1; },
+    onStatusToast: () => {},
+  });
+  await flushUiMicrotasks();
+
+  assertEqual(updaterNoCtrlUnrel.applyUpdate(), true);
+  targetNoCtrl.setState('activating');
+  envNoCtrlUnrel.container.triggerControllerChange(otherNoCtrl);
+  assertEqual(reloadNoCtrlUnrel, 0, 'Uncontrolled pending update must not reload on unrelated controllerchange');
+  targetNoCtrl.setState('redundant');
+  assertEqual(updaterNoCtrlUnrel.getState().status, 'idle');
+  assertEqual(reloadNoCtrlUnrel, 0);
 });
 
 export async function runFoundationTests() {

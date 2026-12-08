@@ -10,31 +10,245 @@ import { renderHistoryView } from './ui/views/historyView.js';
 import { renderOnboardingView } from './ui/views/onboardingView.js';
 import { renderSettingsView } from './ui/views/settingsView.js';
 
-function registerServiceWorker() {
-  if (!('serviceWorker' in navigator)) return;
-  navigator.serviceWorker
-    .register('./sw.js')
-    .then((registration) => {
-      registration.addEventListener('updatefound', () => {
-        const installing = registration.installing;
-        if (!installing) return;
-        installing.addEventListener('statechange', () => {
-          if (installing.state === 'installed' && navigator.serviceWorker.controller) {
-            showToast('App update ready. Reload to apply.', 'info');
+/**
+ * Registers the Service Worker and manages user-confirmed update activation via SKIP_WAITING.
+ * Never auto-reloads on background updates; reloads at most once on `controllerchange`
+ * only after the user explicitly triggers `applyUpdate()`.
+ * @param {{
+ *   serviceWorker?: ServiceWorkerContainer | null,
+ *   onUpdateStateChange?: (state: { status: 'idle' | 'available' | 'applying' }) => void,
+ *   onStatusToast?: (message: string, tone?: 'info' | 'success' | 'warning' | 'danger') => void,
+ *   reloadPage?: () => void
+ * }} [options]
+ */
+export function registerServiceWorker({
+  serviceWorker = typeof navigator !== 'undefined' ? navigator.serviceWorker : null,
+  onUpdateStateChange,
+  onStatusToast = showToast,
+  reloadPage = () => window.location.reload(),
+} = {}) {
+  let registration = null;
+  let waitingWorker = null;
+  let applyingWorker = null;
+  let dismissedWorker = null;
+  let status = 'idle';
+  let pendingUserReload = false;
+  let pendingWithoutController = false;
+  let reloaded = false;
+  const trackedWorkers = new WeakSet();
+
+  function getSnapshot() {
+    return { status };
+  }
+
+  function notifyState() {
+    onUpdateStateChange?.(getSnapshot());
+  }
+
+  function resetApplyingState() {
+    pendingUserReload = false;
+    pendingWithoutController = false;
+    applyingWorker = null;
+  }
+
+  function clearWaitingUi() {
+    waitingWorker = null;
+    status = 'idle';
+    resetApplyingState();
+    notifyState();
+  }
+
+  function finalizeReload() {
+    if (reloaded) return;
+    reloaded = true;
+    resetApplyingState();
+    waitingWorker = null;
+    status = 'idle';
+    notifyState();
+    reloadPage();
+  }
+
+  function tryFinalizeApplyingUpdate() {
+    if (!pendingUserReload || reloaded || !applyingWorker) {
+      return false;
+    }
+    if (applyingWorker.state !== 'activated') {
+      return false;
+    }
+    const currentController = serviceWorker?.controller ?? null;
+    if (
+      currentController === applyingWorker ||
+      (pendingWithoutController && currentController === null)
+    ) {
+      finalizeReload();
+      return true;
+    }
+    return false;
+  }
+
+  function watchWorker(worker) {
+    if (!worker || trackedWorkers.has(worker)) return;
+    trackedWorkers.add(worker);
+    worker.addEventListener('statechange', () => {
+      if (
+        worker.state === 'installed' &&
+        (serviceWorker?.controller || registration?.waiting === worker)
+      ) {
+        if (!registration?.waiting) {
+          waitingWorker = worker;
+        }
+        syncWaitingWorker({ emitToast: true });
+        return;
+      }
+
+      if (worker.state === 'redundant') {
+        const wasApplying = pendingUserReload;
+        if (waitingWorker === worker || applyingWorker === worker || wasApplying) {
+          resetApplyingState();
+          if (waitingWorker === worker) waitingWorker = null;
+          status = 'idle';
+          syncWaitingWorker({ emitToast: false });
+          if (wasApplying) {
+            onStatusToast?.('App update could not be applied.', 'warning');
           }
-        });
-      });
-    })
-    .catch(() => {
-      // Service Worker unavailable in current context
+          notifyState();
+        }
+        return;
+      }
+
+      if (worker.state === 'activated') {
+        if (pendingUserReload && applyingWorker === worker) {
+          tryFinalizeApplyingUpdate();
+          return;
+        }
+        if (
+          !pendingUserReload &&
+          waitingWorker === worker &&
+          registration?.waiting !== worker
+        ) {
+          clearWaitingUi();
+        }
+      }
     });
+  }
+
+  function syncWaitingWorker({ emitToast = true } = {}) {
+    if (!registration) return;
+    const candidate = registration.waiting;
+    if (!candidate || candidate.state === 'redundant') {
+      if (status === 'available' && (!waitingWorker || waitingWorker.state === 'redundant')) {
+        clearWaitingUi();
+      }
+      return;
+    }
+
+    watchWorker(candidate);
+    if (dismissedWorker === candidate) return;
+
+    const isNewCandidate = waitingWorker !== candidate;
+    waitingWorker = candidate;
+    if (!pendingUserReload) {
+      status = 'available';
+    }
+    notifyState();
+    if (isNewCandidate && emitToast) {
+      onStatusToast?.('App update ready. Use Reload to Update when ready.', 'info');
+    }
+  }
+
+  function applyUpdate() {
+    if (reloaded || pendingUserReload) {
+      return false;
+    }
+    const targetWaiting = registration?.waiting ?? waitingWorker;
+    if (!targetWaiting || targetWaiting.state === 'redundant' || targetWaiting.state === 'activated') {
+      clearWaitingUi();
+      onStatusToast?.('No pending app update is waiting right now.', 'info');
+      return false;
+    }
+
+    watchWorker(targetWaiting);
+    applyingWorker = targetWaiting;
+    pendingUserReload = true;
+    pendingWithoutController = !serviceWorker?.controller;
+    status = 'applying';
+    notifyState();
+
+    try {
+      targetWaiting.postMessage({ type: 'SKIP_WAITING' });
+      return true;
+    } catch {
+      resetApplyingState();
+      const stillWaiting = registration?.waiting;
+      status = stillWaiting && stillWaiting.state !== 'redundant' ? 'available' : 'idle';
+      notifyState();
+      onStatusToast?.('Unable to signal update to waiting service worker.', 'warning');
+      return false;
+    }
+  }
+
+  function dismiss() {
+    dismissedWorker = registration?.waiting ?? waitingWorker;
+    if (!pendingUserReload && status !== 'idle') {
+      status = 'idle';
+      notifyState();
+    }
+  }
+
+  if (serviceWorker && typeof serviceWorker.register === 'function') {
+    if (typeof serviceWorker.addEventListener === 'function') {
+      serviceWorker.addEventListener('controllerchange', () => {
+        if (pendingUserReload) {
+          tryFinalizeApplyingUpdate();
+          return;
+        }
+        if (status !== 'idle') {
+          clearWaitingUi();
+          onStatusToast?.('App updated in another tab. Refresh when convenient.', 'info');
+        }
+      });
+    }
+
+    Promise.resolve()
+      .then(() => serviceWorker.register('./sw.js'))
+      .then((reg) => {
+        if (!reg) return;
+        registration = reg;
+        syncWaitingWorker({ emitToast: true });
+        if (reg.installing) {
+          watchWorker(reg.installing);
+        }
+        if (typeof reg.addEventListener === 'function') {
+          reg.addEventListener('updatefound', () => {
+            watchWorker(reg.installing);
+          });
+        }
+      })
+      .catch(() => {
+        // Service Worker unavailable in current context
+      });
+  }
+
+  return {
+    applyUpdate,
+    dismiss,
+    getState: getSnapshot,
+  };
 }
 
 /**
  * Mounts the Budget Manager application onto the DOM.
- * @param {{ store?: ReturnType<typeof createStore> }} [options]
+ * @param {{
+ *   store?: ReturnType<typeof createStore>,
+ *   serviceWorker?: ServiceWorkerContainer | null,
+ *   reloadPage?: () => void
+ * }} [options]
  */
-export function mountApp({ store = createStore() } = {}) {
+export function mountApp({
+  store = createStore(),
+  serviceWorker = null,
+  reloadPage = () => window.location.reload(),
+} = {}) {
   store.init();
   store.syncPeriodsToDate();
 
@@ -53,6 +267,7 @@ export function mountApp({ store = createStore() } = {}) {
     restoreError: null,
     resetError: null,
   };
+  let swUpdater = null;
 
   const mainEl = document.getElementById('app-main');
   const topNavEl = document.getElementById('top-nav');
@@ -169,6 +384,51 @@ export function mountApp({ store = createStore() } = {}) {
     );
   }
 
+  function renderUpdateBanner() {
+    const swState = swUpdater?.getState();
+    if (!swState || swState.status === 'idle') return null;
+    const isApplying = swState.status === 'applying';
+    return el(
+      'div',
+      { className: 'glass-card notice-banner notice-banner--info sw-update-banner', role: 'status' },
+      createIcon('history', 18),
+      el(
+        'div',
+        { className: 'notice-banner__body notice-banner__body--row' },
+        el(
+          'div',
+          {},
+          el('strong', {}, 'App update ready'),
+          el('p', {}, 'Reload to apply the latest offline version cleanly.')
+        ),
+        el(
+          'div',
+          { className: 'button-row' },
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--xs btn--primary',
+              disabled: isApplying,
+              onClick: () => swUpdater?.applyUpdate(),
+            },
+            isApplying ? 'Updating…' : 'Reload to Update'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--xs btn--ghost',
+              disabled: isApplying,
+              onClick: () => swUpdater?.dismiss(),
+            },
+            'Later'
+          )
+        )
+      )
+    );
+  }
+
   function render() {
     if (!mainEl) return;
     const state = store.getState();
@@ -190,6 +450,11 @@ export function mountApp({ store = createStore() } = {}) {
 
     renderNav(state.onboardingCompleted);
     mainEl.textContent = '';
+
+    const updateBanner = renderUpdateBanner();
+    if (updateBanner) {
+      mainEl.appendChild(updateBanner);
+    }
 
     if (notice) {
       mainEl.appendChild(renderQuarantineRecovery(notice));
@@ -277,13 +542,40 @@ export function mountApp({ store = createStore() } = {}) {
     }
     render();
   });
+  function syncUpdateBannerOnly() {
+    if (!mainEl) return;
+    const existing = mainEl.querySelector('.sw-update-banner');
+    const next = renderUpdateBanner();
+    if (!next) {
+      existing?.remove();
+      return;
+    }
+    if (existing) {
+      existing.replaceWith(next);
+    } else {
+      mainEl.prepend(next);
+    }
+  }
+
+  if (serviceWorker) {
+    swUpdater = registerServiceWorker({
+      serviceWorker,
+      reloadPage,
+      onUpdateStateChange: () => {
+        syncUpdateBannerOnly();
+      },
+    });
+  }
+
   render();
 
-  return { store, navigate, render };
+  return { store, navigate, render, swUpdater };
 }
 
 function bootstrap() {
-  const { store } = mountApp();
+  const { store } = mountApp({
+    serviceWorker: typeof navigator !== 'undefined' && 'serviceWorker' in navigator ? navigator.serviceWorker : null,
+  });
 
   window.addEventListener('storage', (event) => {
     if (event.key === STORAGE_KEYS.PRIMARY) {
@@ -295,8 +587,6 @@ function bootstrap() {
   if (navigator.storage && typeof navigator.storage.persist === 'function') {
     navigator.storage.persist().catch(() => {});
   }
-
-  registerServiceWorker();
 }
 
 if (typeof document !== 'undefined' && !globalThis.__BUDGET_MANAGER_TEST_MODE__) {
