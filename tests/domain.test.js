@@ -1,8 +1,12 @@
 import {
   buildMonthlyReportData,
+  computeDailyEligibleSpendMap,
   computeHistoricalDailyCapForDate,
   computeMonthlySummary,
   computeStreaks,
+  createHistoricalDailyCapResolver,
+  createPeriodLookup,
+  resolveTrackingStartDate,
 } from '../js/domain/analytics.js';
 import {
   assertSavingsNonNegativeChronological,
@@ -6688,6 +6692,927 @@ test('serviceWorker controllerchange guard: waits for applyingWorker activation 
   targetNoCtrl.setState('redundant');
   assertEqual(updaterNoCtrlUnrel.getState().status, 'idle');
   assertEqual(reloadNoCtrlUnrel, 0);
+});
+
+test('streaks optimization equivalence: single-pass safeToSpend and incremental historical resolver match reference oracle across complex histories', async () => {
+  // Independent naive reference oracle matching pre-optimization behavior day-by-day
+  function referenceHistoricalCap(state, dateStr) {
+    parseCivilDate(dateStr);
+    const period = Object.values(state.periods || {}).find(
+      (p) => p.startDate <= dateStr && dateStr <= p.endDate
+    );
+    if (!period || !state.onboardingCompleted) return period ? 0 : null;
+
+    const filteredLedger = (state.ledger || []).filter(
+      (e) =>
+        e.effectiveDate <= dateStr &&
+        !(e.type === 'transfer' && e.transferKind === 'rollover_sweep')
+    );
+    const balances = computeBucketBalances(filteredLedger);
+    const rawInstances = state.fixedExpenseInstances?.[period.periodKey] ?? [];
+    let unpaidFixedBig = 0n;
+    for (const rawInst of rawInstances) {
+      const maskedInst = {
+        ...rawInst,
+        isCarriedOver: false,
+        manualSettlement:
+          rawInst.manualSettlement && rawInst.manualSettlement.effectiveDate > dateStr
+            ? null
+            : rawInst.manualSettlement,
+      };
+      unpaidFixedBig += BigInt(deriveFixedInstanceState(maskedInst, filteredLedger).remainingUnpaidPaise);
+    }
+
+    let savedBig = 0n;
+    let withdrawnBig = 0n;
+    let expTodayBig = 0n;
+    let sameDayRefBig = 0n;
+    const byId = new Map(filteredLedger.map((e) => [e.id, e]));
+    for (const e of filteredLedger) {
+      const amt = BigInt(e.amountPaise);
+      if (e.periodKey === period.periodKey && e.type === 'transfer') {
+        if (e.transferKind === 'save') savedBig += amt;
+        else if (e.transferKind === 'withdraw_savings') withdrawnBig += amt;
+      }
+      if (e.effectiveDate === dateStr) {
+        if (e.type === 'expense') expTodayBig += amt;
+        else if (
+          e.type === 'refund' &&
+          e.relatedEntryId !== null &&
+          e.relatedEffectiveDate === dateStr &&
+          byId.get(e.relatedEntryId)?.type === 'expense'
+        ) {
+          sameDayRefBig += amt;
+        }
+      }
+    }
+    const netSavedBig = savedBig > withdrawnBig ? savedBig - withdrawnBig : 0n;
+    const unfulfilledBig =
+      BigInt(state.settings.monthlySavingsTargetPaise) > netSavedBig
+        ? BigInt(state.settings.monthlySavingsTargetPaise) - netSavedBig
+        : 0n;
+    const spentTodayBig = expTodayBig > sameDayRefBig ? expTodayBig - sameDayRefBig : 0n;
+    const poolTodayBaseBig =
+      BigInt(balances.spendableBalance) -
+      unpaidFixedBig -
+      unfulfilledBig -
+      BigInt(state.settings.protectedReservePaise) +
+      spentTodayBig;
+    if (poolTodayBaseBig <= 0n) return 0;
+    const rawDiff = diffDays(dateStr, period.endDate);
+    const daysRemaining = rawDiff >= 0 ? rawDiff + 1 : 1;
+    return calculateSafeDailySpend(Number(poolTodayBaseBig), daysRemaining);
+  }
+
+  let today = '2026-09-05';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.completeOnboarding({
+    onboardingDate: '2026-09-05',
+    cycleStartDay: 1,
+    openingCashPaise: 150000,
+    openingUpiPaise: 300000,
+    openingSavingsPaise: 50000,
+    monthlySavingsTargetPaise: 50000,
+    protectedReservePaise: 40000,
+    rolloverMode: 'cap_carryover',
+  });
+  store.updateSettings({ rolloverMode: 'cap_carryover', carryoverCapPaise: 120000 });
+
+  // Fixed rules for recurring monthly commitments (partial, full, skipped, settleOnPayment, reopen refund)
+  const rentRule = store.addFixedRule({
+    title: 'Rent',
+    defaultAmountPaise: 100000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 10,
+  });
+  const netRule = store.addFixedRule({
+    title: 'Internet',
+    defaultAmountPaise: 20000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 15,
+  });
+  const gymRule = store.addFixedRule({
+    title: 'Gym',
+    defaultAmountPaise: 15000,
+    category: 'utilities_recharge',
+    preferredBucket: 'cash',
+    dueDay: 20,
+  });
+  const waterRule = store.addFixedRule({
+    title: 'Water',
+    defaultAmountPaise: 12000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 24,
+  });
+
+  // Period 1 (Sept 2026): advance within cycle to Sept 30, then log backdated/out-of-order transactions
+  today = '2026-09-30';
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 30000,
+    effectiveDate: '2026-09-12',
+    note: 'Clothes',
+  });
+  const { entry: sepExp } = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 25000,
+    effectiveDate: '2026-09-08',
+    note: 'Refunded later',
+  });
+  store.logTransaction({
+    type: 'refund',
+    bucket: 'upi',
+    category: 'shopping',
+    relatedEntryId: sepExp.id,
+    relatedEffectiveDate: '2026-09-08',
+    confirmCrossBucket: false,
+    amountPaise: 25000,
+    effectiveDate: '2026-09-10',
+    note: 'Cross-day refund',
+  });
+  const { entry: sameDayExp } = store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'chai_snacks',
+    amountPaise: 12000,
+    effectiveDate: '2026-09-10',
+    note: 'Same day return',
+  });
+  store.logTransaction({
+    type: 'refund',
+    bucket: 'cash',
+    category: 'chai_snacks',
+    relatedEntryId: sameDayExp.id,
+    relatedEffectiveDate: '2026-09-10',
+    confirmCrossBucket: false,
+    amountPaise: 12000,
+    effectiveDate: '2026-09-10',
+    note: 'Same day full refund',
+  });
+  store.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 30000,
+    effectiveDate: '2026-09-14',
+    note: 'Mid-Sep save',
+  });
+  store.logTransaction({
+    type: 'transfer',
+    transferKind: 'withdraw_savings',
+    fromBucket: 'savings',
+    toBucket: 'upi',
+    amountPaise: 10000,
+    effectiveDate: '2026-09-20',
+    note: 'Partial withdraw',
+  });
+
+  const sepNetInst = `fxi_2026-09-01_${netRule.id}`;
+  const sepNetPay = store.payFixedBill({
+    instanceId: sepNetInst,
+    amountPaise: 20000,
+    bucket: 'upi',
+    effectiveDate: '2026-09-15',
+  });
+  // Refund on fixed payment reopening it on Sept 18
+  store.logTransaction({
+    type: 'refund',
+    bucket: 'upi',
+    category: 'utilities_recharge',
+    relatedEntryId: sepNetPay.id,
+    relatedEffectiveDate: '2026-09-15',
+    confirmCrossBucket: false,
+    reopenFixedBill: true,
+    amountPaise: 10000,
+    effectiveDate: '2026-09-18',
+    note: 'Reopen net bill',
+  });
+  // Settle water bill for less than expected amount via settleOnPayment
+  store.payFixedBill({
+    instanceId: `fxi_2026-09-01_${waterRule.id}`,
+    amountPaise: 8000,
+    bucket: 'upi',
+    effectiveDate: '2026-09-24',
+    settleOnPayment: true,
+  });
+  store.skipFixedBill(`fxi_2026-09-01_${gymRule.id}`);
+  // Rent intentionally left partial (carried over on rollover)
+  store.payFixedBill({
+    instanceId: `fxi_2026-09-01_${rentRule.id}`,
+    amountPaise: 40000,
+    bucket: 'upi',
+    effectiveDate: '2026-09-10',
+  });
+
+  // Advance across Sept -> Oct -> Nov -> Dec (multiple rollovers + income + unlinked refund)
+  today = '2026-10-18';
+  store.syncPeriodsToDate(today);
+  store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 250000,
+    effectiveDate: '2026-10-02',
+    note: 'Oct allowance',
+  });
+  store.payFixedBill({
+    instanceId: `fxi_carry_fxi_2026-09-01_${rentRule.id}`,
+    amountPaise: 60000,
+    bucket: 'upi',
+    effectiveDate: '2026-10-05',
+  });
+  store.logTransaction({
+    type: 'refund',
+    bucket: 'cash',
+    category: 'other',
+    relatedEntryId: null,
+    relatedEffectiveDate: null,
+    confirmCrossBucket: false,
+    amountPaise: 5000,
+    effectiveDate: '2026-10-11',
+    note: 'Unlinked cash refund above spend',
+  });
+
+  today = '2026-12-08';
+  store.syncPeriodsToDate(today);
+  store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 250000,
+    effectiveDate: '2026-12-01',
+    note: 'Dec allowance',
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'food_mess',
+    amountPaise: 99000,
+    effectiveDate: '2026-12-08',
+    note: 'Today unfinished big expense must not break yesterday streak',
+  });
+
+  // Reference oracle for active computeSafeToSpend() covering all 12 result fields
+  function referenceComputeSafeToSpend(state, targetToday) {
+    parseCivilDate(targetToday);
+    const activePeriod = getActivePeriod(state);
+    if (!activePeriod || !state.onboardingCompleted) {
+      return {
+        hasActivePeriod: false,
+        daysRemaining: 0,
+        spendableBalancePaise: 0,
+        unpaidFixedPaise: 0,
+        unfulfilledSavingsPaise: 0,
+        protectedReservePaise: 0,
+        spentTodayPaise: 0,
+        dailyCapTodayPaise: 0,
+        safeToSpendTodayPaise: 0,
+        overspentTodayPaise: 0,
+        deficitPaise: 0,
+        paceStatus: 'green',
+      };
+    }
+
+    const rawDiff = diffDays(targetToday, activePeriod.endDate);
+    const daysRemaining = rawDiff >= 0 ? rawDiff + 1 : 1;
+    const balances = computeBucketBalances(state.ledger);
+    const spendableBig = BigInt(balances.spendableBalance);
+    const unpaidFixedPaise = computeUnpaidFixedTotal(state, activePeriod.periodKey);
+    const unpaidFixedBig = BigInt(unpaidFixedPaise);
+
+    let savedInPeriodBig = 0n;
+    let withdrawnFromSavingsBig = 0n;
+    let expensesTodayBig = 0n;
+    let sameDayRefundsTodayBig = 0n;
+    const entriesById = new Map(state.ledger.map((e) => [e.id, e]));
+
+    for (const entry of state.ledger) {
+      const amt = BigInt(entry.amountPaise);
+      if (entry.periodKey === activePeriod.periodKey && entry.type === 'transfer') {
+        if (entry.transferKind === 'save') savedInPeriodBig += amt;
+        else if (entry.transferKind === 'withdraw_savings') withdrawnFromSavingsBig += amt;
+      }
+      if (entry.effectiveDate === targetToday) {
+        if (entry.type === 'expense') {
+          expensesTodayBig += amt;
+        } else if (
+          entry.type === 'refund' &&
+          entry.relatedEntryId !== null &&
+          entry.relatedEffectiveDate === targetToday
+        ) {
+          const linked = entriesById.get(entry.relatedEntryId);
+          if (linked && linked.type === 'expense') {
+            sameDayRefundsTodayBig += amt;
+          }
+        }
+      }
+    }
+
+    const netSavedBig =
+      savedInPeriodBig > withdrawnFromSavingsBig
+        ? savedInPeriodBig - withdrawnFromSavingsBig
+        : 0n;
+    const savingsTargetBig = BigInt(state.settings.monthlySavingsTargetPaise);
+    const unfulfilledSavingsBig =
+      savingsTargetBig > netSavedBig ? savingsTargetBig - netSavedBig : 0n;
+    const protectedReserveBig = BigInt(state.settings.protectedReservePaise);
+    const poolNowBig =
+      spendableBig - unpaidFixedBig - unfulfilledSavingsBig - protectedReserveBig;
+    const spentTodayBig =
+      expensesTodayBig > sameDayRefundsTodayBig
+        ? expensesTodayBig - sameDayRefundsTodayBig
+        : 0n;
+    const poolTodayBaseBig = poolNowBig + spentTodayBig;
+
+    let dailyCapTodayPaise = 0;
+    let safeToSpendBig = 0n;
+    let overspentTodayBig = 0n;
+    let deficitBig = 0n;
+    if (poolTodayBaseBig <= 0n) {
+      dailyCapTodayPaise = 0;
+      safeToSpendBig = 0n;
+      deficitBig = poolTodayBaseBig < 0n ? -poolTodayBaseBig : 0n;
+      overspentTodayBig = spentTodayBig;
+    } else {
+      dailyCapTodayPaise = calculateSafeDailySpend(Number(poolTodayBaseBig), daysRemaining);
+      const dailyCapBig = BigInt(dailyCapTodayPaise);
+      deficitBig = 0n;
+      if (spentTodayBig <= dailyCapBig) {
+        safeToSpendBig = dailyCapBig - spentTodayBig;
+        overspentTodayBig = 0n;
+      } else {
+        safeToSpendBig = 0n;
+        overspentTodayBig = spentTodayBig - dailyCapBig;
+      }
+    }
+
+    let paceStatus = 'green';
+    if (deficitBig > 0n || overspentTodayBig > 0n) {
+      paceStatus = 'red';
+    } else if (dailyCapTodayPaise === 0) {
+      paceStatus = 'yellow';
+    } else if (spentTodayBig * 100n >= BigInt(dailyCapTodayPaise) * 75n) {
+      paceStatus = 'yellow';
+    }
+
+    return {
+      hasActivePeriod: true,
+      daysRemaining,
+      spendableBalancePaise: balances.spendableBalance,
+      unpaidFixedPaise,
+      unfulfilledSavingsPaise: Number(unfulfilledSavingsBig),
+      protectedReservePaise: Number(protectedReserveBig),
+      spentTodayPaise: Number(spentTodayBig),
+      dailyCapTodayPaise,
+      safeToSpendTodayPaise: Number(safeToSpendBig),
+      overspentTodayPaise: Number(overspentTodayBig),
+      deficitPaise: Number(deficitBig),
+      paceStatus,
+    };
+  }
+
+  function assertSafeToSpendParity(targetState, targetToday, label) {
+    const actual = computeSafeToSpend(targetState, targetToday);
+    const expected = referenceComputeSafeToSpend(targetState, targetToday);
+    for (const key of [
+      'hasActivePeriod',
+      'daysRemaining',
+      'spendableBalancePaise',
+      'unpaidFixedPaise',
+      'unfulfilledSavingsPaise',
+      'protectedReservePaise',
+      'spentTodayPaise',
+      'dailyCapTodayPaise',
+      'safeToSpendTodayPaise',
+      'overspentTodayPaise',
+      'deficitPaise',
+      'paceStatus',
+    ]) {
+      assertEqual(actual[key], expected[key], `${label}: computeSafeToSpend.${key}`);
+    }
+    return actual;
+  }
+
+  function computeReferenceStreaks(targetState, todayStr) {
+    const startDate = resolveTrackingStartDate(targetState);
+    if (!startDate) {
+      return {
+        withinBudgetStreak: 0,
+        noSpendStreak: 0,
+        trackingStartDate: null,
+        lastCompletedDate: null,
+      };
+    }
+    const yesterday = addDays(todayStr, -1);
+    if (yesterday < startDate) {
+      return {
+        withinBudgetStreak: 0,
+        noSpendStreak: 0,
+        trackingStartDate: startDate,
+        lastCompletedDate: null,
+      };
+    }
+    const spendMap = computeDailyEligibleSpendMap(targetState.ledger);
+    const snapshots = targetState.dailyCapSnapshots || {};
+    let refNoSpend = 0;
+    let refNoBroken = false;
+    let refWithin = 0;
+    let refWithinBroken = false;
+    for (let d = yesterday; d >= startDate; d = addDays(d, -1)) {
+      const period = Object.values(targetState.periods || {}).find(
+        (p) => p.startDate <= d && d <= p.endDate
+      );
+      if (!period) break;
+      const s = spendMap.get(d) ?? 0n;
+      if (!refNoBroken) {
+        if (s === 0n) refNoSpend += 1;
+        else refNoBroken = true;
+      }
+      if (!refWithinBroken) {
+        const capNum =
+          typeof snapshots[d] === 'number' && Number.isSafeInteger(snapshots[d])
+            ? snapshots[d]
+            : referenceHistoricalCap(targetState, d);
+        if (capNum === null) refWithinBroken = true;
+        else if (s <= BigInt(capNum)) refWithin += 1;
+        else refWithinBroken = true;
+      }
+      if (refNoBroken && refWithinBroken) break;
+    }
+    return {
+      withinBudgetStreak: refWithin,
+      noSpendStreak: refNoSpend,
+      trackingStartDate: startDate,
+      lastCompletedDate: yesterday,
+    };
+  }
+
+  // Verify single-pass computeSafeToSpend matches standalone reference across all 12 fields & pace regimes
+  const liveState = store.getState();
+  const liveSts = assertSafeToSpendParity(liveState, today, 'live overspent red state');
+  assert(liveSts.hasActivePeriod && liveSts.dailyCapTodayPaise >= 0);
+
+  // Active green-pace state (with same-day partial refund + unpaid fixed + unfulfilled savings)
+  const greenState = structuredClone(liveState);
+  greenState.ledger = greenState.ledger.filter((e) => e.effectiveDate !== today);
+  greenState.fixedExpenseInstances['2026-12-01'].push({
+    instanceId: 'fxi_dec_extra_unpaid',
+    ruleId: netRule.id,
+    periodKey: '2026-12-01',
+    titleSnapshot: 'Extra unpaid bill',
+    expectedAmountPaise: 30000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 15,
+    isSkipped: false,
+    manualSettlement: null,
+    isCarriedOver: false,
+    originPeriodKey: null,
+  });
+  greenState.ledger.push(
+    {
+      id: 'dec_green_topup',
+      createdAt: '2026-12-02T10:00:00.000Z',
+      effectiveDate: '2026-12-02',
+      periodKey: '2026-12-01',
+      type: 'income',
+      source: 'freelance',
+      bucket: 'upi',
+      amountPaise: 800000,
+      note: 'Topup for green/yellow pace check',
+    },
+    {
+      id: 'dec_save_partial',
+      createdAt: '2026-12-03T10:00:00.000Z',
+      effectiveDate: '2026-12-03',
+      periodKey: '2026-12-01',
+      type: 'transfer',
+      transferKind: 'save',
+      fromBucket: 'upi',
+      toBucket: 'savings',
+      amountPaise: 15000,
+      note: 'Partial Dec save',
+    },
+    {
+      id: 'dec_today_exp',
+      createdAt: '2026-12-08T10:00:00.000Z',
+      effectiveDate: today,
+      periodKey: '2026-12-01',
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 5000,
+      note: 'Today lunch',
+    },
+    {
+      id: 'dec_today_same_ref',
+      createdAt: '2026-12-08T11:00:00.000Z',
+      effectiveDate: today,
+      periodKey: '2026-12-01',
+      type: 'refund',
+      bucket: 'upi',
+      category: 'food_mess',
+      relatedEntryId: 'dec_today_exp',
+      relatedEffectiveDate: today,
+      amountPaise: 2000,
+      note: 'Partial same-day refund',
+    }
+  );
+  const greenRes = assertSafeToSpendParity(greenState, today, 'active green pace');
+  assertEqual(greenRes.paceStatus, 'green');
+  assert(greenRes.unpaidFixedPaise > 0 && greenRes.unfulfilledSavingsPaise > 0 && greenRes.spentTodayPaise === 3000);
+
+  // Active yellow-pace state (>= 75% of daily cap spent today)
+  const yellowState = structuredClone(greenState);
+  const yellowExtra = Math.floor((greenRes.dailyCapTodayPaise * 80) / 100) - greenRes.spentTodayPaise;
+  yellowState.ledger.push({
+    id: 'dec_today_yellow_exp',
+    createdAt: '2026-12-08T12:00:00.000Z',
+    effectiveDate: today,
+    periodKey: '2026-12-01',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: yellowExtra,
+    note: 'Push into yellow band',
+  });
+  const yellowRes = assertSafeToSpendParity(yellowState, today, 'active yellow pace');
+  assertEqual(yellowRes.paceStatus, 'yellow');
+
+  // Deficit red-pace state (protected reserve exceeds spendable balance)
+  const deficitState = structuredClone(greenState);
+  deficitState.settings.protectedReservePaise = 99999999;
+  const deficitRes = assertSafeToSpendParity(deficitState, today, 'deficit red pace');
+  assertEqual(deficitRes.dailyCapTodayPaise, 0);
+  assertEqual(deficitRes.paceStatus, 'red');
+  assert(deficitRes.deficitPaise > 0);
+
+  // Pre-onboarding / inactive zeroed parity
+  const preOnboardingState = structuredClone(greenState);
+  preOnboardingState.onboardingCompleted = false;
+  const preOnbRes = assertSafeToSpendParity(preOnboardingState, today, 'pre-onboarding state');
+  assertEqual(preOnbRes.hasActivePeriod, false);
+
+  // Strip snapshots to force full incremental resolution over 94 days (2026-09-05 .. 2026-12-07)
+  const unsealedState = store.getState();
+  unsealedState.dailyCapSnapshots = {};
+  // Inject a synthetic pre-payment fixed refund + manualSettlement edge case cleanly on a clone to verify fallback and timeline breakpoints
+  const fallbackClone = structuredClone(unsealedState);
+  const sepNetObj = fallbackClone.fixedExpenseInstances['2026-09-01'].find(
+    (inst) => inst.instanceId === sepNetInst
+  );
+  sepNetObj.manualSettlement = {
+    id: 'ms_sep_net',
+    effectiveDate: '2026-09-22',
+    createdAt: '2026-09-22T10:00:00.000Z',
+  };
+  fallbackClone.ledger.unshift({
+    id: 'synthetic_prepay_refund',
+    createdAt: '2026-09-06T09:00:00.000Z',
+    effectiveDate: '2026-09-07',
+    periodKey: '2026-09-01',
+    type: 'refund',
+    bucket: 'upi',
+    amountPaise: 5000,
+    category: 'utilities_recharge',
+    note: 'Synthetic earlier-dated refund linked to later Sept 10 rent pay',
+    relatedEntryId: fallbackClone.ledger.find((e) => e.instanceId === `fxi_2026-09-01_${rentRule.id}`).id,
+    relatedEffectiveDate: '2026-09-10',
+    reopenFixedBill: false,
+  });
+
+  for (const variant of [unsealedState, fallbackClone]) {
+    const resolver = createHistoricalDailyCapResolver(variant);
+    for (let d = '2026-12-07'; d >= '2026-09-05'; d = addDays(d, -1)) {
+      const expected = referenceHistoricalCap(variant, d);
+      const viaSingle = computeHistoricalDailyCapForDate(variant, d);
+      const viaResolver = resolver.getCapForDate(d);
+      assertEqual(viaSingle, expected, `Single historical cap mismatch on ${d}`);
+      assertEqual(viaResolver, expected, `Incremental resolver cap mismatch on ${d}`);
+    }
+    // Out-of-order fallback followed by re-querying an earlier date on the same resolver
+    assertEqual(resolver.getCapForDate('2026-11-15'), referenceHistoricalCap(variant, '2026-11-15'));
+    assertEqual(resolver.getCapForDate('2026-12-07'), referenceHistoricalCap(variant, '2026-12-07'));
+    assertEqual(resolver.getCapForDate('2026-09-12'), referenceHistoricalCap(variant, '2026-09-12'));
+    assertEqual(resolver.getCapForDate('2026-09-05'), referenceHistoricalCap(variant, '2026-09-05'));
+
+    // Mid-run fallback test: interrupt a partially-walked resolver with a later fallback query, then continue walking earlier unvisited dates
+    const midResolver = createHistoricalDailyCapResolver(variant);
+    for (const dMidPre of ['2026-12-07', '2026-10-18', '2026-09-25', '2026-09-20']) {
+      assertEqual(midResolver.getCapForDate(dMidPre), referenceHistoricalCap(variant, dMidPre), `midResolver pre-fallback mismatch on ${dMidPre}`);
+    }
+    assertEqual(midResolver.getCapForDate('2026-11-15'), referenceHistoricalCap(variant, '2026-11-15'), 'midResolver later fallback query');
+    assertEqual(midResolver.getCapForDate('2026-12-05'), referenceHistoricalCap(variant, '2026-12-05'), 'midResolver second later fallback query');
+    for (const dMidPost of ['2026-09-18', '2026-09-14', '2026-09-10', '2026-09-05']) {
+      assertEqual(midResolver.getCapForDate(dMidPost), referenceHistoricalCap(variant, dMidPost), `midResolver post-fallback earlier date mismatch on ${dMidPost}`);
+    }
+    assertEqual(midResolver.getCapForDate('2026-09-20'), referenceHistoricalCap(variant, '2026-09-20'), 'midResolver later-than-frontier re-query after resuming backward');
+
+    // Reference computeStreaks check via oracle caps
+    const expectedUnsealedStreaks = computeReferenceStreaks(variant, '2026-12-08');
+    const gotStreaks = computeStreaks(variant, '2026-12-08');
+    assertEqual(gotStreaks.noSpendStreak, expectedUnsealedStreaks.noSpendStreak, 'Optimized noSpendStreak must match reference oracle');
+    assertEqual(gotStreaks.withinBudgetStreak, expectedUnsealedStreaks.withinBudgetStreak, 'Optimized withinBudgetStreak must match reference oracle');
+    assertEqual(gotStreaks.trackingStartDate, expectedUnsealedStreaks.trackingStartDate);
+    assertEqual(gotStreaks.lastCompletedDate, expectedUnsealedStreaks.lastCompletedDate);
+
+    // Mixed partial snapshots with holes + sealed snapshot authoritative overrides checked strictly against oracle
+    const partialSnapState = structuredClone(variant);
+    partialSnapState.dailyCapSnapshots = {
+      '2026-12-06': 100,
+      '2026-11-20': 9999999,
+      '2026-10-01': 50000,
+    };
+    const expectedPartialStreaks = computeReferenceStreaks(partialSnapState, '2026-12-08');
+    const partialGot = computeStreaks(partialSnapState, '2026-12-08');
+    assertEqual(partialGot.withinBudgetStreak, expectedPartialStreaks.withinBudgetStreak, 'Partial snapshot withinBudgetStreak must match reference oracle');
+    assertEqual(partialGot.noSpendStreak, expectedPartialStreaks.noSpendStreak, 'Partial snapshot noSpendStreak must match reference oracle');
+    assertEqual(partialGot.trackingStartDate, expectedPartialStreaks.trackingStartDate);
+    assertEqual(partialGot.lastCompletedDate, expectedPartialStreaks.lastCompletedDate);
+
+    // Authoritative sealed-override subcases on an expense day ('2026-12-05' spend = 5000):
+    // tighter sealed cap must break streak early; generous sealed cap must bridge into subsequent unsealed days
+    const partialOverrideBase = structuredClone(variant);
+    partialOverrideBase.ledger.push({
+      id: 'dec05_partial_test_exp',
+      createdAt: '2026-12-05T14:00:00.000Z',
+      effectiveDate: '2026-12-05',
+      periodKey: '2026-12-01',
+      type: 'expense',
+      bucket: 'upi',
+      category: 'chai_snacks',
+      amountPaise: 5000,
+      note: 'Partial snapshot boundary spend',
+    });
+
+    const tightOverrideState = structuredClone(partialOverrideBase);
+    tightOverrideState.dailyCapSnapshots = {
+      '2026-12-06': 50000,
+      '2026-12-05': 2000, // Tighter than 5000 spend despite higher unsealed historical cap
+      '2026-12-04': 500000,
+    };
+    const expectedTight = computeReferenceStreaks(tightOverrideState, '2026-12-08');
+    const gotTight = computeStreaks(tightOverrideState, '2026-12-08');
+    assertEqual(expectedTight.withinBudgetStreak, 2, 'Tight sealed snapshot on Dec 5 limits streak to Dec 7 + Dec 6');
+    assertEqual(gotTight.withinBudgetStreak, expectedTight.withinBudgetStreak, 'computeStreaks must respect tighter sealed cap over unsealed cap');
+    assertEqual(gotTight.noSpendStreak, expectedTight.noSpendStreak, 'noSpendStreak matches oracle under tight sealed override');
+
+    const generousOverrideState = structuredClone(partialOverrideBase);
+    generousOverrideState.dailyCapSnapshots = {
+      '2026-12-05': 9999999, // Only Dec 5 sealed generously; Dec 7, Dec 6, Dec 4.. remain unsealed
+      '2026-10-05': 75000,   // Sealed override on carried-rent bill payment date
+    };
+    const expectedGenerous = computeReferenceStreaks(generousOverrideState, '2026-12-08');
+    const gotGenerous = computeStreaks(generousOverrideState, '2026-12-08');
+    assert(expectedGenerous.withinBudgetStreak > 2, 'Generous sealed cap on Dec 5 bridges into unsealed history');
+    assertEqual(gotGenerous.withinBudgetStreak, expectedGenerous.withinBudgetStreak, 'computeStreaks must bridge mixed sealed/unsealed caps identically to oracle');
+    assertEqual(gotGenerous.noSpendStreak, expectedGenerous.noSpendStreak, 'noSpendStreak matches oracle under generous sealed override');
+  }
+
+  // Re-seal through store.restoreCompleteBackup() (exercises sealMissingPastDailyCaps with fast resolver)
+  const backupWithoutSnapshots = JSON.parse(store.exportBackup());
+  backupWithoutSnapshots.dailyCapSnapshots = {};
+  const storeRestored = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-08' });
+  await storeRestored.restoreCompleteBackup(JSON.stringify(backupWithoutSnapshots));
+  const sealedCaps = storeRestored.getState().dailyCapSnapshots;
+  for (let d = '2026-12-07'; d >= '2026-09-05'; d = addDays(d, -1)) {
+    assertEqual(sealedCaps[d], referenceHistoricalCap(unsealedState, d), `Sealed snapshot mismatch on ${d}`);
+  }
+});
+
+test('streaks performance & edge cases: multi-year unsealed history, missing period gaps, onboarding boundaries, and unsorted legacy start date', () => {
+  // Build 3-year state (~1,095 days: 2024-01-01 .. 2026-12-30, including 2024 leap year, 36 periods, ~3,600 entries, 6 fixed bills/period)
+  const periods = {};
+  const fixedExpenseInstances = {};
+  const ledger = [];
+  let cursorStart = '2024-01-01';
+  for (let p = 0; p < 36; p += 1) {
+    const startDate = cursorStart;
+    const parsedStart = parseCivilDate(startDate);
+    const nextMonth = parsedStart.month === 12 ? { year: parsedStart.year + 1, month: 1 } : { year: parsedStart.year, month: parsedStart.month + 1 };
+    const nextStart = formatCivilDate(nextMonth.year, nextMonth.month, 1);
+    const endDate = addDays(nextStart, -1);
+    const isLast = p === 35;
+
+    periods[startDate] = {
+      periodKey: startDate,
+      startDate,
+      endDate,
+      cycleStartDaySnapshot: 1,
+      status: isLast ? 'active' : 'closed',
+      rolloverApplied: !isLast,
+      rolloverSweptPaise: 0,
+      closedAt: isLast ? null : `${nextStart}T00:00:00.000Z`,
+      summary: null,
+    };
+
+    // Allowance on day 1 of each month
+    ledger.push({
+      id: `allow_${p}`,
+      createdAt: `${startDate}T08:00:00.000Z`,
+      effectiveDate: startDate,
+      periodKey: startDate,
+      type: 'allowance',
+      bucket: 'upi',
+      amountPaise: 1500000, // ₹15,000/mo -> ₹500/day
+      note: `Allowance ${p}`,
+    });
+
+    // 6 fixed bills per period (some paid, 1 skipped)
+    const periodInstances = [];
+    for (let f = 0; f < 6; f += 1) {
+      const instanceId = `fxi_${startDate}_r${f}`;
+      periodInstances.push({
+        instanceId,
+        ruleId: `r${f}`,
+        periodKey: startDate,
+        titleSnapshot: `Bill ${f}`,
+        expectedAmountPaise: 20000,
+        category: 'utilities_recharge',
+        preferredBucket: 'upi',
+        dueDay: 5 + f,
+        isSkipped: f === 5,
+        manualSettlement: null,
+        isCarriedOver: false,
+        originPeriodKey: null,
+      });
+      if (f < 5) {
+        const payDate = formatCivilDate(parsedStart.year, parsedStart.month, 5 + f);
+        ledger.push({
+          id: `fpay_${p}_${f}`,
+          createdAt: `${payDate}T09:00:00.000Z`,
+          effectiveDate: payDate,
+          periodKey: startDate,
+          type: 'fixed_expense',
+          bucket: 'upi',
+          category: 'utilities_recharge',
+          amountPaise: 20000,
+          instanceId,
+          note: `Fixed ${f}`,
+        });
+      }
+    }
+    fixedExpenseInstances[startDate] = periodInstances;
+
+    // Daily small expense every 2nd day inside budget (except last 10 completed days have zero spend)
+    for (let d = startDate; d <= endDate; d = addDays(d, 1)) {
+      if (d >= '2026-12-20') continue;
+      if (diffDays(startDate, d) % 2 === 0) {
+        ledger.push({
+          id: `exp_${d}`,
+          createdAt: `${d}T12:00:00.000Z`,
+          effectiveDate: d,
+          periodKey: startDate,
+          type: 'expense',
+          bucket: 'upi',
+          category: 'food_mess',
+          amountPaise: 15000, // ₹150 <= ~₹380+/day cap
+          note: 'Daily meal',
+        });
+      }
+    }
+
+    cursorStart = nextStart;
+  }
+
+  // Unsorted ledger check + opening balance on 2024-01-01
+  ledger.push({
+    id: 'open_bal',
+    createdAt: '2024-01-01T00:01:00.000Z',
+    effectiveDate: '2024-01-01',
+    periodKey: '2024-01-01',
+    type: 'adjustment',
+    bucket: 'upi',
+    direction: 'credit',
+    amountPaise: 500000,
+    reason: 'opening_balance',
+    note: 'Opening',
+  });
+
+  const longState = {
+    schemaVersion: SCHEMA_VERSION,
+    onboardingCompleted: true,
+    onboardingDate: '2024-01-01',
+    settings: {
+      cycleStartDay: 1,
+      monthlySavingsTargetPaise: 100000,
+      protectedReservePaise: 50000,
+      rolloverMode: 'carry_forward',
+      carryoverCapPaise: 0,
+      pendingCycleStartDay: null,
+      defaultSpendBucket: 'upi',
+    },
+    allowancePlan: { expectedMonthlyPaise: 1500000 },
+    periods,
+    fixedExpenseRules: [],
+    fixedExpenseInstances,
+    recurringRules: [],
+    recurringOccurrences: [],
+    ledger: [...ledger].reverse(), // Intentionally reversed to test unsorted ledger resilience
+    dailyCapSnapshots: {},
+    splitEntries: [],
+    savingsGoals: [],
+    quickSpendShortcuts: [],
+  };
+
+  const evalToday = '2026-12-30';
+  const t0 = performance.now();
+  const unsealedStreaks = computeStreaks(longState, evalToday);
+  const elapsedMs = performance.now() - t0;
+
+  assertEqual(unsealedStreaks.trackingStartDate, '2024-01-01');
+  assertEqual(unsealedStreaks.lastCompletedDate, '2026-12-29');
+  assertEqual(unsealedStreaks.noSpendStreak, 10, '2026-12-20..2026-12-29 have 0 spend');
+  assertEqual(unsealedStreaks.withinBudgetStreak, 1094, 'All 1,094 completed days from 2024-01-01..2026-12-29 stayed within budget across leap-year 2024');
+  assert(elapsedMs < 3000, `Expected linear-time 3-year unsealed computeStreaks (< 3000ms), got ${elapsedMs.toFixed(1)}ms`);
+
+  // Correctness across boundary dates (start, fixed due date, month-end, leap day, year-end, last spend, end)
+  const longResolver = createHistoricalDailyCapResolver(longState);
+  for (const sampleDate of [
+    '2026-12-29',
+    '2026-12-19',
+    '2025-12-31',
+    '2025-07-15',
+    '2024-03-01',
+    '2024-02-29',
+    '2024-01-31',
+    '2024-01-05',
+    '2024-01-01',
+  ]) {
+    const singleCap = computeHistoricalDailyCapForDate(longState, sampleDate);
+    assert(singleCap >= 15000, `Expected cap >= daily spend on ${sampleDate}`);
+    assertEqual(longResolver.getCapForDate(sampleDate), singleCap, `3-year resolver must equal standalone single-date calc on ${sampleDate}`);
+  }
+
+  // Sealed 3-year snapshot parity must match unsealed 3-year computeStreaks exactly
+  const sealedLongState = structuredClone(longState);
+  const sealPopulateResolver = createHistoricalDailyCapResolver(longState);
+  for (let d = '2026-12-29'; d >= '2024-01-01'; d = addDays(d, -1)) {
+    sealedLongState.dailyCapSnapshots[d] = sealPopulateResolver.getCapForDate(d);
+  }
+  const sealedLongStreaks = computeStreaks(sealedLongState, evalToday);
+  assertEqual(sealedLongStreaks.withinBudgetStreak, unsealedStreaks.withinBudgetStreak, '3-year sealed vs unsealed withinBudgetStreak must match');
+  assertEqual(sealedLongStreaks.noSpendStreak, unsealedStreaks.noSpendStreak, '3-year sealed vs unsealed noSpendStreak must match');
+  assertEqual(sealedLongStreaks.trackingStartDate, unsealedStreaks.trackingStartDate);
+  assertEqual(sealedLongStreaks.lastCompletedDate, unsealedStreaks.lastCompletedDate);
+
+  // Mid-history overshoot over 3-year unsealed span must break streak cleanly at the exact overshoot day
+  const june15Cap = computeHistoricalDailyCapForDate(longState, '2025-06-15');
+  const longBrokenState = structuredClone(longState);
+  longBrokenState.ledger.push({
+    id: 'overshoot_2025_06_15',
+    createdAt: '2025-06-15T18:00:00.000Z',
+    effectiveDate: '2025-06-15',
+    periodKey: '2025-06-01',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: june15Cap + 5000,
+    note: 'Multi-year mid-span overshoot',
+  });
+  const longBrokenStreaks = computeStreaks(longBrokenState, evalToday);
+  assertEqual(
+    longBrokenStreaks.withinBudgetStreak,
+    diffDays('2025-06-16', '2026-12-29') + 1,
+    'Multi-year unsealed streak must stop accurately on mid-span overshoot day'
+  );
+  assertEqual(longBrokenStreaks.noSpendStreak, 10);
+
+  // Missing period gap must stop both streaks right at the gap
+  const gapState = structuredClone(longState);
+  delete gapState.periods['2025-06-01'];
+  const gapStreaks = computeStreaks(gapState, evalToday);
+  const expectedDaysBeforeGap = diffDays('2025-07-01', '2026-12-29') + 1;
+  assertEqual(gapStreaks.withinBudgetStreak, expectedDaysBeforeGap, 'Missing period gap must halt withinBudgetStreak cleanly');
+  assertEqual(gapStreaks.noSpendStreak, 10, 'noSpendStreak stops at Dec 19 spend before gap');
+
+  // Legacy missing onboardingDate falls back deterministically even when ledger is unsorted
+  const legacyNoOnboarding = structuredClone(longState);
+  legacyNoOnboarding.onboardingDate = null;
+  assertEqual(resolveTrackingStartDate(legacyNoOnboarding), '2024-01-01');
+
+  // Onboarding day itself (today === trackingStartDate) yields zero completed streak days
+  const dayOneStreaks = computeStreaks(longState, '2024-01-01');
+  assertEqual(dayOneStreaks.withinBudgetStreak, 0);
+  assertEqual(dayOneStreaks.noSpendStreak, 0);
+  assertEqual(dayOneStreaks.lastCompletedDate, null);
+
+  // Overlapping period fallback safety in createPeriodLookup
+  const overlappingLookup = createPeriodLookup({
+    periods: {
+      p1: { periodKey: '2026-01-01', startDate: '2026-01-01', endDate: '2026-01-31' },
+      p2: { periodKey: '2026-01-15', startDate: '2026-01-15', endDate: '2026-02-15' },
+    },
+  });
+  assertEqual(overlappingLookup('2026-01-20').periodKey, '2026-01-01');
+  assertEqual(overlappingLookup('2026-02-10').periodKey, '2026-01-15');
+  assertEqual(overlappingLookup('2026-03-01'), null);
 });
 
 export async function runFoundationTests() {

@@ -1,5 +1,6 @@
 import {
-  computeHistoricalDailyCapForDate,
+  createHistoricalDailyCapResolver,
+  createPeriodLookup,
   resolveTrackingStartDate,
 } from '../domain/analytics.js';
 import { computeBucketBalances } from '../domain/balances.js';
@@ -33,7 +34,6 @@ import {
   advancePeriodsWithRollover,
   assertCycleStartDay,
   createInitialPeriod,
-  findPeriodForDate,
   getActivePeriod,
 } from '../domain/periods.js';
 import {
@@ -137,14 +137,17 @@ export function createStore({
     const startDate = resolveTrackingStartDate(draft);
     if (startDate && startDate < today) {
       const yesterday = addDays(today, -1);
+      const findPeriod = createPeriodLookup(draft);
+      const capResolver = createHistoricalDailyCapResolver(draft, { findPeriod });
       for (let d = yesterday; d >= startDate; d = addDays(d, -1)) {
         if (Object.prototype.hasOwnProperty.call(draft.dailyCapSnapshots, d)) {
           continue;
         }
-        if (!findPeriodForDate(draft, d)) {
+        const period = findPeriod(d);
+        if (!period) {
           break;
         }
-        const historicalCap = computeHistoricalDailyCapForDate(draft, d);
+        const historicalCap = capResolver.getCapForDate(d, period);
         if (historicalCap !== null) {
           draft.dailyCapSnapshots[d] = historicalCap;
           changed = true;
