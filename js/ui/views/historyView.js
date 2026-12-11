@@ -1,4 +1,6 @@
 import { EXPENSE_CATEGORIES } from '../../domain/constants.js';
+import { isValidCivilDate } from '../../domain/dates.js';
+import { parseINRToPaise } from '../../domain/money.js';
 import { getSortedPeriods } from '../../domain/periods.js';
 import {
   HISTORY_PAGE_SIZE,
@@ -41,7 +43,12 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
   const root = el('section', { className: 'history-layout' });
   const listMount = el('div', { className: 'history-groups' });
   const resultsCountEl = el('span', { className: 'history-results-count', 'aria-live': 'polite' });
-  const validationNoteEl = el('div', { className: 'history-filter-note', role: 'status', hidden: true });
+  const validationNoteEl = el('div', {
+    id: 'history-filter-validation',
+    className: 'history-filter-note',
+    role: 'status',
+    hidden: true,
+  });
   const clearAllBtn = el('button', {
     type: 'button',
     className: 'btn btn--xs btn--ghost history-clear-btn',
@@ -73,7 +80,9 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
 
   function syncControlInputsFromFilters() {
     for (const b of pillButtons) {
-      b.classList.toggle('filter-pill--active', b.dataset.val === filters.typeFilter);
+      const isSelected = b.dataset.val === filters.typeFilter;
+      b.classList.toggle('filter-pill--active', isSelected);
+      b.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
     }
     searchInput.value = filters.query;
     sortSelect.value = filters.sortBy;
@@ -86,6 +95,109 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     periodPresetSelect.value = findMatchingPeriodKey(filters.fromDate, filters.toDate);
   }
 
+  function parseBoundState(rawText) {
+    const trimmed = String(rawText ?? '').trim();
+    if (!trimmed) return { valid: true, paise: null };
+    try {
+      return { valid: true, paise: parseINRToPaise(trimmed, { allowZero: true }) };
+    } catch {
+      return { valid: false, paise: null };
+    }
+  }
+
+  function syncValidationAria(hasValidationMessage) {
+    const fromRaw = String(filters.fromDate ?? '').trim();
+    const toRaw = String(filters.toDate ?? '').trim();
+    const fromFormatValid = !fromRaw || isValidCivilDate(fromRaw);
+    const toFormatValid = !toRaw || isValidCivilDate(toRaw);
+    const datesInverted = Boolean(
+      fromFormatValid && toFormatValid && fromRaw && toRaw && fromRaw > toRaw
+    );
+
+    const minBound = parseBoundState(filters.minAmountText);
+    const maxBound = parseBoundState(filters.maxAmountText);
+    const amountsInverted = Boolean(
+      minBound.valid &&
+      maxBound.valid &&
+      minBound.paise !== null &&
+      maxBound.paise !== null &&
+      BigInt(minBound.paise) > BigInt(maxBound.paise)
+    );
+
+    const fromInvalid = !fromFormatValid || datesInverted;
+    const toInvalid = !toFormatValid || datesInverted;
+    const minInvalid = !minBound.valid || amountsInverted;
+    const maxInvalid = !maxBound.valid || amountsInverted;
+
+    const dateErrorActive = hasValidationMessage && (!fromFormatValid || !toFormatValid || datesInverted);
+    const amountErrorActive =
+      hasValidationMessage && !dateErrorActive && (!minBound.valid || !maxBound.valid || amountsInverted);
+
+    const inputStates = [
+      [fromDateInput, fromInvalid, dateErrorActive && fromInvalid],
+      [toDateInput, toInvalid, dateErrorActive && toInvalid],
+      [minAmountInput, minInvalid, amountErrorActive && minInvalid],
+      [maxAmountInput, maxInvalid, amountErrorActive && maxInvalid],
+    ];
+
+    for (const [inputEl, isInvalid, isDescribed] of inputStates) {
+      if (isInvalid) {
+        inputEl.setAttribute('aria-invalid', 'true');
+      } else {
+        inputEl.removeAttribute('aria-invalid');
+      }
+      if (isDescribed) {
+        inputEl.setAttribute('aria-describedby', validationNoteEl.id);
+      } else {
+        inputEl.removeAttribute('aria-describedby');
+      }
+    }
+  }
+
+  function findRowElement(container, entryId) {
+    const rows = container?.querySelectorAll('.tx-row--history') ?? [];
+    for (const row of rows) {
+      if (row.dataset.entryId === entryId) {
+        return row;
+      }
+    }
+    return null;
+  }
+
+  function restoreFocusAfterRowRemoval(containerRoot, deletedIndex) {
+    if (!containerRoot) return;
+    const rows = Array.from(containerRoot.querySelectorAll('.tx-row--history'));
+    if (rows.length > 0) {
+      const clamped = Math.max(0, Math.min(deletedIndex, rows.length - 1));
+      for (let i = clamped; i < rows.length; i += 1) {
+        const btn = rows[i].querySelector('.tx-actions button');
+        if (btn) {
+          btn.focus();
+          return;
+        }
+      }
+      for (let i = clamped - 1; i >= 0; i -= 1) {
+        const btn = rows[i].querySelector('.tx-actions button');
+        if (btn) {
+          btn.focus();
+          return;
+        }
+      }
+    }
+    const showMoreBtn = containerRoot.querySelector('.history-show-more-btn');
+    if (showMoreBtn) {
+      showMoreBtn.focus();
+      return;
+    }
+    const emptyBtn = containerRoot.querySelector('.empty-state button');
+    if (emptyBtn) {
+      emptyBtn.focus();
+      return;
+    }
+    const fallbackSearch = containerRoot.querySelector('input[type="search"]');
+    fallbackSearch?.focus();
+  }
+
   function clearAllFilters() {
     const keepExpanded = filters.advancedOpen;
     Object.assign(filters, createDefaultHistoryFilters(), { advancedOpen: keepExpanded });
@@ -94,6 +206,7 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     syncToolbarIndicators();
     onFilterChange?.({ ...filters });
     renderGroups();
+    searchInput.focus();
   }
 
   function renderTransactionRow({ entry, info, permissions, metaLabel }, showInlineDate) {
@@ -108,7 +221,11 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
             {
               type: 'button',
               className: 'btn btn--xs btn--danger',
+              'data-history-action': 'confirm-delete',
               onClick: () => {
+                const containerParent = root.parentElement;
+                const rowsBefore = Array.from(listMount.querySelectorAll('.tx-row--history'));
+                const deletedIndex = rowsBefore.findIndex((r) => r.dataset.entryId === entry.id);
                 try {
                   store.deleteEntry(entry.id);
                   confirmDeleteId = null;
@@ -116,6 +233,10 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
                   if (root.isConnected) {
                     renderGroups({ refreshState: true });
                   }
+                  const activeRoot = root.isConnected
+                    ? root
+                    : (containerParent?.querySelector('.history-layout') ?? root);
+                  restoreFocusAfterRowRemoval(activeRoot, Math.max(0, deletedIndex));
                 } catch (err) {
                   showToast(err.message || 'Unable to delete transaction.', 'danger');
                 }
@@ -128,9 +249,13 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
             {
               type: 'button',
               className: 'btn btn--xs btn--ghost',
+              'data-history-action': 'cancel',
               onClick: () => {
                 confirmDeleteId = null;
                 renderGroups();
+                const rowEl = findRowElement(listMount, entry.id);
+                const deleteBtn = rowEl?.querySelector('button[data-history-action="delete"]');
+                (deleteBtn ?? rowEl?.querySelector('.tx-actions button') ?? searchInput)?.focus();
               },
             },
             'Cancel'
@@ -144,6 +269,7 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
               {
                 type: 'button',
                 className: 'icon-btn',
+                'data-history-action': 'edit',
                 'aria-label': `Edit ${info.title}`,
                 title: 'Edit transaction',
                 onClick: () => onOpenEntryModal({ editingEntry: entry }),
@@ -159,11 +285,15 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
               {
                 type: 'button',
                 className: 'icon-btn icon-btn--danger',
+                'data-history-action': 'delete',
                 'aria-label': `Delete ${info.title}`,
                 title: 'Delete transaction',
                 onClick: () => {
                   confirmDeleteId = entry.id;
                   renderGroups();
+                  const rowEl = findRowElement(listMount, entry.id);
+                  const cancelBtn = rowEl?.querySelector('button[data-history-action="cancel"]');
+                  (cancelBtn ?? rowEl?.querySelector('button[data-history-action="confirm-delete"]'))?.focus();
                 },
               },
               createIcon('trash', 15)
@@ -211,7 +341,10 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
 
     return el(
       'div',
-      { className: 'tx-row tx-row--history' },
+      {
+        className: `tx-row tx-row--history${isConfirming && permissions.deletable ? ' tx-row--confirming' : ''}`,
+        'data-entry-id': entry.id,
+      },
       el('span', { className: `tx-icon tx-icon--${info.tone}` }, createIcon(info.icon, 16)),
       el(
         'div',
@@ -244,6 +377,7 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
       validationNoteEl.textContent = '';
       validationNoteEl.hidden = true;
     }
+    syncValidationAria(Boolean(result.validationMessage));
 
     if (result.totalLedgerCount === 0) {
       resultsCountEl.textContent = '0 transactions';
@@ -335,9 +469,38 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
               type: 'button',
               className: 'btn btn--secondary btn--sm history-show-more-btn',
               onClick: () => {
+                const prevRowCount = listMount.querySelectorAll('.tx-row--history').length;
                 filters.visibleLimit += HISTORY_PAGE_SIZE;
                 onFilterChange?.({ ...filters });
                 renderGroups();
+                const nextRows = Array.from(listMount.querySelectorAll('.tx-row--history'));
+                let focused = false;
+                for (let i = prevRowCount; i < nextRows.length; i += 1) {
+                  const actionBtn = nextRows[i].querySelector('.tx-actions button');
+                  if (actionBtn) {
+                    actionBtn.focus();
+                    focused = true;
+                    break;
+                  }
+                }
+                if (!focused) {
+                  const nextShowMore = listMount.querySelector('.history-show-more-btn');
+                  if (nextShowMore) {
+                    nextShowMore.focus();
+                  } else {
+                    for (let i = Math.min(prevRowCount - 1, nextRows.length - 1); i >= 0; i -= 1) {
+                      const actionBtn = nextRows[i].querySelector('.tx-actions button');
+                      if (actionBtn) {
+                        actionBtn.focus();
+                        focused = true;
+                        break;
+                      }
+                    }
+                    if (!focused) {
+                      searchInput.focus();
+                    }
+                  }
+                }
               },
             },
             `Show More (+${nextBatch}, ${result.remainingCount} remaining)`
@@ -363,16 +526,20 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
   const pillButtons = [];
 
   for (const [val, label] of typeTabs) {
+    const isInitialSelected = filters.typeFilter === val;
     const btn = el(
       'button',
       {
         type: 'button',
-        className: `filter-pill ${filters.typeFilter === val ? 'filter-pill--active' : ''}`,
+        className: `filter-pill ${isInitialSelected ? 'filter-pill--active' : ''}`,
+        'aria-pressed': isInitialSelected ? 'true' : 'false',
         onClick: () => {
           filters.typeFilter = val;
           resetPaginationAndConfirm();
           for (const b of pillButtons) {
-            b.classList.toggle('filter-pill--active', b.dataset.val === val);
+            const isSelected = b.dataset.val === val;
+            b.classList.toggle('filter-pill--active', isSelected);
+            b.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
           }
           onFilterChange?.({ ...filters });
           renderGroups();

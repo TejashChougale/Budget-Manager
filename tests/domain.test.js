@@ -83,6 +83,7 @@ import { migrateState } from '../js/storage/migrations.js';
 import { formatPaisePDF, generateMonthlyReportPdf } from '../js/storage/pdfReport.js';
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
 import { mountApp, registerServiceWorker } from '../js/app.js';
+import { renderHistoryView } from '../js/ui/views/historyView.js';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message || 'Assertion failed');
@@ -7613,6 +7614,484 @@ test('streaks performance & edge cases: multi-year unsealed history, missing per
   assertEqual(overlappingLookup('2026-01-20').periodKey, '2026-01-01');
   assertEqual(overlappingLookup('2026-02-10').periodKey, '2026-01-15');
   assertEqual(overlappingLookup('2026-03-01'), null);
+});
+
+test('history Phase 1 a11y: keyboard focus restoration after Delete, Cancel, Confirm Delete, Show More, and Clear All Filters', async () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-04-10',
+    locks: null,
+  });
+  store.completeOnboarding({
+    onboardingDate: '2026-04-01',
+    cycleStartDay: 1,
+    openingCashPaise: 500000,
+    openingUpiPaise: 1000000,
+    expectedMonthlyAllowancePaise: 1500000,
+    initialPeriodAllowancePaise: 1500000,
+  });
+
+  const seededIds = [];
+  for (let i = 1; i <= 115; i += 1) {
+    const entry = store.logTransaction({
+      effectiveDate: i <= 60 ? '2026-04-05' : '2026-04-03',
+      type: 'expense',
+      bucket: i % 2 === 0 ? 'cash' : 'upi',
+      category: 'food_mess',
+      amountPaise: 10000 + i * 100,
+      note: i === 1 ? 'SingleUniqueSearchTarget' : `Focus Test Item ${i}`,
+    });
+    seededIds.push(entry.id);
+  }
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('history');
+
+    // 1. Delete click moves focus to Cancel button inside the same row (never body)
+    const firstDeleteBtn = document.querySelector('.tx-row--history button[data-history-action="delete"]');
+    assert(Boolean(firstDeleteBtn), 'Expected initial Delete button');
+    const firstRowId = firstDeleteBtn.closest('.tx-row--history')?.dataset.entryId;
+    assert(Boolean(firstRowId), 'Expected data-entry-id on transaction row');
+    firstDeleteBtn.focus();
+    firstDeleteBtn.click();
+
+    assert(document.activeElement !== document.body, 'Focus must not fall back to body after clicking Delete');
+    assertEqual(document.activeElement?.dataset?.historyAction, 'cancel', 'Delete must move focus to Cancel button');
+    assertEqual(
+      document.activeElement?.closest('.tx-row--history')?.dataset.entryId,
+      firstRowId,
+      'Focused Cancel button must belong to the target row'
+    );
+
+    // 2. Cancel click restores focus back to that row's Delete button
+    document.activeElement.click();
+    assert(document.activeElement !== document.body, 'Focus must not fall back to body after clicking Cancel');
+    assertEqual(document.activeElement?.dataset?.historyAction, 'delete', 'Cancel must restore focus to Delete button');
+    assertEqual(
+      document.activeElement?.closest('.tx-row--history')?.dataset.entryId,
+      firstRowId,
+      'Restored Delete button must belong to the canceled row'
+    );
+
+    // 3. Confirm Delete inside full mountApp() subscriber rerender focuses replacement row action
+    document.activeElement.click();
+    const confirmDeleteBtn = document.querySelector(
+      `.tx-row--history[data-entry-id="${CSS.escape(firstRowId)}"] button[data-history-action="confirm-delete"]`
+    );
+    assert(Boolean(confirmDeleteBtn), 'Expected Confirm Delete button after clicking Delete');
+    confirmDeleteBtn.focus();
+    confirmDeleteBtn.click();
+    assert(document.activeElement !== document.body, 'Focus must not fall back to body after Confirm Delete');
+    const survivingRow = document.activeElement?.closest('.tx-row--history');
+    assert(Boolean(survivingRow), 'Focus after deleting top row must move to a surviving row action button');
+    assert(survivingRow.dataset.entryId !== firstRowId, 'Focused row must not be the deleted entry');
+
+    // 4. Show More focuses first newly revealed row action button (when more pages remain and on final page)
+    const totalRemaining = store.getState().ledger.length;
+    const showMoreFirst = document.querySelector('.history-show-more-btn');
+    assert(Boolean(showMoreFirst), `Expected Show More button at ${totalRemaining} items`);
+    const initialRenderedCount = document.querySelectorAll('.tx-row--history').length;
+    showMoreFirst.focus();
+    showMoreFirst.click();
+    assert(document.activeElement !== document.body, 'Focus must not fall back to body after first Show More');
+    const allRowsAfterPage1 = Array.from(document.querySelectorAll('.tx-row--history'));
+    assertEqual(allRowsAfterPage1.length, 100, 'Expected 100 rows after first Show More');
+    assertEqual(
+      document.activeElement?.closest('.tx-row--history'),
+      allRowsAfterPage1[initialRenderedCount],
+      'First Show More must move focus to row #51 action button'
+    );
+
+    const showMoreFinal = document.querySelector('.history-show-more-btn');
+    assert(Boolean(showMoreFinal), `Expected second Show More button with ${totalRemaining - 100} remaining`);
+    showMoreFinal.focus();
+    showMoreFinal.click();
+    assert(document.activeElement !== document.body, 'Focus must not fall back to body when last Show More disappears');
+    const allRowsAfterPage2 = Array.from(document.querySelectorAll('.tx-row--history'));
+    assertEqual(allRowsAfterPage2.length, totalRemaining, `Expected all ${totalRemaining} remaining rows rendered`);
+    assertEqual(
+      document.activeElement?.closest('.tx-row--history'),
+      allRowsAfterPage2[100],
+      'Final Show More must move focus to row #101 action button'
+    );
+
+    // 5. Toolbar Clear All Filters (becomes hidden) moves focus to search input
+    const expensesPill = Array.from(document.querySelectorAll('.history-layout .filter-pill')).find(
+      (b) => b.dataset.val === 'expense'
+    );
+    expensesPill.click();
+    const toolbarClearBtn = document.querySelector('.history-clear-btn');
+    assert(Boolean(toolbarClearBtn) && !toolbarClearBtn.hidden, 'Toolbar Clear All Filters should be visible');
+    toolbarClearBtn.focus();
+    toolbarClearBtn.click();
+    assert(toolbarClearBtn.hidden, 'Toolbar Clear All Filters should hide after clearing');
+    assert(document.activeElement !== document.body, 'Focus must not fall back to body when toolbar Clear All hides');
+    assertEqual(document.activeElement?.type, 'search', 'Toolbar Clear All Filters must focus Search input');
+
+    // 6. Empty-state Clear All Filters moves focus to search input
+    const searchInput = document.querySelector('.history-layout input[type="search"]');
+    searchInput.value = '___DEFINITELY_NO_MATCH___';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const emptyClearBtn = document.querySelector('.empty-state button');
+    assert(Boolean(emptyClearBtn) && emptyClearBtn.textContent.includes('Clear All Filters'), 'Expected empty-state Clear All button');
+    emptyClearBtn.focus();
+    emptyClearBtn.click();
+    assert(document.activeElement !== document.body, 'Focus must not fall back to body after empty-state Clear All');
+    assertEqual(
+      document.activeElement,
+      document.querySelector('.history-layout input[type="search"]'),
+      'Empty-state Clear All Filters must focus Search input'
+    );
+
+    // 7. Confirm Delete on the only matching filtered row transitions focus cleanly to empty state button (not body)
+    const activeSearch = document.querySelector('.history-layout input[type="search"]');
+    activeSearch.value = 'SingleUniqueSearchTarget';
+    activeSearch.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 1, 'Expected exactly 1 matching row');
+    document.querySelector('.tx-row--history button[data-history-action="delete"]').click();
+    document.querySelector('.tx-row--history button[data-history-action="confirm-delete"]').click();
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 0, 'Expected 0 matching rows after delete');
+    assert(document.activeElement !== document.body, 'Focus must not fall back to body after deleting last filtered row');
+    assertEqual(
+      document.activeElement,
+      document.querySelector('.empty-state button'),
+      'Deleting last filtered row should move focus to empty-state action button'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('history Phase 1 a11y: aria-pressed type pills and aria-invalid/aria-describedby validation attributes', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-04-10',
+    locks: null,
+  });
+  store.completeOnboarding({
+    onboardingDate: '2026-04-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 50000,
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-05',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 12000,
+    note: 'Tiffin',
+  });
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('history');
+    const getPills = () => Array.from(document.querySelectorAll('.history-layout .filter-pill'));
+
+    // Initial aria-pressed state
+    for (const pill of getPills()) {
+      assertEqual(
+        pill.getAttribute('aria-pressed'),
+        pill.dataset.val === 'all' ? 'true' : 'false',
+        `Initial aria-pressed mismatch for ${pill.dataset.val}`
+      );
+    }
+
+    // Switching pills updates aria-pressed
+    const expensePill = getPills().find((p) => p.dataset.val === 'expense');
+    expensePill.click();
+    for (const pill of getPills()) {
+      assertEqual(
+        pill.getAttribute('aria-pressed'),
+        pill.dataset.val === 'expense' ? 'true' : 'false',
+        `Updated aria-pressed mismatch for ${pill.dataset.val}`
+      );
+    }
+
+    // Validation ARIA starts clean
+    document.querySelector('.history-toggle-btn').click();
+    const fromInput = document.getElementById('history-filter-from');
+    const toInput = document.getElementById('history-filter-to');
+    const minInput = document.getElementById('history-filter-min-amount');
+    const maxInput = document.getElementById('history-filter-max-amount');
+    const validationNote = document.querySelector('.history-filter-note');
+
+    assertEqual(validationNote.id, 'history-filter-validation', 'Validation note should expose stable id');
+    for (const inp of [fromInput, toInput, minInput, maxInput]) {
+      assertEqual(inp.getAttribute('aria-invalid'), null, 'Valid input must not set aria-invalid');
+      assertEqual(inp.getAttribute('aria-describedby'), null, 'Valid input must not set aria-describedby');
+    }
+
+    // Invalid amount format sets aria-invalid + aria-describedby only on offending field
+    minInput.value = 'abc';
+    minInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(validationNote.hidden, false);
+    assertEqual(minInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(minInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(maxInput.getAttribute('aria-invalid'), null);
+    assertEqual(maxInput.getAttribute('aria-describedby'), null);
+
+    // Inverted amount range marks both amount fields
+    minInput.value = '500';
+    minInput.dispatchEvent(new Event('input', { bubbles: true }));
+    maxInput.value = '100';
+    maxInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(minInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(maxInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(minInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(maxInput.getAttribute('aria-describedby'), 'history-filter-validation');
+
+    // Inverted dates take precedence in validationNote; date fields get aria-describedby, amount fields retain aria-invalid without stale aria-describedby
+    fromInput.value = '2026-04-20';
+    fromInput.dispatchEvent(new Event('input', { bubbles: true }));
+    toInput.value = '2026-04-05';
+    toInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assert(validationNote.textContent.includes('From date cannot be later than To date'));
+    assertEqual(fromInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(toInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(fromInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(toInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(minInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(maxInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(minInput.getAttribute('aria-describedby'), null);
+    assertEqual(maxInput.getAttribute('aria-describedby'), null);
+
+    // Clear All Filters clears invalid ARIA and resets aria-pressed back to All
+    document.querySelector('.history-clear-btn').click();
+    assertEqual(validationNote.hidden, true);
+    for (const inp of [fromInput, toInput, minInput, maxInput]) {
+      assertEqual(inp.getAttribute('aria-invalid'), null, `Clear All must remove aria-invalid on ${inp.id}`);
+      assertEqual(inp.getAttribute('aria-describedby'), null, `Clear All must remove aria-describedby on ${inp.id}`);
+    }
+    for (const pill of getPills()) {
+      assertEqual(
+        pill.getAttribute('aria-pressed'),
+        pill.dataset.val === 'all' ? 'true' : 'false',
+        `Clear All must reset aria-pressed on ${pill.dataset.val}`
+      );
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test('history Phase 1 responsive: 320px/360px/375px layout has no overflow during Delete confirm, wraps results bar/actions, meets 44px mobile tap targets, and preserves desktop', async () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-04-10',
+    locks: null,
+  });
+  store.completeOnboarding({
+    onboardingDate: '2026-04-01',
+    cycleStartDay: 1,
+    openingCashPaise: 500000,
+    openingUpiPaise: 1000000,
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-05',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'groceries',
+    amountPaise: 1543250,
+    note: 'SuperLongUnbrokenTokenAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA and lengthy mobile grocery description',
+  });
+  for (let i = 1; i <= 52; i += 1) {
+    store.logTransaction({
+      effectiveDate: '2026-04-04',
+      type: 'expense',
+      bucket: 'cash',
+      category: 'food_mess',
+      amountPaise: 2500 + i * 100,
+      note: `Routine Lunch Entry #${i}`,
+    });
+  }
+
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.top = '0';
+  iframe.style.width = '320px';
+  iframe.style.height = '740px';
+  iframe.style.border = '0';
+  iframe.style.visibility = 'hidden';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en"><head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/layout.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div id="app" class="app-shell">
+        <header class="app-header">
+          <div class="app-header__inner">
+            <div class="app-header__brand">
+              <span class="brand-dot" aria-hidden="true"></span>
+              <span class="app-header__title">Budget Manager</span>
+            </div>
+            <nav id="top-nav" class="top-nav" aria-label="Primary navigation"></nav>
+          </div>
+        </header>
+        <main id="app-main" class="app-main"></main>
+        <nav id="bottom-nav" class="bottom-nav" aria-label="Mobile navigation"></nav>
+      </div>
+    </body></html>`);
+    iframeDoc.close();
+
+    // Wait for stylesheets to load and verify each stylesheet actually loaded
+    const styleLinks = Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.all(
+      styleLinks.map(
+        (link) =>
+          link.sheet
+            ? Promise.resolve()
+            : new Promise((resolve) => {
+                link.addEventListener('load', resolve, { once: true });
+                link.addEventListener('error', resolve, { once: true });
+              })
+      )
+    );
+    for (const link of styleLinks) {
+      assert(Boolean(link.sheet), `Expected stylesheet to load: ${link.getAttribute('href')}`);
+    }
+
+    const topNav = iframeDoc.getElementById('top-nav');
+    const bottomNav = iframeDoc.getElementById('bottom-nav');
+    for (const [route, label] of [
+      ['dashboard', 'Home'],
+      ['history', 'History'],
+      ['bills', 'Fixed Bills'],
+      ['settings', 'Settings'],
+    ]) {
+      const topBtn = iframeDoc.createElement('button');
+      topBtn.type = 'button';
+      topBtn.className = `nav-pill ${route === 'history' ? 'nav-pill--active' : ''}`;
+      topBtn.textContent = label;
+      topNav.appendChild(topBtn);
+
+      const bottomBtn = iframeDoc.createElement('button');
+      bottomBtn.type = 'button';
+      bottomBtn.className = `bottom-nav__item ${route === 'history' ? 'bottom-nav__item--active' : ''}`;
+      const lblSpan = iframeDoc.createElement('span');
+      lblSpan.textContent = label;
+      bottomBtn.appendChild(lblSpan);
+      bottomNav.appendChild(bottomBtn);
+    }
+
+    const view = renderHistoryView(store, { onOpenEntryModal: () => {} });
+    const main = iframeDoc.getElementById('app-main');
+    main.appendChild(iframeDoc.adoptNode(view));
+
+    // Activate filter, open Advanced Filters with a visible validation message, then trigger Confirm Delete
+    const expensePill = Array.from(main.querySelectorAll('.filter-pill')).find((b) => b.dataset.val === 'expense');
+    expensePill.click();
+    main.querySelector('.history-toggle-btn').click();
+    const minAmountInput = main.querySelector('#history-filter-min-amount');
+    minAmountInput.value = 'abc';
+    minAmountInput.dispatchEvent(new Event('input', { bubbles: true }));
+    main.querySelector('.tx-row--history button[data-history-action="delete"]').click();
+
+    const validationNote = main.querySelector('.history-filter-note');
+    assert(Boolean(validationNote) && !validationNote.hidden, 'Expected visible validation note before layout check');
+
+    const iframeWin = iframe.contentWindow;
+    const waitFrame = () => new Promise((r) => iframeWin.requestAnimationFrame(() => r()));
+
+    for (const width of [320, 360, 375]) {
+      iframe.style.width = `${width}px`;
+      await waitFrame();
+      await waitFrame();
+
+      const layoutWidth = iframeDoc.documentElement.clientWidth;
+      assert(
+        iframeDoc.documentElement.scrollWidth <= layoutWidth,
+        `Viewport ${width}px must not overflow horizontally (scrollWidth=${iframeDoc.documentElement.scrollWidth}, layoutWidth=${layoutWidth})`
+      );
+
+      const headerRect = iframeDoc.querySelector('.app-header').getBoundingClientRect();
+      assert(headerRect.right <= layoutWidth + 1, `App header overflowed at ${width}px`);
+      const bottomNavRect = bottomNav.getBoundingClientRect();
+      assert(bottomNavRect.right <= layoutWidth + 1, `Bottom nav overflowed at ${width}px`);
+
+      const noteRect = validationNote.getBoundingClientRect();
+      assert(noteRect.right <= layoutWidth + 1, `Validation note overflowed at ${width}px`);
+
+      const resultsBar = main.querySelector('.history-results-bar');
+      assert(Boolean(resultsBar), 'Expected history results bar');
+      const barRect = resultsBar.getBoundingClientRect();
+      assert(barRect.right <= layoutWidth + 1, `Results bar overflowed right edge at ${width}px`);
+      assert(resultsBar.scrollWidth <= resultsBar.clientWidth + 1, `Results bar internal scrollWidth overflow at ${width}px`);
+
+      const confirmRow = main.querySelector('.tx-row--confirming');
+      assert(Boolean(confirmRow), 'Expected confirming transaction row');
+      const mainRect = confirmRow.querySelector('.tx-row__main').getBoundingClientRect();
+      const rightRect = confirmRow.querySelector('.tx-row__right').getBoundingClientRect();
+      const actionsEl = confirmRow.querySelector('.tx-actions');
+      const actionsRect = actionsEl.getBoundingClientRect();
+
+      assert(mainRect.width >= 150, `Expected readable confirming main width at ${width}px, got ${mainRect.width}`);
+      assert(actionsRect.right <= layoutWidth + 1, `Confirm Delete actions overflowed at ${width}px`);
+      assert(actionsEl.scrollWidth <= actionsEl.clientWidth + 1, `Confirm Delete .tx-actions internal overflow at ${width}px`);
+      assert(mainRect.bottom <= rightRect.top + 2, `Confirming actions should stack below main details at ${width}px`);
+
+      // All visible controls in History (buttons, inputs, selects) should fit within layoutWidth and meet 44px mobile touch targets
+      const controls = Array.from(main.querySelectorAll('.history-layout button')).filter(
+        (b) => !b.hidden && b.offsetParent !== null
+      );
+      for (const ctrl of controls) {
+        const rect = ctrl.getBoundingClientRect();
+        assert(
+          rect.height >= 44 && rect.width >= 44,
+          `Mobile button "${ctrl.textContent.trim() || ctrl.getAttribute('aria-label')}" at ${width}px below 44px: ${rect.width}x${rect.height}`
+        );
+        assert(
+          rect.right <= layoutWidth + 1,
+          `Mobile button "${ctrl.textContent.trim() || ctrl.getAttribute('aria-label')}" overflowed at ${width}px`
+        );
+      }
+      const fieldControls = Array.from(main.querySelectorAll('.history-layout input, .history-layout select')).filter(
+        (el) => !el.hidden && el.offsetParent !== null
+      );
+      for (const field of fieldControls) {
+        const rect = field.getBoundingClientRect();
+        assert(rect.height >= 44, `Mobile field "${field.id || field.type}" below 44px height: ${rect.height}`);
+        assert(rect.right <= layoutWidth + 1, `Mobile field "${field.id || field.type}" overflowed at ${width}px`);
+      }
+    }
+
+    // Desktop >= 768px preserves compact horizontal row layout, desktop nav chrome, & compact desktop button height
+    iframe.style.width = '1280px';
+    await waitFrame();
+    await waitFrame();
+    const desktopLayoutWidth = iframeDoc.documentElement.clientWidth;
+    assert(
+      iframeDoc.documentElement.scrollWidth <= desktopLayoutWidth,
+      `Desktop 1280px must not overflow (scrollWidth=${iframeDoc.documentElement.scrollWidth}, layoutWidth=${desktopLayoutWidth})`
+    );
+    assertEqual(iframeWin.getComputedStyle(topNav).display, 'flex', 'Desktop top nav should display flex');
+    assertEqual(iframeWin.getComputedStyle(bottomNav).display, 'none', 'Desktop bottom nav should remain hidden');
+    const desktopRow = main.querySelector('.tx-row--confirming');
+    const dMainRect = desktopRow.querySelector('.tx-row__main').getBoundingClientRect();
+    const dRightRect = desktopRow.querySelector('.tx-row__right').getBoundingClientRect();
+    assert(dMainRect.right <= dRightRect.left + 2, 'Desktop confirming row should stay side-by-side');
+    const desktopNormalRow = main.querySelector('.tx-row--history:not(.tx-row--confirming)');
+    const desktopIconRect = desktopNormalRow.querySelector('.icon-btn').getBoundingClientRect();
+    assert(desktopIconRect.height < 44, `Desktop .icon-btn should preserve compact sizing (<44px), got ${desktopIconRect.height}`);
+  } finally {
+    iframe.remove();
+  }
 });
 
 export async function runFoundationTests() {
