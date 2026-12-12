@@ -7846,20 +7846,21 @@ test('history Phase 1 a11y: aria-pressed type pills and aria-invalid/aria-descri
     assertEqual(minInput.getAttribute('aria-describedby'), 'history-filter-validation');
     assertEqual(maxInput.getAttribute('aria-describedby'), 'history-filter-validation');
 
-    // Inverted dates take precedence in validationNote; date fields get aria-describedby, amount fields retain aria-invalid without stale aria-describedby
+    // Simultaneous inverted dates + inverted amounts report BOTH errors and attach aria-describedby to all four invalid inputs
     fromInput.value = '2026-04-20';
     fromInput.dispatchEvent(new Event('input', { bubbles: true }));
     toInput.value = '2026-04-05';
     toInput.dispatchEvent(new Event('input', { bubbles: true }));
     assert(validationNote.textContent.includes('From date cannot be later than To date'));
+    assert(validationNote.textContent.includes('Minimum amount cannot exceed maximum amount'));
     assertEqual(fromInput.getAttribute('aria-invalid'), 'true');
     assertEqual(toInput.getAttribute('aria-invalid'), 'true');
     assertEqual(fromInput.getAttribute('aria-describedby'), 'history-filter-validation');
     assertEqual(toInput.getAttribute('aria-describedby'), 'history-filter-validation');
     assertEqual(minInput.getAttribute('aria-invalid'), 'true');
     assertEqual(maxInput.getAttribute('aria-invalid'), 'true');
-    assertEqual(minInput.getAttribute('aria-describedby'), null);
-    assertEqual(maxInput.getAttribute('aria-describedby'), null);
+    assertEqual(minInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(maxInput.getAttribute('aria-describedby'), 'history-filter-validation');
 
     // Clear All Filters clears invalid ARIA and resets aria-pressed back to All
     document.querySelector('.history-clear-btn').click();
@@ -7994,12 +7995,12 @@ test('history Phase 1 responsive: 320px/360px/375px layout has no overflow durin
     const main = iframeDoc.getElementById('app-main');
     main.appendChild(iframeDoc.adoptNode(view));
 
-    // Activate filter, open Advanced Filters with a visible validation message, then trigger Confirm Delete
+    // Activate filter, open Advanced Filters with an incomplete decimal warning so rows remain rendered, then trigger Confirm Delete
     const expensePill = Array.from(main.querySelectorAll('.filter-pill')).find((b) => b.dataset.val === 'expense');
     expensePill.click();
     main.querySelector('.history-toggle-btn').click();
     const minAmountInput = main.querySelector('#history-filter-min-amount');
-    minAmountInput.value = 'abc';
+    minAmountInput.value = '1.';
     minAmountInput.dispatchEvent(new Event('input', { bubbles: true }));
     main.querySelector('.tx-row--history button[data-history-action="delete"]').click();
 
@@ -8091,6 +8092,312 @@ test('history Phase 1 responsive: 320px/360px/375px layout has no overflow durin
     assert(desktopIconRect.height < 44, `Desktop .icon-btn should preserve compact sizing (<44px), got ${desktopIconRect.height}`);
   } finally {
     iframe.remove();
+  }
+});
+
+test('history Phase 2 Stage A validation: structured multi-field issues, exact invalid fields, fail-closed bounds, incomplete decimal typing, and ARIA cleanup', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-04-20',
+    locks: null,
+  });
+  store.completeOnboarding({
+    onboardingDate: '2026-04-01',
+    cycleStartDay: 1,
+    openingCashPaise: 500000,
+    openingUpiPaise: 500000,
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-05',
+    type: 'expense',
+    bucket: 'cash',
+    category: 'chai_snacks',
+    amountPaise: 5000, // ₹50
+    note: 'Small snack',
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-12',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'groceries',
+    amountPaise: 20000, // ₹200
+    note: 'Mid grocery',
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-18',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 80000, // ₹800
+    note: 'Headphones',
+  });
+
+  const state = store.getState();
+
+  // 1. Invalid From Date independently blocks broadening & identifies From Date
+  const badFrom = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    fromDate: '2026-02-30',
+    toDate: '2026-04-20',
+  });
+  assertEqual(badFrom.totalMatchingCount, 0, 'Invalid From Date must not silently apply To Date alone');
+  assertEqual(badFrom.hasBlockingValidationError, true);
+  assertEqual(badFrom.invalidFields.join(','), 'fromDate');
+  assertEqual(badFrom.validationIssues.length, 1);
+  assertEqual(badFrom.validationIssues[0].code, 'invalid_from_date');
+  assert(badFrom.validationIssues[0].message.includes('From Date'));
+
+  // 2. Invalid To Date independently blocks broadening & identifies To Date
+  const badTo = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    fromDate: '2026-04-01',
+    toDate: '2026-99-99',
+  });
+  assertEqual(badTo.totalMatchingCount, 0, 'Invalid To Date must not silently apply From Date alone');
+  assertEqual(badTo.hasBlockingValidationError, true);
+  assertEqual(badTo.invalidFields.join(','), 'toDate');
+  assertEqual(badTo.validationIssues.length, 1);
+  assertEqual(badTo.validationIssues[0].code, 'invalid_to_date');
+  assert(badTo.validationIssues[0].message.includes('To Date'));
+
+  // 3. Invalid Min Amount (letters, negative, unsupported symbol) with valid Max Amount must NEVER broaden
+  for (const badMin of ['abc', '-50', '₹100']) {
+    const res = selectHistoryResults(state, {
+      typeFilter: 'expense',
+      minAmountText: badMin,
+      maxAmountText: '500',
+    });
+    assertEqual(res.totalMatchingCount, 0, `Invalid min "${badMin}" with valid max must return 0 matches`);
+    assertEqual(res.hasBlockingValidationError, true);
+    assertEqual(res.invalidFields.join(','), 'minAmount');
+    assertEqual(res.validationIssues[0].code, 'invalid_min_amount');
+    assert(res.validationIssues[0].message.includes('Min Amount'));
+  }
+
+  // 4. Invalid Max Amount with valid Min Amount must NEVER broaden
+  for (const badMax of ['bad', '-10', '12.345', '100,000']) {
+    const res = selectHistoryResults(state, {
+      typeFilter: 'expense',
+      minAmountText: '50',
+      maxAmountText: badMax,
+    });
+    assertEqual(res.totalMatchingCount, 0, `Invalid max "${badMax}" with valid min must return 0 matches`);
+    assertEqual(res.hasBlockingValidationError, true);
+    assertEqual(res.invalidFields.join(','), 'maxAmount');
+    assertEqual(res.validationIssues[0].code, 'invalid_max_amount');
+    assert(res.validationIssues[0].message.includes('Max Amount'));
+  }
+
+  // 5. Inverted date range and inverted amount range independently
+  const invDate = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    fromDate: '2026-04-19',
+    toDate: '2026-04-02',
+  });
+  assertEqual(invDate.hasBlockingValidationError, true);
+  assertEqual(invDate.totalMatchingCount, 0);
+  assertEqual(invDate.invalidFields.join(','), 'fromDate,toDate');
+  assertEqual(invDate.validationIssues[0].code, 'inverted_date_range');
+  assertEqual(invDate.validationIssues[0].severity, 'error');
+
+  const invAmt = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    minAmountText: '500',
+    maxAmountText: '100',
+  });
+  assertEqual(invAmt.hasBlockingValidationError, true);
+  assertEqual(invAmt.totalMatchingCount, 0);
+  assertEqual(invAmt.invalidFields.join(','), 'minAmount,maxAmount');
+  assertEqual(invAmt.validationIssues[0].code, 'inverted_amount_range');
+  assertEqual(invAmt.validationIssues[0].severity, 'error');
+  assert(invAmt.validationIssues[0].message.includes('Min Amount'));
+  assert(invAmt.validationIssues[0].message.includes('Max Amount'));
+
+  // 6. Simultaneous date + amount errors report ALL issues without masking
+  const combo = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    fromDate: '2026-02-30',
+    toDate: '2026-04-18',
+    minAmountText: '50',
+    maxAmountText: '-20',
+  });
+  assertEqual(combo.hasBlockingValidationError, true);
+  assertEqual(combo.totalMatchingCount, 0);
+  assertEqual(combo.validationIssues.length, 2);
+  assertEqual(combo.invalidFields.join(','), 'fromDate,maxAmount');
+  assert(combo.validationMessage.includes('From Date'));
+  assert(combo.validationMessage.includes('Max Amount'));
+
+  // 7. Trailing comma ("1,", "1,20,") is blocking invalid for both Min Amount and Max Amount
+  for (const commaText of ['1,', '1,20,']) {
+    const commaMin = selectHistoryResults(state, {
+      typeFilter: 'expense',
+      minAmountText: commaText,
+      maxAmountText: '500',
+    });
+    assertEqual(commaMin.hasBlockingValidationError, true, `Trailing comma min "${commaText}" must block results`);
+    assertEqual(commaMin.totalMatchingCount, 0, `Trailing comma min "${commaText}" must return 0 matches`);
+    assertEqual(commaMin.invalidFields.join(','), 'minAmount');
+    assertEqual(commaMin.validationIssues[0].code, 'invalid_min_amount');
+    assertEqual(commaMin.validationIssues[0].severity, 'error');
+    assert(commaMin.validationIssues[0].message.includes('Min Amount'));
+
+    const commaMax = selectHistoryResults(state, {
+      typeFilter: 'expense',
+      minAmountText: '50',
+      maxAmountText: commaText,
+    });
+    assertEqual(commaMax.hasBlockingValidationError, true, `Trailing comma max "${commaText}" must block results`);
+    assertEqual(commaMax.totalMatchingCount, 0, `Trailing comma max "${commaText}" must return 0 matches`);
+    assertEqual(commaMax.invalidFields.join(','), 'maxAmount');
+    assertEqual(commaMax.validationIssues[0].code, 'invalid_max_amount');
+    assertEqual(commaMax.validationIssues[0].severity, 'error');
+    assert(commaMax.validationIssues[0].message.includes('Max Amount'));
+  }
+
+  // 8. Incomplete decimal typing ("120.") is non-blocking and uses integer INR bound without broadening results
+  const incMin = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    minAmountText: '120.',
+  });
+  assertEqual(incMin.hasBlockingValidationError, false);
+  assertEqual(incMin.validationIssues.length, 1);
+  assertEqual(incMin.validationIssues[0].code, 'incomplete_min_amount');
+  assertEqual(incMin.validationIssues[0].severity, 'warning');
+  assertEqual(incMin.totalMatchingCount, 2, 'min="120." must include ₹200 & ₹800 and NEVER broaden to ₹50');
+
+  const incMax = selectHistoryResults(state, {
+    typeFilter: 'expense',
+    maxAmountText: '120.',
+  });
+  assertEqual(incMax.hasBlockingValidationError, false);
+  assertEqual(incMax.validationIssues[0].code, 'incomplete_max_amount');
+  assertEqual(incMax.totalMatchingCount, 1, 'max="120." must include ₹50 and NEVER broaden to ₹200 or ₹800');
+
+  // 9. UI wiring: synchronous updates, trailing comma blocking, simultaneous date + amount errors, ARIA attributes, and cleanup
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('history');
+    document.querySelector('.history-toggle-btn').click();
+
+    const fromInput = document.getElementById('history-filter-from');
+    const toInput = document.getElementById('history-filter-to');
+    const minInput = document.getElementById('history-filter-min-amount');
+    const maxInput = document.getElementById('history-filter-max-amount');
+    const noteEl = document.querySelector('.history-filter-note');
+
+    // Invalid min with valid max removes broadened results & marks only minInput invalid
+    minInput.value = 'abc';
+    minInput.dispatchEvent(new Event('input', { bubbles: true }));
+    maxInput.value = '500';
+    maxInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 0, 'Malformed min must show 0 rows');
+    assertEqual(noteEl.hidden, false);
+    assert(noteEl.textContent.includes('Min Amount'));
+    assertEqual(minInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(minInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(maxInput.getAttribute('aria-invalid'), null);
+    assertEqual(maxInput.getAttribute('aria-describedby'), null);
+
+    // Trailing comma in Min Amount ("1,") blocks results and marks only minInput invalid
+    minInput.value = '1,';
+    minInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 0, 'Trailing comma in Min Amount must block results');
+    assertEqual(noteEl.hidden, false);
+    assert(noteEl.textContent.includes('Min Amount'));
+    assertEqual(minInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(minInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(maxInput.getAttribute('aria-invalid'), null);
+
+    // Trailing comma in Max Amount ("1,") with valid Min Amount blocks results and marks only maxInput invalid
+    minInput.value = '50';
+    minInput.dispatchEvent(new Event('input', { bubbles: true }));
+    maxInput.value = '1,';
+    maxInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 0, 'Trailing comma in Max Amount must block results');
+    assertEqual(noteEl.hidden, false);
+    assert(noteEl.textContent.includes('Max Amount'));
+    assertEqual(maxInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(maxInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(minInput.getAttribute('aria-invalid'), null);
+    assertEqual(minInput.getAttribute('aria-describedby'), null);
+
+    // Restore max="500" -> incomplete decimal "120." narrows strictly to ₹200 without broadening to ₹50 or > ₹500
+    maxInput.value = '500';
+    maxInput.dispatchEvent(new Event('input', { bubbles: true }));
+    minInput.value = '120.';
+    minInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 1, 'Incomplete min="120." with max="500" must keep only ₹200 row');
+    assertEqual(minInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(minInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(maxInput.getAttribute('aria-invalid'), null);
+
+    // Add inverted dates alongside invalid max -> BOTH date and amount messages displayed and ALL invalid fields linked via aria-describedby
+    minInput.value = '50';
+    minInput.dispatchEvent(new Event('input', { bubbles: true }));
+    maxInput.value = '₹100';
+    maxInput.dispatchEvent(new Event('input', { bubbles: true }));
+    fromInput.value = '2026-04-19';
+    fromInput.dispatchEvent(new Event('input', { bubbles: true }));
+    toInput.value = '2026-04-02';
+    toInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+    assertEqual(noteEl.hidden, false);
+    assert(noteEl.textContent.includes('From date cannot be later than To date'));
+    assert(noteEl.textContent.includes('Max Amount'));
+    for (const badEl of [fromInput, toInput, maxInput]) {
+      assertEqual(badEl.getAttribute('aria-invalid'), 'true');
+      assertEqual(badEl.getAttribute('aria-describedby'), 'history-filter-validation');
+    }
+    assertEqual(minInput.getAttribute('aria-invalid'), null);
+    assertEqual(minInput.getAttribute('aria-describedby'), null);
+
+    // Clear invalid inputs manually restores all entries & clears ARIA attributes
+    fromInput.value = '';
+    fromInput.dispatchEvent(new Event('input', { bubbles: true }));
+    toInput.value = '';
+    toInput.dispatchEvent(new Event('input', { bubbles: true }));
+    minInput.value = '';
+    minInput.dispatchEvent(new Event('input', { bubbles: true }));
+    maxInput.value = '';
+    maxInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+    assertEqual(noteEl.hidden, true);
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 5, 'Clearing invalid inputs must restore all 5 ledger entries');
+    for (const inp of [fromInput, toInput, minInput, maxInput]) {
+      assertEqual(inp.getAttribute('aria-invalid'), null);
+      assertEqual(inp.getAttribute('aria-describedby'), null);
+    }
+
+    // Standalone invalid date via filterState + Clear All Filters clears invalid date & ARIA + restores focus to Search
+    const standalone = document.createElement('div');
+    document.body.appendChild(standalone);
+    const badDateView = renderHistoryView(store, {
+      onOpenEntryModal: () => {},
+      filterState: { fromDate: '2026-02-30', toDate: '2026-04-20', advancedOpen: true },
+    });
+    standalone.appendChild(badDateView);
+    const sFrom = standalone.querySelector('#history-filter-from');
+    const sTo = standalone.querySelector('#history-filter-to');
+    const sNote = standalone.querySelector('#history-filter-validation');
+    assertEqual(sNote.hidden, false);
+    assert(sNote.textContent.includes('From Date'));
+    assertEqual(sFrom.getAttribute('aria-invalid'), 'true');
+    assertEqual(sFrom.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(sTo.getAttribute('aria-invalid'), null);
+    assertEqual(standalone.querySelectorAll('.tx-row--history').length, 0);
+
+    standalone.querySelector('.history-clear-btn').click();
+    assertEqual(sNote.hidden, true);
+    assertEqual(sFrom.getAttribute('aria-invalid'), null);
+    assertEqual(sFrom.getAttribute('aria-describedby'), null);
+    assertEqual(standalone.querySelectorAll('.tx-row--history').length, 5);
+    assertEqual(document.activeElement, standalone.querySelector('input[type="search"]'));
+    standalone.remove();
+  } finally {
+    cleanup();
   }
 });
 

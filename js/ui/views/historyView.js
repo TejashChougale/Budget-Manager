@@ -1,6 +1,4 @@
 import { EXPENSE_CATEGORIES } from '../../domain/constants.js';
-import { isValidCivilDate } from '../../domain/dates.js';
-import { parseINRToPaise } from '../../domain/money.js';
 import { getSortedPeriods } from '../../domain/periods.js';
 import {
   HISTORY_PAGE_SIZE,
@@ -95,60 +93,29 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     periodPresetSelect.value = findMatchingPeriodKey(filters.fromDate, filters.toDate);
   }
 
-  function parseBoundState(rawText) {
-    const trimmed = String(rawText ?? '').trim();
-    if (!trimmed) return { valid: true, paise: null };
-    try {
-      return { valid: true, paise: parseINRToPaise(trimmed, { allowZero: true }) };
-    } catch {
-      return { valid: false, paise: null };
-    }
-  }
-
-  function syncValidationAria(hasValidationMessage) {
-    const fromRaw = String(filters.fromDate ?? '').trim();
-    const toRaw = String(filters.toDate ?? '').trim();
-    const fromFormatValid = !fromRaw || isValidCivilDate(fromRaw);
-    const toFormatValid = !toRaw || isValidCivilDate(toRaw);
-    const datesInverted = Boolean(
-      fromFormatValid && toFormatValid && fromRaw && toRaw && fromRaw > toRaw
-    );
-
-    const minBound = parseBoundState(filters.minAmountText);
-    const maxBound = parseBoundState(filters.maxAmountText);
-    const amountsInverted = Boolean(
-      minBound.valid &&
-      maxBound.valid &&
-      minBound.paise !== null &&
-      maxBound.paise !== null &&
-      BigInt(minBound.paise) > BigInt(maxBound.paise)
-    );
-
-    const fromInvalid = !fromFormatValid || datesInverted;
-    const toInvalid = !toFormatValid || datesInverted;
-    const minInvalid = !minBound.valid || amountsInverted;
-    const maxInvalid = !maxBound.valid || amountsInverted;
-
-    const dateErrorActive = hasValidationMessage && (!fromFormatValid || !toFormatValid || datesInverted);
-    const amountErrorActive =
-      hasValidationMessage && !dateErrorActive && (!minBound.valid || !maxBound.valid || amountsInverted);
+  function syncValidationAria(result) {
+    const invalidSet = new Set(result.invalidFields || []);
+    const hasMessages =
+      (Array.isArray(result.validationMessages) && result.validationMessages.length > 0) ||
+      Boolean(result.validationMessage);
 
     const inputStates = [
-      [fromDateInput, fromInvalid, dateErrorActive && fromInvalid],
-      [toDateInput, toInvalid, dateErrorActive && toInvalid],
-      [minAmountInput, minInvalid, amountErrorActive && minInvalid],
-      [maxAmountInput, maxInvalid, amountErrorActive && maxInvalid],
+      ['fromDate', fromDateInput],
+      ['toDate', toDateInput],
+      ['minAmount', minAmountInput],
+      ['maxAmount', maxAmountInput],
     ];
 
-    for (const [inputEl, isInvalid, isDescribed] of inputStates) {
-      if (isInvalid) {
+    for (const [fieldKey, inputEl] of inputStates) {
+      if (invalidSet.has(fieldKey)) {
         inputEl.setAttribute('aria-invalid', 'true');
+        if (hasMessages) {
+          inputEl.setAttribute('aria-describedby', validationNoteEl.id);
+        } else {
+          inputEl.removeAttribute('aria-describedby');
+        }
       } else {
         inputEl.removeAttribute('aria-invalid');
-      }
-      if (isDescribed) {
-        inputEl.setAttribute('aria-describedby', validationNoteEl.id);
-      } else {
         inputEl.removeAttribute('aria-describedby');
       }
     }
@@ -370,14 +337,25 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     const result = selectHistoryResults(state, filters, historyContext);
     const active = hasActiveHistoryFilters(filters);
 
-    if (result.validationMessage) {
-      validationNoteEl.textContent = result.validationMessage;
+    const validationMessages =
+      Array.isArray(result.validationMessages) && result.validationMessages.length > 0
+        ? result.validationMessages
+        : result.validationMessage
+          ? [result.validationMessage]
+          : [];
+    validationNoteEl.textContent = '';
+    if (validationMessages.length === 1) {
+      validationNoteEl.textContent = validationMessages[0];
+      validationNoteEl.hidden = false;
+    } else if (validationMessages.length > 1) {
+      for (const msg of validationMessages) {
+        validationNoteEl.appendChild(el('div', { className: 'history-filter-note__item' }, msg));
+      }
       validationNoteEl.hidden = false;
     } else {
-      validationNoteEl.textContent = '';
       validationNoteEl.hidden = true;
     }
-    syncValidationAria(Boolean(result.validationMessage));
+    syncValidationAria(result);
 
     if (result.totalLedgerCount === 0) {
       resultsCountEl.textContent = '0 transactions';

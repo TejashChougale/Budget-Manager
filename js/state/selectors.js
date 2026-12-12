@@ -12,7 +12,7 @@ import {
   computeLeftoverForGoalTransfer,
   computeTotalAllocatedGoalsPaise,
 } from '../domain/goals.js';
-import { addPaise, parseINRToPaise, subPaise, toSafePaiseNumber } from '../domain/money.js';
+import { addPaise, formatPaiseINR, parseINRToPaise, subPaise, toSafePaiseNumber } from '../domain/money.js';
 import { getActivePeriod, getSortedPeriods } from '../domain/periods.js';
 import {
   derivePendingRecurringOccurrences,
@@ -365,13 +365,91 @@ export function selectDashboardViewModel(state, today, { summaryPeriodKey = null
   };
 }
 
+const INCOMPLETE_TRAILING_DOT_INR_REGEX = /^(?:\d+|\d{1,2}(?:,\d{2})*,\d{3})\.$/;
+
+function classifyInvalidAmountReason(trimmed) {
+  if (trimmed.startsWith('-')) return 'negative';
+  if (/[^\d.,]/.test(trimmed)) return 'unsupported_chars';
+  if (trimmed.includes('.') && /\.\d{3,}$/.test(trimmed)) return 'too_many_decimals';
+  return 'malformed';
+}
+
+function buildAmountValidationIssue(fieldKey, fieldLabel, bound) {
+  if (bound.status === 'incomplete') {
+    const tentativeHint = `using ${fieldKey === 'minAmount' ? 'minimum' : 'maximum'} ${formatPaiseINR(bound.paise, { showPaise: false })} until decimals are finished`;
+    return {
+      code: fieldKey === 'minAmount' ? 'incomplete_min_amount' : 'incomplete_max_amount',
+      severity: 'warning',
+      fields: [fieldKey],
+      message: `${fieldLabel} is incomplete (e.g. 120 or 120.50); ${tentativeHint}.`,
+    };
+  }
+
+  let message;
+  switch (bound.reason) {
+    case 'negative':
+      message = `${fieldLabel} cannot be negative. Enter 0 or a positive INR amount (e.g. 120 or 1,200.50).`;
+      break;
+    case 'unsupported_chars':
+      message = `${fieldLabel} contains unsupported characters. Enter digits in INR only (e.g. 120 or 1,200.50).`;
+      break;
+    case 'too_many_decimals':
+      message = `${fieldLabel} supports at most 2 decimal places (e.g. 120.50).`;
+      break;
+    default:
+      message = `Enter a valid ${fieldLabel} in INR format (e.g. 120 or 1,200.50).`;
+      break;
+  }
+
+  return {
+    code: fieldKey === 'minAmount' ? 'invalid_min_amount' : 'invalid_max_amount',
+    severity: 'error',
+    fields: [fieldKey],
+    message,
+  };
+}
+
 function parseAmountFilterBound(rawText) {
   const trimmed = String(rawText ?? '').trim();
-  if (!trimmed) return { valid: true, paise: null };
+  if (!trimmed) {
+    return { status: 'empty', valid: true, incomplete: false, paise: null, reason: null };
+  }
   try {
-    return { valid: true, paise: parseINRToPaise(trimmed, { allowZero: true }) };
+    return {
+      status: 'valid',
+      valid: true,
+      incomplete: false,
+      paise: parseINRToPaise(trimmed, { allowZero: true }),
+      reason: null,
+    };
   } catch {
-    return { valid: false, paise: null };
+    if (INCOMPLETE_TRAILING_DOT_INR_REGEX.test(trimmed)) {
+      try {
+        const basePaise = parseINRToPaise(trimmed.slice(0, -1), { allowZero: true });
+        return {
+          status: 'incomplete',
+          valid: false,
+          incomplete: true,
+          paise: basePaise,
+          reason: 'trailing_dot',
+        };
+      } catch {
+        return {
+          status: 'invalid',
+          valid: false,
+          incomplete: false,
+          paise: null,
+          reason: 'malformed',
+        };
+      }
+    }
+    return {
+      status: 'invalid',
+      valid: false,
+      incomplete: false,
+      paise: null,
+      reason: classifyInvalidAmountReason(trimmed),
+    };
   }
 }
 
@@ -503,20 +581,55 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
   const fromValid = !fromDateRaw || isValidCivilDate(fromDateRaw);
   const toValid = !toDateRaw || isValidCivilDate(toDateRaw);
 
-  let validationMessage = null;
-  if (!fromValid || !toValid) {
-    validationMessage = 'Enter valid dates (YYYY-MM-DD) for date range filtering.';
-  } else if (fromDateRaw && toDateRaw && fromDateRaw > toDateRaw) {
-    validationMessage = 'From date cannot be later than To date.';
-  } else if (!minBound.valid || !maxBound.valid) {
-    validationMessage = 'Enter a valid INR amount (e.g. 120 or 1,200.50). Ignored incomplete amount.';
-  } else if (
+  const validationIssues = [];
+  if (!fromValid) {
+    validationIssues.push({
+      code: 'invalid_from_date',
+      severity: 'error',
+      fields: ['fromDate'],
+      message: 'From Date must be a valid calendar date (YYYY-MM-DD).',
+    });
+  }
+  if (!toValid) {
+    validationIssues.push({
+      code: 'invalid_to_date',
+      severity: 'error',
+      fields: ['toDate'],
+      message: 'To Date must be a valid calendar date (YYYY-MM-DD).',
+    });
+  }
+  if (fromValid && toValid && fromDateRaw && toDateRaw && fromDateRaw > toDateRaw) {
+    validationIssues.push({
+      code: 'inverted_date_range',
+      severity: 'error',
+      fields: ['fromDate', 'toDate'],
+      message: 'From date cannot be later than To date.',
+    });
+  }
+
+  if (minBound.status === 'invalid' || minBound.status === 'incomplete') {
+    validationIssues.push(buildAmountValidationIssue('minAmount', 'Min Amount', minBound));
+  }
+  if (maxBound.status === 'invalid' || maxBound.status === 'incomplete') {
+    validationIssues.push(buildAmountValidationIssue('maxAmount', 'Max Amount', maxBound));
+  }
+  if (
     minBound.paise !== null &&
     maxBound.paise !== null &&
     BigInt(minBound.paise) > BigInt(maxBound.paise)
   ) {
-    validationMessage = 'Minimum amount cannot exceed maximum amount.';
+    validationIssues.push({
+      code: 'inverted_amount_range',
+      severity: 'error',
+      fields: ['minAmount', 'maxAmount'],
+      message: 'Minimum amount cannot exceed maximum amount (Min Amount vs Max Amount).',
+    });
   }
+
+  const validationMessages = validationIssues.map((issue) => issue.message);
+  const invalidFields = Array.from(new Set(validationIssues.flatMap((issue) => issue.fields)));
+  const validationMessage = validationMessages.length > 0 ? validationMessages.join(' ') : null;
+  const hasBlockingValidationError = validationIssues.some((issue) => issue.severity === 'error');
 
   const ctx = preparedContext ?? prepareHistorySearchContext(state);
   const {
@@ -527,48 +640,50 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
     hayByEntryId,
   } = ctx;
 
-  const minBig = minBound.valid && minBound.paise !== null ? BigInt(minBound.paise) : null;
-  const maxBig = maxBound.valid && maxBound.paise !== null ? BigInt(maxBound.paise) : null;
+  const minBig = minBound.status !== 'invalid' && minBound.paise !== null ? BigInt(minBound.paise) : null;
+  const maxBig = maxBound.status !== 'invalid' && maxBound.paise !== null ? BigInt(maxBound.paise) : null;
 
   const matching = [];
-  for (const entry of ledger) {
-    if (typeFilter === 'income') {
-      if (entry.type !== 'allowance' && entry.type !== 'income') continue;
-    } else if (typeFilter === 'expense') {
-      if (entry.type !== 'expense' && entry.type !== 'fixed_expense') continue;
-    } else if (typeFilter === 'transfer') {
-      if (entry.type !== 'transfer') continue;
-    } else if (typeFilter === 'refund') {
-      if (entry.type !== 'refund') continue;
-    } else if (typeFilter === 'adjustment') {
-      if (entry.type !== 'adjustment') continue;
-    }
-
-    if (bucketFilter !== 'all') {
-      if (entry.type === 'transfer') {
-        if (entry.fromBucket !== bucketFilter && entry.toBucket !== bucketFilter) continue;
-      } else if (entry.bucket !== bucketFilter) {
-        continue;
+  if (!hasBlockingValidationError) {
+    for (const entry of ledger) {
+      if (typeFilter === 'income') {
+        if (entry.type !== 'allowance' && entry.type !== 'income') continue;
+      } else if (typeFilter === 'expense') {
+        if (entry.type !== 'expense' && entry.type !== 'fixed_expense') continue;
+      } else if (typeFilter === 'transfer') {
+        if (entry.type !== 'transfer') continue;
+      } else if (typeFilter === 'refund') {
+        if (entry.type !== 'refund') continue;
+      } else if (typeFilter === 'adjustment') {
+        if (entry.type !== 'adjustment') continue;
       }
+
+      if (bucketFilter !== 'all') {
+        if (entry.type === 'transfer') {
+          if (entry.fromBucket !== bucketFilter && entry.toBucket !== bucketFilter) continue;
+        } else if (entry.bucket !== bucketFilter) {
+          continue;
+        }
+      }
+
+      if (categoryFilter !== 'all') {
+        if (entry.category !== categoryFilter) continue;
+      }
+
+      if (fromValid && fromDateRaw && entry.effectiveDate < fromDateRaw) continue;
+      if (toValid && toDateRaw && entry.effectiveDate > toDateRaw) continue;
+
+      const amtBig = BigInt(entry.amountPaise);
+      if (minBig !== null && amtBig < minBig) continue;
+      if (maxBig !== null && amtBig > maxBig) continue;
+
+      if (q.length > 0) {
+        const hay = hayByEntryId.get(entry.id) || '';
+        if (!hay.includes(q)) continue;
+      }
+
+      matching.push(entry);
     }
-
-    if (categoryFilter !== 'all') {
-      if (entry.category !== categoryFilter) continue;
-    }
-
-    if (fromValid && fromDateRaw && entry.effectiveDate < fromDateRaw) continue;
-    if (toValid && toDateRaw && entry.effectiveDate > toDateRaw) continue;
-
-    const amtBig = BigInt(entry.amountPaise);
-    if (minBig !== null && amtBig < minBig) continue;
-    if (maxBig !== null && amtBig > maxBig) continue;
-
-    if (q.length > 0) {
-      const hay = hayByEntryId.get(entry.id) || '';
-      if (!hay.includes(q)) continue;
-    }
-
-    matching.push(entry);
   }
 
   matching.sort((a, b) => {
@@ -638,6 +753,10 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
     hasMore: visibleEntries.length < totalMatchingCount,
     remainingCount: totalMatchingCount - visibleEntries.length,
     validationMessage,
+    validationMessages,
+    validationIssues,
+    invalidFields,
+    hasBlockingValidationError,
   };
 }
 
