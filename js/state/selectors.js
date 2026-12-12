@@ -466,6 +466,47 @@ function compareChronoDesc(a, b) {
   return 0;
 }
 
+function normalizeSearchText(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function isSearchBoundaryChar(code) {
+  return (
+    code <= 32 ||
+    (code >= 33 && code <= 47) ||
+    (code >= 58 && code <= 64) ||
+    (code >= 91 && code <= 96) ||
+    (code >= 123 && code <= 126)
+  );
+}
+
+function hasWordStartMatch(hay, token) {
+  let fromIdx = 0;
+  while (fromIdx <= hay.length - token.length) {
+    const idx = hay.indexOf(token, fromIdx);
+    if (idx === -1) return false;
+    if (idx === 0 || isSearchBoundaryChar(hay.charCodeAt(idx - 1))) {
+      return true;
+    }
+    fromIdx = idx + 1;
+  }
+  return false;
+}
+
+function matchesHistoryQuery(hay, normalizedQuery, queryTokens) {
+  if (queryTokens.length === 0) return true;
+  if (queryTokens.length === 1) {
+    return hay.includes(queryTokens[0]);
+  }
+  if (hay.includes(normalizedQuery)) {
+    return true;
+  }
+  return queryTokens.every((token) => hasWordStartMatch(hay, token));
+}
+
 /**
  * Builds single-pass lookup tables and pre-lowercased search strings for History filtering,
  * avoiding repeated state cloning, Intl formatting, and split/bill scans while typing.
@@ -517,31 +558,27 @@ export function prepareHistorySearchContext(state) {
     const attachedFriends = friendsBySourceEntryId.get(entry.id);
     if (attachedFriends) splitFriends.push(...attachedFriends);
 
-    hayByEntryId.set(
-      entry.id,
-      [
-        entry.note || '',
-        desc.title,
-        desc.typeLabel,
-        desc.walletLabel,
-        entry.category || '',
-        CATEGORY_LABELS[entry.category] || '',
-        entry.source || '',
-        INCOME_SOURCE_LABELS[entry.source] || '',
-        entry.type || '',
-        entry.transferKind || '',
-        entry.bucket || '',
-        BUCKET_LABELS[entry.bucket] || '',
-        entry.fromBucket || '',
-        BUCKET_LABELS[entry.fromBucket] || '',
-        entry.toBucket || '',
-        BUCKET_LABELS[entry.toBucket] || '',
-        fixedTitle,
-        ...splitFriends,
-      ]
-        .join(' ')
-        .toLowerCase()
-    );
+    const rawFields = [
+      entry.note,
+      desc.title,
+      desc.typeLabel,
+      desc.walletLabel,
+      CATEGORY_LABELS[entry.category],
+      INCOME_SOURCE_LABELS[entry.source],
+      BUCKET_LABELS[entry.bucket],
+      BUCKET_LABELS[entry.fromBucket],
+      BUCKET_LABELS[entry.toBucket],
+      fixedTitle,
+      ...splitFriends,
+    ];
+    const searchFields = new Set();
+    for (const rawField of rawFields) {
+      const normalized = normalizeSearchText(rawField);
+      if (normalized) {
+        searchFields.add(normalized);
+      }
+    }
+    hayByEntryId.set(entry.id, Array.from(searchFields).join('\n'));
   }
 
   return {
@@ -569,7 +606,8 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
   const fromDateRaw = String(filters.fromDate ?? '').trim();
   const toDateRaw = String(filters.toDate ?? '').trim();
   const sortBy = filters.sortBy ?? 'newest';
-  const q = String(filters.query ?? '').trim().toLowerCase();
+  const normalizedQuery = normalizeSearchText(filters.query);
+  const queryTokens = normalizedQuery ? normalizedQuery.split(' ') : [];
   const visibleLimit =
     Number.isInteger(filters.visibleLimit) && filters.visibleLimit > 0
       ? filters.visibleLimit
@@ -677,9 +715,9 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
       if (minBig !== null && amtBig < minBig) continue;
       if (maxBig !== null && amtBig > maxBig) continue;
 
-      if (q.length > 0) {
+      if (queryTokens.length > 0) {
         const hay = hayByEntryId.get(entry.id) || '';
-        if (!hay.includes(q)) continue;
+        if (!matchesHistoryQuery(hay, normalizedQuery, queryTokens)) continue;
       }
 
       matching.push(entry);

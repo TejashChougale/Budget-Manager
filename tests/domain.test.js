@@ -68,6 +68,7 @@ import { validateStateInvariants } from '../js/domain/validation.js';
 import {
   HISTORY_PAGE_SIZE,
   countAdvancedHistoryFilters,
+  prepareHistorySearchContext,
   selectCategoryBreakdown,
   selectDashboardViewModel,
   selectHistoryGroups,
@@ -8396,6 +8397,185 @@ test('history Phase 2 Stage A validation: structured multi-field issues, exact i
     assertEqual(standalone.querySelectorAll('.tx-row--history').length, 5);
     assertEqual(document.activeElement, standalone.querySelector('input[type="search"]'));
     standalone.remove();
+  } finally {
+    cleanup();
+  }
+});
+
+test('history Phase 2 Stage B1 search correctness: enum false positives, newline boundaries, multi-word tokenization, whitespace normalization, and synchronous UI', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-04-20',
+    locks: null,
+  });
+  store.completeOnboarding({
+    onboardingDate: '2026-04-01',
+    cycleStartDay: 1,
+    openingCashPaise: 500000,
+    openingUpiPaise: 500000,
+    openingSavingsPaise: 200000,
+  });
+
+  // 1. Entries using enums containing 'enter', 'util', 'internal', '_'
+  store.logTransaction({
+    effectiveDate: '2026-04-05',
+    type: 'expense',
+    bucket: 'cash',
+    category: 'entertainment', // UI: Hangouts
+    amountPaise: 60000,
+    note: 'Movie night',
+    split: { friendName: 'Kiran Verma', owedPaise: 30000 },
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-06',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'utilities_recharge', // UI: Mobile & Wi-Fi
+    amountPaise: 29900,
+    note: 'Broadband  plan', // Repeated internal spaces
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-07',
+    type: 'transfer',
+    transferKind: 'internal', // UI: Wallet Transfer
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 50000,
+    note: 'ATM withdrawal',
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-08',
+    type: 'transfer',
+    transferKind: 'withdraw_savings', // UI: Withdrawn from Savings
+    fromBucket: 'savings',
+    toBucket: 'upi',
+    amountPaise: 100000,
+    note: 'Emergency reserve',
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-09',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'academics', // UI: Printouts & Books
+    amountPaise: 15000,
+    note: 'Lab manual',
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-10',
+    type: 'income',
+    bucket: 'cash',
+    source: 'freelance', // UI: Freelance / Gig
+    amountPaise: 120000,
+    note: 'Weekend poster',
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-11',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'entertainment', // UI: Hangouts (cross-field / single-word checks with 'Movie night' vs note)
+    amountPaise: 45000,
+    note: 'Late night concert',
+  });
+  store.logTransaction({
+    effectiveDate: '2026-04-12',
+    type: 'income',
+    bucket: 'cash',
+    source: 'gift',
+    amountPaise: 20000,
+    note: 'Tax',
+  });
+
+  const state = store.getState();
+
+  // Raw enum keys must not cause false positives
+  assertEqual(selectHistoryResults(state, { query: 'enter' }).totalMatchingCount, 0, '"enter" must not match entertainment category');
+  assertEqual(selectHistoryResults(state, { query: 'util' }).totalMatchingCount, 0, '"util" must not match utilities_recharge category');
+  assertEqual(selectHistoryResults(state, { query: 'internal' }).totalMatchingCount, 0, '"internal" must not match internal transferKind');
+  assertEqual(selectHistoryResults(state, { query: '_' }).totalMatchingCount, 0, '"_" must not match internal snake_case enums');
+
+  // If user genuinely entered an underscore in note, "_" matches that entry only
+  const underscoreTx = store.logTransaction({
+    effectiveDate: '2026-04-13',
+    type: 'expense',
+    bucket: 'cash',
+    category: 'food_mess',
+    amountPaise: 12000,
+    note: 'ref_order_99',
+  });
+  assertEqual(selectHistoryResults(store.getState(), { query: '_' }).totalMatchingCount, 1, 'User note containing "_" must still match');
+  store.deleteEntry(underscoreTx.entry.id);
+
+  // Human-readable labels still match
+  assertEqual(selectHistoryResults(state, { query: 'Hangouts' }).totalMatchingCount, 2);
+  assertEqual(selectHistoryResults(state, { query: 'Mobile & Wi-Fi' }).totalMatchingCount, 1);
+  assertEqual(selectHistoryResults(state, { query: 'Wallet Transfer' }).totalMatchingCount, 1);
+  assertEqual(selectHistoryResults(state, { query: 'Withdrawn from Savings' }).totalMatchingCount, 1);
+  assertEqual(selectHistoryResults(state, { query: 'Opening Balance' }).totalMatchingCount, 3);
+
+  // Field separation via newline without trailing/repeated blank space runs
+  const searchCtx = prepareHistorySearchContext(state);
+  const sampleHay = searchCtx.hayByEntryId.get(state.ledger.find((e) => e.note === 'Movie night').id);
+  assert(sampleHay.includes('\n'), 'Searchable fields must be joined with newline');
+  assert(!sampleHay.includes('entertainment'), 'Haystack must not contain raw enum key');
+  assert(!sampleHay.includes('\n\n'), 'Empty fields must be omitted before joining');
+
+  // Cross-field substring false positives must not match across fields
+  assertEqual(
+    selectHistoryResults(state, { query: 'pense cas' }).totalMatchingCount,
+    0,
+    '"pense cas" must not straddle across Expense and Cash'
+  );
+  assertEqual(
+    selectHistoryResults(state, { query: 'x gif' }).totalMatchingCount,
+    0,
+    '"x gif" must not straddle across note "Tax" and source "Gift"'
+  );
+  assertEqual(
+    selectHistoryResults(state, { query: 'se cas' }).totalMatchingCount,
+    0,
+    '"se cas" must not match across "Expense" and "Cash"'
+  );
+
+  // Multi-word searches, reversed order, mixed case, whitespace normalization, and special characters
+  assertEqual(selectHistoryResults(state, { query: 'cash kiran' }).totalMatchingCount, 1);
+  assertEqual(selectHistoryResults(state, { query: 'kiran cash' }).totalMatchingCount, 1, 'Reversed token order "kiran cash" must match');
+  assertEqual(selectHistoryResults(state, { query: 'CaSh   KiRaN' }).totalMatchingCount, 1, 'Mixed case + repeated whitespace must match');
+  assertEqual(selectHistoryResults(state, { query: '  kiran   verma  ' }).totalMatchingCount, 1, 'Leading/trailing + repeated spaces must match');
+
+  assertEqual(selectHistoryResults(state, { query: 'upi night' }).totalMatchingCount, 1, '"upi night" must match UPI Late night concert');
+  assertEqual(selectHistoryResults(state, { query: 'night upi' }).totalMatchingCount, 1, 'Reversed "night upi" must match');
+  assertEqual(selectHistoryResults(state, { query: '   upi    concert  ' }).totalMatchingCount, 1);
+  assertEqual(selectHistoryResults(state, { query: 'broadband plan' }).totalMatchingCount, 1, 'Collapsed repeated whitespace in note must match');
+
+  // Existing special-character searches preserved
+  assertEqual(selectHistoryResults(state, { query: 'printouts & books' }).totalMatchingCount, 1);
+  assertEqual(selectHistoryResults(state, { query: 'PrInToUtS   &   bOoKs' }).totalMatchingCount, 1);
+  assertEqual(selectHistoryResults(state, { query: 'freelance / gig' }).totalMatchingCount, 1);
+  assertEqual(selectHistoryResults(state, { query: 'FrEeLaNcE / GiG' }).totalMatchingCount, 1);
+
+  // Synchronous UI live search & Stage A validation preservation
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('history');
+    const searchInput = document.querySelector('.history-layout input[type="search"]');
+    assert(Boolean(searchInput), 'Expected History search input');
+
+    searchInput.focus();
+    searchInput.value = 'pense cas';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 0, 'Synchronous UI search must reject cross-field "pense cas"');
+    assertEqual(document.activeElement, searchInput, 'Search input must retain focus');
+
+    searchInput.value = 'enter';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 0, 'Synchronous UI search must reject raw enum "enter"');
+
+    searchInput.value = '  night   upi ';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 1, 'Synchronous UI search must match normalized reversed multi-word query');
+    assert(document.querySelector('.tx-row--history').textContent.includes('Late night concert'));
   } finally {
     cleanup();
   }
