@@ -14,7 +14,8 @@ Budget Manager is a personal finance website designed to make everyday money man
 - **Cash & UPI Wallets:** Track spending across payment methods.
 - **Quick Spend:** Add frequent expenses with one tap.
 - **Budget Management:** Manage allowances, fixed bills, and rollover.
-- **Friend Splits:** Track shared expenses and pending settlements.
+- **Recurring Transactions:** Track recurring schedules and confirm or skip due entries.
+- **Friend Splits:** Track shared expenses, repayments, and pending settlements.
 - **Savings Goals:** Set targets and monitor progress.
 - **Spending Streaks:** Track No-Spend Days and within-budget streaks.
 - **Monthly Insights:** Analyze spending categories, payment methods, and spending patterns.
@@ -26,7 +27,7 @@ Budget Manager is a personal finance website designed to make everyday money man
 
 Find and review records quickly in the **History** tab without affecting wallet balances or budget calculations:
 
-- **Instant Search:** Filter transactions case-insensitively across notes, raw and display categories, transaction titles, fixed bill names, income sources, and split friend names.
+- **Instant Search:** Filter transactions case-insensitively across notes, display categories, wallet labels, transaction titles, fixed bill names, income sources, and recurring and split metadata (including split friend names and the human-readable `Recurring` and `Split` indicators).
 - **Type & Wallet Filters:** Narrow results by transaction type (`All`, `Income`, `Expenses`, `Transfers`, `Repayments`) and payment method (`All Wallets`, `Cash`, `UPI`, `Savings`).
 - **Category & Date Filtering:** Filter by expense category, select a budget cycle date preset, or pick custom **From** and **To** dates.
 - **Amount Range Bounds:** Set optional minimum and maximum transaction amounts (`₹`) inside the expandable filter drawer.
@@ -72,6 +73,17 @@ python -m http.server 8000
 ```
 
 Visit `http://localhost:8000` in your browser.
+
+---
+
+## 🧪 Testing
+
+The repository includes a browser-based ES module test runner at `tests/test-runner.html`.
+
+To run tests locally while serving the project over HTTP (as shown above):
+
+- Visit `http://localhost:8000/tests/test-runner.html` in a browser.
+- Latest verified run: **67/67 tests passed** (0 failed).
 
 ---
 
