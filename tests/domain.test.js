@@ -8581,6 +8581,556 @@ test('history Phase 2 Stage B1 search correctness: enum false positives, newline
   }
 });
 
+test('history Phase 2 Stage B2: recurring and split display indicators, search keywords, combined rows, note deduplication, immutable history, and Stage A/B1 preservation', async () => {
+  if (typeof document === 'undefined') return;
+
+  let currentToday = '2026-04-20';
+  const locks = {
+    request: async (_name, optsOrCb, maybeCb) => {
+      const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+      return await cb({ name: RECURRING_STATE_LOCK_NAME, mode: 'exclusive' });
+    },
+  };
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => currentToday,
+    locks,
+  });
+  store.completeOnboarding({
+    onboardingDate: '2026-04-01',
+    cycleStartDay: 1,
+    openingCashPaise: 800000,
+    openingUpiPaise: 1200000,
+    openingSavingsPaise: 300000,
+  });
+
+  // 1. Recurring expense rule (title & amount will later change to prove immutability)
+  const expRule = store.addRecurringRule({
+    id: 'rec_b2_exp',
+    title: 'Broadband Fiber',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-04-05',
+    amountPaise: 79900,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+  });
+  // 2. Recurring income & allowance rules
+  const incRule = store.addRecurringRule({
+    id: 'rec_b2_inc',
+    title: 'Lab TA Stipend',
+    kind: 'income',
+    frequency: 'monthly',
+    startDate: '2026-04-06',
+    amountPaise: 250000,
+    bucket: 'upi',
+    source: 'freelance',
+  });
+  const allowRule = store.addRecurringRule({
+    id: 'rec_b2_allow',
+    title: 'Family Monthly Stipend',
+    kind: 'allowance',
+    frequency: 'monthly',
+    startDate: '2026-04-07',
+    amountPaise: 400000,
+    bucket: 'upi',
+    source: 'other',
+  });
+  // 3. Recurring expense to delete after confirming, + combined recurring & split expense
+  const deletedRule = store.addRecurringRule({
+    id: 'rec_b2_deleted',
+    title: 'Gym Club Dues',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-04-08',
+    amountPaise: 150000,
+    bucket: 'cash',
+    category: 'entertainment',
+  });
+  const coworkingRule = store.addRecurringRule({
+    id: 'rec_b2_combo',
+    title: 'Monthly Coworking',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-04-09',
+    amountPaise: 100000,
+    bucket: 'upi',
+    category: 'academics',
+  });
+  // 4. Skipped-only rule (must never surface as a posted recurring history entry)
+  const skippedRule = store.addRecurringRule({
+    id: 'rec_b2_skipped',
+    title: 'Skipped Magazine',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-04-10',
+    amountPaise: 30000,
+    bucket: 'cash',
+    category: 'other',
+  });
+
+  const recExp = await store.confirmRecurringOccurrence(expRule.id, '2026-04-05');
+  const recInc = await store.confirmRecurringOccurrence(incRule.id, '2026-04-06');
+  const recAllow = await store.confirmRecurringOccurrence(allowRule.id, '2026-04-07');
+  const recDeleted = await store.confirmRecurringOccurrence(deletedRule.id, '2026-04-08');
+  const recCombo = await store.confirmRecurringOccurrence(coworkingRule.id, '2026-04-09');
+  await store.skipRecurringOccurrence(skippedRule.id, '2026-04-10');
+
+  // Edit expRule, incRule, and delete deletedRule after posting: History must remain immutable and still show Recurring
+  store.updateRecurringRule(expRule.id, { title: 'Changed Plan Title', amountPaise: 99900 });
+  store.updateRecurringRule(incRule.id, { title: 'Changed Stipend Name', amountPaise: 300000 });
+  store.deleteRecurringRule(deletedRule.id);
+
+  // Attach SplitRecord onto the confirmed recurring expense (preserves recurringRuleId)
+  store.editEntry(recCombo.entry.id, {
+    note: 'Monthly Coworking',
+    split: { friendName: 'Asha Mehta', owedPaise: 50000 },
+  });
+
+  // 5. Ordinary split expense + two split repayments (default note & custom note)
+  const splitExp = store.logTransaction({
+    effectiveDate: '2026-04-11',
+    type: 'expense',
+    bucket: 'cash',
+    category: 'entertainment',
+    amountPaise: 60000,
+    note: 'Movie night',
+    split: { friendName: 'Kiran Verma', owedPaise: 30000 },
+  });
+  const repayDefault = store.settleSplit({
+    splitId: splitExp.split.id,
+    amountPaise: 15000,
+    bucket: 'upi',
+    effectiveDate: '2026-04-12',
+  });
+  const repayCustom = store.settleSplit({
+    splitId: splitExp.split.id,
+    amountPaise: 15000,
+    bucket: 'cash',
+    effectiveDate: '2026-04-13',
+    note: 'Cash repaid after class',
+  });
+
+  // 6. Ordinary non-recurring, non-split entries + unlinked non-split refund
+  const ordinaryExp = store.logTransaction({
+    effectiveDate: '2026-04-14',
+    type: 'expense',
+    bucket: 'cash',
+    category: 'food_mess',
+    amountPaise: 12000,
+    note: 'Canteen poha',
+  });
+  const ordinaryInc = store.logTransaction({
+    effectiveDate: '2026-04-15',
+    type: 'income',
+    bucket: 'cash',
+    source: 'gift',
+    amountPaise: 20000,
+    note: 'Birthday gift',
+  });
+  const ordinaryRefund = store.logTransaction({
+    effectiveDate: '2026-04-16',
+    type: 'refund',
+    relatedEntryId: null,
+    relatedEffectiveDate: null,
+    confirmCrossBucket: false,
+    category: 'other',
+    bucket: 'upi',
+    amountPaise: 8000,
+    note: 'Store credit refund',
+  });
+
+  const state = store.getState();
+  const findItem = (res, entryId) =>
+    res.groups.flatMap((g) => g.items).find((item) => item.entry.id === entryId);
+
+  const allRes = selectHistoryResults(state, { visibleLimit: 50 });
+
+  // Recurring expense, income, allowance, deleted-rule entry
+  for (const recurringId of [recExp.entry.id, recInc.entry.id, recAllow.entry.id, recDeleted.entry.id]) {
+    const item = findItem(allRes, recurringId);
+    assert(Boolean(item), `Expected recurring entry ${recurringId}`);
+    assertEqual(JSON.stringify(item.metaParts), JSON.stringify(['Recurring']));
+    assertEqual(item.metaLabel, 'Recurring');
+  }
+  assertEqual(findItem(allRes, recExp.entry.id).entry.note, 'Broadband Fiber', 'Recurring expense note must not follow mutable rule edits');
+  assertEqual(findItem(allRes, recExp.entry.id).entry.amountPaise, 79900, 'Recurring expense amount must not follow mutable rule edits');
+  assertEqual(findItem(allRes, recInc.entry.id).entry.note, 'Lab TA Stipend');
+  assertEqual(findItem(allRes, recInc.entry.id).entry.amountPaise, 250000);
+
+  // Split expense & split repayments metadata
+  const splitItem = findItem(allRes, splitExp.entry.id);
+  assertEqual(JSON.stringify(splitItem.metaParts), JSON.stringify(['Split: Kiran Verma']));
+  assertEqual(splitItem.metaLabel, 'Split: Kiran Verma');
+
+  const repayDefaultItem = findItem(allRes, repayDefault.id);
+  assertEqual(repayDefaultItem.info.typeLabel, 'Settle Up');
+  assertEqual(JSON.stringify(repayDefaultItem.metaParts), JSON.stringify(['Split: Kiran Verma']));
+  assertEqual(repayDefaultItem.metaLabel, 'Split: Kiran Verma');
+
+  const repayCustomItem = findItem(allRes, repayCustom.id);
+  assertEqual(repayCustomItem.info.typeLabel, 'Settle Up');
+  assertEqual(JSON.stringify(repayCustomItem.metaParts), JSON.stringify(['Split: Kiran Verma']));
+  assertEqual(repayCustomItem.metaLabel, 'Split: Kiran Verma');
+
+  // Combined recurring + split preserves BOTH indicators without overwriting
+  const comboItem = findItem(allRes, recCombo.entry.id);
+  assertEqual(comboItem.entry.recurringRuleId, coworkingRule.id, 'Edit adding split must preserve recurringRuleId');
+  assertEqual(JSON.stringify(comboItem.metaParts), JSON.stringify(['Recurring', 'Split: Asha Mehta']));
+  assertEqual(comboItem.metaLabel, 'Recurring · Split: Asha Mehta');
+
+  // Ordinary non-recurring, non-split entries & unlinked refund have no indicators
+  for (const plainId of [ordinaryExp.entry.id, ordinaryInc.entry.id, ordinaryRefund.entry.id]) {
+    const item = findItem(allRes, plainId);
+    assert(Boolean(item));
+    assertEqual(JSON.stringify(item.metaParts), JSON.stringify([]));
+    assertEqual(item.metaLabel, null);
+  }
+
+  // Fallback recurring detection via posted recurringOccurrences ledgerEntryId even if entry.recurringRuleId is absent
+  const syntheticState = structuredClone(state);
+  const targetSynth = syntheticState.ledger.find((e) => e.id === recExp.entry.id);
+  delete targetSynth.recurringRuleId;
+  const synthRes = selectHistoryResults(syntheticState, { query: 'Recurring' });
+  assert(Boolean(findItem(synthRes, recExp.entry.id)), 'Posted occurrence ledgerEntryId alone must detect Recurring');
+  assert(!findItem(synthRes, recExp.entry.id).metaParts.includes('undefined'));
+
+  // Search by "Recurring"
+  const recExpectedIds = new Set([
+    recExp.entry.id,
+    recInc.entry.id,
+    recAllow.entry.id,
+    recDeleted.entry.id,
+    recCombo.entry.id,
+  ]);
+  for (const q of ['Recurring', '  recurring  ', 'ReCuRrInG']) {
+    const res = selectHistoryResults(state, { query: q });
+    assertEqual(res.totalMatchingCount, 5, `Query "${q}" must match all 5 posted recurring transactions`);
+    const ids = new Set(res.groups.flatMap((g) => g.items.map((i) => i.entry.id)));
+    assertEqual(JSON.stringify([...ids].sort()), JSON.stringify([...recExpectedIds].sort()));
+    assert(!ids.has(ordinaryExp.entry.id));
+    assert(!ids.has(splitExp.entry.id));
+  }
+
+  // Search by "Split"
+  const splitExpectedIds = new Set([
+    splitExp.entry.id,
+    repayDefault.id,
+    repayCustom.id,
+    recCombo.entry.id,
+  ]);
+  for (const q of ['Split', '  split  ', 'SpLiT']) {
+    const res = selectHistoryResults(state, { query: q });
+    assertEqual(res.totalMatchingCount, 4, `Query "${q}" must match split expense, both repayments, and combined entry`);
+    const ids = new Set(res.groups.flatMap((g) => g.items.map((i) => i.entry.id)));
+    assertEqual(JSON.stringify([...ids].sort()), JSON.stringify([...splitExpectedIds].sort()));
+    assert(!ids.has(ordinaryRefund.entry.id), 'Unlinked non-split refund must not match Split');
+    assert(!ids.has(recExp.entry.id));
+  }
+
+  // Combined indicator searches + reversed word order + existing searches preserved
+  for (const q of ['recurring split', 'split recurring', 'asha recurring', '  split   coworking ']) {
+    const res = selectHistoryResults(state, { query: q });
+    assertEqual(res.totalMatchingCount, 1, `Query "${q}" must uniquely match combined recurring+split entry`);
+    assertEqual(findItem(res, recCombo.entry.id).entry.id, recCombo.entry.id);
+  }
+  assertEqual(selectHistoryResults(state, { query: 'Hangouts' }).totalMatchingCount, 4);
+  assertEqual(selectHistoryResults(state, { query: 'kiran verma' }).totalMatchingCount, 3);
+
+  // Stage B1 protections preserved (raw enums, rule IDs, cross-field boundaries)
+  for (const falseQ of ['enter', 'util', 'internal', '_', 'rec_b2_exp', 'pense rec', 'ring spl', 'se rec', 'sh spl']) {
+    assertEqual(
+      selectHistoryResults(state, { query: falseQ }).totalMatchingCount,
+      0,
+      `Query "${falseQ}" must remain rejected`
+    );
+  }
+  assertEqual(selectHistoryResults(state, { query: 'upi spl' }).totalMatchingCount, 2, 'Word-start multi-token "upi spl" must match UPI split entries');
+  const searchCtx = prepareHistorySearchContext(state);
+  const comboHay = searchCtx.hayByEntryId.get(recCombo.entry.id);
+  assert(comboHay.includes('\n'), 'Combined haystack must separate fields by newline');
+  assert(!comboHay.includes('\n\n'), 'Combined haystack must not contain blank newline runs');
+  assert(!comboHay.includes('rec_b2_combo'), 'Haystack must not leak internal recurringRuleId');
+
+  // Verify defensive duplicate friend-name dedup in enrichEntry if non-standard splitRecords ever repeat a friend
+  const dupFriendState = structuredClone(state);
+  dupFriendState.splitRecords.push({
+    ...dupFriendState.splitRecords.find((s) => s.sourceEntryId === splitExp.entry.id),
+    id: 'split_dup_friend_check',
+    owedPaise: 10000,
+  });
+  const dupFriendRes = selectHistoryResults(dupFriendState, { visibleLimit: 50 });
+  assertEqual(findItem(dupFriendRes, splitExp.entry.id).metaLabel, 'Split: Kiran Verma');
+
+  // UI rendering checks: dedup per part, Non-recurring preservation, duplicate friend avoidance, Stage A + B1 DOM UI
+  const dedupState = structuredClone(state);
+  const recNonRecEntry = dedupState.ledger.find((e) => e.id === recExp.entry.id);
+  recNonRecEntry.note = 'Non-recurring';
+  const dupStore = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => currentToday,
+    locks,
+  });
+  dupStore.init();
+  await dupStore.restoreCompleteBackup(JSON.stringify(dedupState));
+
+  const { app, cleanup } = mountUiTestHarness(dupStore);
+  try {
+    app.navigate('history');
+    const rowById = (id) => document.querySelector(`.tx-row--history[data-entry-id="${id}"]`);
+
+    // 1. Recurring with "Non-recurring" note STILL displays "Recurring"
+    const nonRecSub = rowById(recExp.entry.id).querySelector('.tx-row__sub').textContent;
+    assert(nonRecSub.includes('Recurring · Non-recurring'), `Expected "Recurring · Non-recurring" in "${nonRecSub}"`);
+
+    // 2. Recurring income & allowance display "Recurring"
+    assert(rowById(recInc.entry.id).querySelector('.tx-row__sub').textContent.includes('Recurring · Lab TA Stipend'));
+    assert(rowById(recAllow.entry.id).querySelector('.tx-row__sub').textContent.includes('Recurring · Family Monthly Stipend'));
+
+    // 3. Combined entry displays BOTH "Recurring" and "Split: Asha Mehta" independently
+    const comboBothSub = rowById(recCombo.entry.id).querySelector('.tx-row__sub').textContent;
+    assert(
+      comboBothSub.includes('Recurring · Split: Asha Mehta · Monthly Coworking'),
+      `Expected combined indicators in "${comboBothSub}"`
+    );
+
+    // 4. Split expense avoids duplicate friend name, and split repayments display Split + friend cleanly without duplicates
+    const splitSub = rowById(splitExp.entry.id).querySelector('.tx-row__sub').textContent;
+    assertEqual(splitSub.match(/Kiran Verma/g)?.length, 1, `Split expense must display friend once: "${splitSub}"`);
+    assertEqual(splitSub.match(/Split:/g)?.length, 1, `Split prefix must appear once: "${splitSub}"`);
+
+    const repayDefSub = rowById(repayDefault.id).querySelector('.tx-row__sub').textContent;
+    assert(repayDefSub.includes('Settle Up'), `Default repayment must preserve Settle Up in "${repayDefSub}"`);
+    assert(repayDefSub.includes('Split · Settled up · Kiran Verma'), `Default repayment must show Split once alongside friend note in "${repayDefSub}"`);
+    assertEqual(repayDefSub.match(/Kiran Verma/g)?.length, 1, `Default repayment must display friend once: "${repayDefSub}"`);
+    assertEqual(repayDefSub.match(/Split/g)?.length, 1, `Default repayment must display Split once: "${repayDefSub}"`);
+
+    const repayCustomSub = rowById(repayCustom.id).querySelector('.tx-row__sub').textContent;
+    assert(repayCustomSub.includes('Settle Up'), `Custom repayment must preserve Settle Up in "${repayCustomSub}"`);
+    assert(repayCustomSub.includes('Split: Kiran Verma · Cash repaid after class'), `Custom repayment must show Split: friend cleanly: "${repayCustomSub}"`);
+    assertEqual(repayCustomSub.match(/Kiran Verma/g)?.length, 1, `Custom repayment must display friend once: "${repayCustomSub}"`);
+    assertEqual(repayCustomSub.match(/Split/g)?.length, 1, `Custom repayment must display Split once: "${repayCustomSub}"`);
+
+    // 5. Ordinary entry & unlinked refund do not show Recurring or Split
+    const plainSub = rowById(ordinaryExp.entry.id).querySelector('.tx-row__sub').textContent;
+    assert(!plainSub.includes('Recurring') && !plainSub.includes('Split'));
+    const refundSub = rowById(ordinaryRefund.entry.id).querySelector('.tx-row__sub').textContent;
+    assert(!refundSub.includes('Recurring') && !refundSub.includes('Split'));
+
+    // 6. Synchronous UI search preserves focus and finds combined / recurring / split entries
+    const searchInput = document.querySelector('.history-layout input[type="search"]');
+    searchInput.focus();
+    searchInput.value = '  split   recurring ';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 1);
+    assertEqual(document.querySelector('.tx-row--history').dataset.entryId, recCombo.entry.id);
+    assertEqual(document.activeElement, searchInput, 'Synchronous Stage B2 UI search must keep focus');
+
+    // 7. Stage A validation & Clear All preservation with Stage B2 active
+    searchInput.value = '';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('.history-toggle-btn').click();
+    const fromInput = document.querySelector('#history-filter-from');
+    const toInput = document.querySelector('#history-filter-to');
+    const minInput = document.querySelector('#history-filter-min-amount');
+    fromInput.value = '2026-04-19';
+    fromInput.dispatchEvent(new Event('input', { bubbles: true }));
+    toInput.value = '2026-04-02';
+    toInput.dispatchEvent(new Event('input', { bubbles: true }));
+    minInput.value = 'abc';
+    minInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const noteEl = document.querySelector('#history-filter-validation');
+    assertEqual(noteEl.hidden, false);
+    assert(
+      noteEl.textContent.includes('From date cannot be later than To date') &&
+        noteEl.textContent.includes('Min Amount'),
+      `Expected simultaneous date + amount validation message, got "${noteEl.textContent}"`
+    );
+    assertEqual(fromInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(toInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(minInput.getAttribute('aria-invalid'), 'true');
+    assertEqual(fromInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(toInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(minInput.getAttribute('aria-describedby'), 'history-filter-validation');
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 0);
+
+    document.querySelector('.history-clear-btn').click();
+    assertEqual(noteEl.hidden, true);
+    assertEqual(fromInput.getAttribute('aria-invalid'), null);
+    assertEqual(toInput.getAttribute('aria-invalid'), null);
+    assertEqual(minInput.getAttribute('aria-invalid'), null);
+    assertEqual(document.activeElement, searchInput);
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 14);
+
+    // 8. Combined & repayment note deduplication edge cases
+    dupStore.editEntry(recCombo.entry.id, { note: 'Recurring Coworking' });
+    app.navigate('history');
+    const comboRecNoteSub = rowById(recCombo.entry.id).querySelector('.tx-row__sub').textContent;
+    assert(comboRecNoteSub.includes('Split: Asha Mehta'), `Expected "Split: Asha Mehta" in "${comboRecNoteSub}"`);
+    assert(comboRecNoteSub.includes('Recurring Coworking'), `Expected "Recurring Coworking" in "${comboRecNoteSub}"`);
+    assert(!comboRecNoteSub.includes('Recurring · Recurring'), `Must not duplicate "Recurring" in "${comboRecNoteSub}"`);
+
+    dupStore.editEntry(recCombo.entry.id, { note: 'Split: Asha Mehta' });
+    app.navigate('history');
+    const comboSplitNoteSub = rowById(recCombo.entry.id).querySelector('.tx-row__sub').textContent;
+    assert(comboSplitNoteSub.includes('Recurring'), `Expected Recurring when note matches split label: "${comboSplitNoteSub}"`);
+    assertEqual(comboSplitNoteSub.match(/Split: Asha Mehta/g)?.length, 1, `Must not duplicate Split label in "${comboSplitNoteSub}"`);
+
+    dupStore.editEntry(repayCustom.id, { note: 'Settled cash with Kiran Verma' });
+    app.navigate('history');
+    const repayFriendNoteSub = rowById(repayCustom.id).querySelector('.tx-row__sub').textContent;
+    assert(repayFriendNoteSub.includes('Split · Settled cash with Kiran Verma'), `Expected Split without repeating friend in "${repayFriendNoteSub}"`);
+    assertEqual(repayFriendNoteSub.match(/Kiran Verma/g)?.length, 1, `Must not duplicate friend name in "${repayFriendNoteSub}"`);
+
+    dupStore.editEntry(repayCustom.id, { note: 'Split repayment from Kiran Verma' });
+    app.navigate('history');
+    const repayBothNoteSub = rowById(repayCustom.id).querySelector('.tx-row__sub').textContent;
+    assertEqual(repayBothNoteSub.match(/Split/g)?.length, 1, `Must not duplicate Split when note contains both Split and friend: "${repayBothNoteSub}"`);
+    assertEqual(repayBothNoteSub.match(/Kiran Verma/g)?.length, 1, `Must not duplicate friend when note contains both Split and friend: "${repayBothNoteSub}"`);
+
+    // 9. Split repayment whose note contains "Split" without the friend name preserves friend & note once with zero duplicate "Split"
+    dupStore.editEntry(repayCustom.id, { note: 'Split payment received' });
+    dupStore.editEntry(recCombo.entry.id, { note: 'Split coworking share' });
+    app.navigate('history');
+    const repaySplitOnlyNoteSub = rowById(repayCustom.id).querySelector('.tx-row__sub').textContent;
+    assert(repaySplitOnlyNoteSub.includes('Settle Up'), `Repayment must preserve Settle Up in "${repaySplitOnlyNoteSub}"`);
+    assert(repaySplitOnlyNoteSub.includes('Kiran Verma · Split payment received'), `Expected friend once before preserved note in "${repaySplitOnlyNoteSub}"`);
+    assertEqual(repaySplitOnlyNoteSub.match(/Split/gi)?.length, 1, `Must not duplicate Split in "${repaySplitOnlyNoteSub}"`);
+    assertEqual(repaySplitOnlyNoteSub.match(/Kiran Verma/g)?.length, 1, `Must preserve friend once in "${repaySplitOnlyNoteSub}"`);
+
+    const comboSplitWordNoteSub = rowById(recCombo.entry.id).querySelector('.tx-row__sub').textContent;
+    assert(comboSplitWordNoteSub.includes('Recurring · Asha Mehta · Split coworking share'), `Expected Recurring and friend once with preserved note in "${comboSplitWordNoteSub}"`);
+    assertEqual(comboSplitWordNoteSub.match(/Recurring/gi)?.length, 1, `Must keep Recurring once in "${comboSplitWordNoteSub}"`);
+    assertEqual(comboSplitWordNoteSub.match(/Split/gi)?.length, 1, `Must not duplicate Split in "${comboSplitWordNoteSub}"`);
+    assertEqual(comboSplitWordNoteSub.match(/Asha Mehta/g)?.length, 1, `Must keep friend once in "${comboSplitWordNoteSub}"`);
+  } finally {
+    cleanup();
+  }
+});
+
+test('history Phase 2 Stage B2 responsive: recurring, split, and combined indicator rows fit 320px/360px/375px and 1280px without overflow', async () => {
+  if (typeof document === 'undefined') return;
+
+  const locks = {
+    request: async (_name, optsOrCb, maybeCb) => {
+      const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+      return await cb({ name: RECURRING_STATE_LOCK_NAME, mode: 'exclusive' });
+    },
+  };
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => '2026-04-20',
+    locks,
+  });
+  store.completeOnboarding({
+    onboardingDate: '2026-04-01',
+    cycleStartDay: 1,
+    openingCashPaise: 500000,
+    openingUpiPaise: 900000,
+  });
+  const comboRule = store.addRecurringRule({
+    id: 'rec_b2_resp_combo',
+    title: 'Shared Broadband SuperLongTokenSubscriptionAAAAAAAAAAAAAA',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-04-10',
+    amountPaise: 120000,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+  });
+  const confirmed = await store.confirmRecurringOccurrence(comboRule.id, '2026-04-10');
+  store.editEntry(confirmed.entry.id, {
+    note: 'Shared Broadband SuperLongTokenSubscriptionAAAAAAAAAAAAAA',
+    split: { friendName: 'Kiran Verma & Asha Mehta', owedPaise: 60000 },
+  });
+
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.top = '0';
+  iframe.style.width = '320px';
+  iframe.style.height = '740px';
+  iframe.style.border = '0';
+  iframe.style.visibility = 'hidden';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en"><head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/layout.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div id="app" class="app-shell">
+        <header class="app-header"><div class="app-header__inner"><div class="app-header__brand"><span class="app-header__title">Budget Manager</span></div><nav id="top-nav" class="top-nav"></nav></div></header>
+        <main id="app-main" class="app-main"></main>
+        <nav id="bottom-nav" class="bottom-nav"></nav>
+      </div>
+    </body></html>`);
+    iframeDoc.close();
+
+    const styleLinks = Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.all(
+      styleLinks.map((link) =>
+        link.sheet
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+              link.addEventListener('load', resolve, { once: true });
+              link.addEventListener('error', resolve, { once: true });
+            })
+      )
+    );
+    for (const link of styleLinks) {
+      assert(Boolean(link.sheet), `Expected stylesheet to load: ${link.getAttribute('href')}`);
+    }
+
+    const view = renderHistoryView(store, { onOpenEntryModal: () => {} });
+    const main = iframeDoc.getElementById('app-main');
+    main.appendChild(iframeDoc.adoptNode(view));
+    const comboRow = main.querySelector(`.tx-row--history[data-entry-id="${confirmed.entry.id}"]`);
+    assert(comboRow.querySelector('.tx-row__sub').textContent.includes('Recurring · Split: Kiran Verma & Asha Mehta'));
+    comboRow.querySelector('button[data-history-action="delete"]').click();
+
+    const iframeWin = iframe.contentWindow;
+    const waitFrame = () => new Promise((r) => iframeWin.requestAnimationFrame(() => r()));
+
+    for (const width of [320, 360, 375]) {
+      iframe.style.width = `${width}px`;
+      await waitFrame();
+      await waitFrame();
+
+      const layoutWidth = iframeDoc.documentElement.clientWidth;
+      assert(
+        iframeDoc.documentElement.scrollWidth <= layoutWidth,
+        `Stage B2 viewport ${width}px overflowed (${iframeDoc.documentElement.scrollWidth} > ${layoutWidth})`
+      );
+      const confirmRow = main.querySelector('.tx-row--confirming');
+      const subRect = confirmRow.querySelector('.tx-row__sub').getBoundingClientRect();
+      const rightRect = confirmRow.querySelector('.tx-row__right').getBoundingClientRect();
+      assert(subRect.right <= layoutWidth + 1, `Combined .tx-row__sub overflowed at ${width}px`);
+      assert(subRect.bottom <= rightRect.top + 2, `Combined confirming actions must stack cleanly below subtitle at ${width}px`);
+    }
+
+    iframe.style.width = '1280px';
+    await waitFrame();
+    await waitFrame();
+    const desktopWidth = iframeDoc.documentElement.clientWidth;
+    assert(iframeDoc.documentElement.scrollWidth <= desktopWidth, 'Stage B2 desktop 1280px must not overflow');
+    const desktopRow = main.querySelector('.tx-row--confirming');
+    assert(
+      desktopRow.querySelector('.tx-row__main').getBoundingClientRect().right <=
+        desktopRow.querySelector('.tx-row__right').getBoundingClientRect().left + 2,
+      'Desktop combined row should preserve side-by-side alignment'
+    );
+  } finally {
+    iframe.remove();
+  }
+});
+
 export async function runFoundationTests() {
   const results = [];
   let passed = 0;

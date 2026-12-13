@@ -507,6 +507,24 @@ function matchesHistoryQuery(hay, normalizedQuery, queryTokens) {
   return queryTokens.every((token) => hasWordStartMatch(hay, token));
 }
 
+function buildPostedRecurringEntryIds(state) {
+  const postedRecurringEntryIds = new Set();
+  for (const occ of state?.recurringOccurrences || []) {
+    if (
+      occ?.status === 'posted' &&
+      typeof occ.ledgerEntryId === 'string' &&
+      occ.ledgerEntryId.trim().length > 0
+    ) {
+      postedRecurringEntryIds.add(occ.ledgerEntryId);
+    }
+  }
+  return postedRecurringEntryIds;
+}
+
+function isRecurringLedgerEntry(entry, postedRecurringEntryIds) {
+  return Boolean(entry?.recurringRuleId) || postedRecurringEntryIds.has(entry?.id);
+}
+
 /**
  * Builds single-pass lookup tables and pre-lowercased search strings for History filtering,
  * avoiding repeated state cloning, Intl formatting, and split/bill scans while typing.
@@ -543,6 +561,8 @@ export function prepareHistorySearchContext(state) {
     friendsBySourceEntryId.get(split.sourceEntryId).push(split.friendName);
   }
 
+  const postedRecurringEntryIds = buildPostedRecurringEntryIds(state);
+
   const hayByEntryId = new Map();
   for (const entry of ledger) {
     const desc = describeLedgerEntry(entry, { includeAmount: false });
@@ -550,13 +570,16 @@ export function prepareHistorySearchContext(state) {
       entry.type === 'fixed_expense' && entry.instanceId
         ? fixedTitleByInstanceId.get(entry.instanceId) || ''
         : '';
+    const isRecurring = isRecurringLedgerEntry(entry, postedRecurringEntryIds);
     const splitFriends = [];
-    if (entry.type === 'refund' && entry.splitId) {
+    const isSplitRepayment = entry.type === 'refund' && Boolean(entry.splitId);
+    if (isSplitRepayment) {
       const sp = splitById.get(entry.splitId);
       if (sp?.friendName) splitFriends.push(sp.friendName);
     }
     const attachedFriends = friendsBySourceEntryId.get(entry.id);
     if (attachedFriends) splitFriends.push(...attachedFriends);
+    const isSplitEntry = isSplitRepayment || Boolean(attachedFriends?.length);
 
     const rawFields = [
       entry.note,
@@ -569,6 +592,8 @@ export function prepareHistorySearchContext(state) {
       BUCKET_LABELS[entry.fromBucket],
       BUCKET_LABELS[entry.toBucket],
       fixedTitle,
+      isRecurring ? 'Recurring' : '',
+      isSplitEntry ? 'Split' : '',
       ...splitFriends,
     ];
     const searchFields = new Set();
@@ -586,6 +611,7 @@ export function prepareHistorySearchContext(state) {
     fixedTitleByInstanceId,
     splitById,
     friendsBySourceEntryId,
+    postedRecurringEntryIds,
     hayByEntryId,
   };
 }
@@ -675,8 +701,11 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
     fixedTitleByInstanceId,
     splitById,
     friendsBySourceEntryId,
+    postedRecurringEntryIds,
     hayByEntryId,
   } = ctx;
+  const effectivePostedRecurringIds =
+    postedRecurringEntryIds ?? buildPostedRecurringEntryIds(state);
 
   const minBig = minBound.status !== 'invalid' && minBound.paise !== null ? BigInt(minBound.paise) : null;
   const maxBig = maxBound.status !== 'invalid' && maxBound.paise !== null ? BigInt(maxBound.paise) : null;
@@ -750,18 +779,38 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
       entry.type === 'fixed_expense' && entry.instanceId
         ? fixedTitleByInstanceId.get(entry.instanceId) || null
         : null;
+    const recurringLabel = isRecurringLedgerEntry(entry, effectivePostedRecurringIds)
+      ? 'Recurring'
+      : null;
     let friendLabel = null;
     if (entry.type === 'refund' && entry.splitId) {
-      friendLabel = splitById.get(entry.splitId)?.friendName || null;
+      const friendName = String(splitById.get(entry.splitId)?.friendName ?? '').trim();
+      friendLabel = friendName ? `Split: ${friendName}` : 'Split';
     } else if (friendsBySourceEntryId.has(entry.id)) {
-      friendLabel = `Split: ${friendsBySourceEntryId.get(entry.id).join(', ')}`;
+      const uniqueFriends = [];
+      const seenFriends = new Set();
+      for (const rawName of friendsBySourceEntryId.get(entry.id)) {
+        const trimmed = String(rawName ?? '').trim();
+        if (!trimmed) continue;
+        const key = trimmed.toLowerCase();
+        if (!seenFriends.has(key)) {
+          seenFriends.add(key);
+          uniqueFriends.push(trimmed);
+        }
+      }
+      friendLabel = uniqueFriends.length > 0 ? `Split: ${uniqueFriends.join(', ')}` : 'Split';
     }
-    const metaLabel = fixedTitle || friendLabel || null;
+    const metaParts = [];
+    if (recurringLabel) metaParts.push(recurringLabel);
+    if (fixedTitle) metaParts.push(fixedTitle);
+    if (friendLabel) metaParts.push(friendLabel);
+    const metaLabel = metaParts.length > 0 ? metaParts.join(' · ') : null;
     return {
       entry,
       info: describeLedgerEntry(entry, { showPaise: true }),
       permissions: getEntryPermissionsFast(entry, state, linkedRefundParents),
       metaLabel,
+      metaParts,
     };
   };
 

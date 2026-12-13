@@ -16,6 +16,76 @@ import {
 } from '../formatters.js';
 import { createIcon } from '../icons.js';
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function noteContainsBoundaryPhrase(noteStr, phrase) {
+  const trimmed = String(phrase ?? '').trim();
+  if (!trimmed) return false;
+  const pattern = new RegExp(
+    `(?:^|[\\s(\\[·,/:-])${escapeRegExp(trimmed)}(?=$|[\\s)\\]:·,/;.!?-])`,
+    'i'
+  );
+  return pattern.test(noteStr);
+}
+
+function noteContainsSplitWord(noteStr) {
+  const match = /(?:^|[\s([·,/:])Split(?=$|[\s)\]:·,/;.!?-])/i.exec(noteStr);
+  if (!match) return false;
+  const before = noteStr.slice(0, match.index).trim();
+  return !/\b(?:non|not)$/i.test(before);
+}
+
+function resolveDisplayMetaPart(part, note) {
+  const partStr = String(part ?? '').trim();
+  const noteStr = String(note ?? '').trim();
+  if (!partStr) return null;
+  if (!noteStr) return partStr;
+
+  if (partStr === 'Recurring') {
+    if (noteStr.toLowerCase() === 'recurring') return null;
+    const match = /(?:^|[\s(·,])Recurring(?=$|[\s):·,])/.exec(noteStr);
+    if (!match) return partStr;
+    const before = noteStr.slice(0, match.index).trim();
+    return /\b(?:non|not)$/i.test(before) ? partStr : null;
+  }
+
+  if (partStr === 'Split') {
+    return noteContainsSplitWord(noteStr) ? null : partStr;
+  }
+
+  if (partStr.startsWith('Split: ')) {
+    if (noteStr.toLowerCase().includes(partStr.toLowerCase())) {
+      return null;
+    }
+    const hasSplitInNote = noteContainsSplitWord(noteStr);
+    const rawFriendsStr = partStr.slice('Split: '.length).trim();
+    const rawFriends = rawFriendsStr
+      .split(',')
+      .map((f) => f.trim())
+      .filter(Boolean);
+
+    let remainingFriendsStr = '';
+    if (rawFriendsStr && !noteContainsBoundaryPhrase(noteStr, rawFriendsStr)) {
+      if (rawFriends.length > 1) {
+        remainingFriendsStr = rawFriends
+          .filter((friend) => !noteContainsBoundaryPhrase(noteStr, friend))
+          .join(', ');
+      } else {
+        remainingFriendsStr = rawFriendsStr;
+      }
+    }
+
+    if (!remainingFriendsStr) {
+      return hasSplitInNote ? null : 'Split';
+    }
+    return hasSplitInNote ? remainingFriendsStr : `Split: ${remainingFriendsStr}`;
+  }
+
+  return noteStr.toLowerCase().includes(partStr.toLowerCase()) ? null : partStr;
+}
+
 /**
  * Renders the Transaction History view with live search, advanced filters,
  * sorting, incremental pagination, date grouping, edit, and two-step delete.
@@ -176,7 +246,7 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     searchInput.focus();
   }
 
-  function renderTransactionRow({ entry, info, permissions, metaLabel }, showInlineDate) {
+  function renderTransactionRow({ entry, info, permissions, metaLabel, metaParts }, showInlineDate) {
     const isConfirming = confirmDeleteId === entry.id;
     const actionsEl = el('div', { className: 'tx-actions' });
 
@@ -299,8 +369,14 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
       subParts.push(formatCivilDateHuman(entry.effectiveDate));
     }
     subParts.push(info.typeLabel, info.walletLabel);
-    if (metaLabel && (!entry.note || !entry.note.toLowerCase().includes(metaLabel.toLowerCase()))) {
-      subParts.push(metaLabel);
+    const candidateMetaParts = Array.isArray(metaParts)
+      ? metaParts
+      : (metaLabel ? [metaLabel] : []);
+    for (const part of candidateMetaParts) {
+      const displayPart = resolveDisplayMetaPart(part, entry.note);
+      if (!displayPart) continue;
+      if (subParts.some((existing) => existing.toLowerCase() === displayPart.toLowerCase())) continue;
+      subParts.push(displayPart);
     }
     if (entry.note) {
       subParts.push(entry.note);
