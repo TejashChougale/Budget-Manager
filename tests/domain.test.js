@@ -84,6 +84,16 @@ import { migrateState } from '../js/storage/migrations.js';
 import { formatPaisePDF, generateMonthlyReportPdf } from '../js/storage/pdfReport.js';
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
 import { mountApp, registerServiceWorker } from '../js/app.js';
+import { STORAGE_KEYS } from '../js/domain/constants.js';
+import {
+  THEME_META_COLORS,
+  THEME_PREFERENCES,
+  createThemeController,
+  normalizeThemePreference,
+  readStoredThemePreference,
+  resolveEffectiveTheme,
+} from '../js/ui/theme.js';
+import { renderDashboardView } from '../js/ui/views/dashboardView.js';
 import { renderHistoryView } from '../js/ui/views/historyView.js';
 
 function assert(condition, message) {
@@ -4575,6 +4585,8 @@ function mountUiTestHarness(store) {
     <div id="toast-region" class="toast-region"></div>
   `;
   const savedBody = Array.from(document.body.childNodes);
+  const savedTheme = document.documentElement.dataset.theme;
+  const savedThemePref = document.documentElement.dataset.themePreference;
   document.body.textContent = '';
   document.body.appendChild(host);
   const app = mountApp({ store });
@@ -4582,6 +4594,17 @@ function mountUiTestHarness(store) {
     host,
     app,
     cleanup() {
+      app.destroy?.();
+      if (savedTheme === undefined) {
+        delete document.documentElement.dataset.theme;
+      } else {
+        document.documentElement.dataset.theme = savedTheme;
+      }
+      if (savedThemePref === undefined) {
+        delete document.documentElement.dataset.themePreference;
+      } else {
+        document.documentElement.dataset.themePreference = savedThemePref;
+      }
       document.body.textContent = '';
       for (const node of savedBody) document.body.appendChild(node);
     },
@@ -6092,7 +6115,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v10 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v11 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6103,6 +6126,7 @@ test('serviceWorker script: v10 install asset caching, selective activate cleanu
   const backingCaches = new Map([
     ['budget-manager-shell-v8', new Map([['./old-v8', 'v8-data']])],
     ['budget-manager-shell-v9', new Map([['./index.html', 'v9-index'], ['./js/state/store.js', 'v9-store']])],
+    ['budget-manager-shell-v10', new Map([['./index.html', 'v10-index'], ['./js/app.js', 'v10-app']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6178,13 +6202,13 @@ test('serviceWorker script: v10 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v10 (NOT v9)
+  // 1. Install caches complete shell under budget-manager-shell-v11 (NOT v10)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v10'), 'Install must open budget-manager-shell-v10 cache');
+  assert(backingCaches.has('budget-manager-shell-v11'), 'Install must open budget-manager-shell-v11 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6192,15 +6216,16 @@ test('serviceWorker script: v10 install asset caching, selective activate cleanu
     './js/app.js',
     './js/state/store.js',
     './js/domain/recurring.js',
+    './js/ui/theme.js',
     './js/ui/views/settingsView.js',
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v10 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v11 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
-  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v10 and unrelated caches untouched
+  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v11 and unrelated caches untouched
   let activatePromise = null;
   for (const fn of listeners.get('activate') || []) {
     fn({ waitUntil(p) { activatePromise = p; } });
@@ -6208,7 +6233,8 @@ test('serviceWorker script: v10 install asset caching, selective activate cleanu
   await activatePromise;
   assertEqual(backingCaches.has('budget-manager-shell-v8'), false, 'Obsolete v8 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v9'), false, 'Obsolete v9 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v10'), true, 'Active v10 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v10'), false, 'Obsolete v10 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v11'), true, 'Active v11 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6222,7 +6248,7 @@ test('serviceWorker script: v10 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v10');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v11');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -9129,6 +9155,1059 @@ test('history Phase 2 Stage B2 responsive: recurring, split, and combined indica
   } finally {
     iframe.remove();
   }
+});
+
+test('theme Phase 2: preference normalization, storage persistence, system media changes, reduced motion, and financial AppState isolation', async () => {
+  assertEqual(THEME_PREFERENCES.join(','), 'light,dark,system');
+  assertEqual(normalizeThemePreference('light'), 'light');
+  assertEqual(normalizeThemePreference('dark'), 'dark');
+  assertEqual(normalizeThemePreference('system'), 'system');
+  assertEqual(normalizeThemePreference('unexpected'), 'system');
+  assertEqual(normalizeThemePreference(null), 'system');
+
+  assertEqual(resolveEffectiveTheme('light', true), 'light');
+  assertEqual(resolveEffectiveTheme('dark', false), 'dark');
+  assertEqual(resolveEffectiveTheme('system', true), 'dark');
+  assertEqual(resolveEffectiveTheme('system', false), 'light');
+
+  const rawMap = new Map();
+  const webStorage = {
+    getItem: (key) => (rawMap.has(key) ? rawMap.get(key) : null),
+    setItem: (key, val) => {
+      rawMap.set(key, String(val));
+    },
+    removeItem: (key) => {
+      rawMap.delete(key);
+    },
+  };
+  rawMap.set(STORAGE_KEYS.THEME, 'dark');
+  assertEqual(readStoredThemePreference(webStorage), 'dark');
+  rawMap.set(STORAGE_KEYS.THEME, 'corrupt-value');
+  assertEqual(readStoredThemePreference(webStorage), 'system');
+  rawMap.set(STORAGE_KEYS.THEME, 'light');
+
+  let mediaDark = false;
+  let reducedMotion = false;
+  const mediaListeners = new Set();
+  const windowListeners = new Map();
+  const mockMedia = (query) => {
+    if (query === '(prefers-color-scheme: dark)') {
+      return {
+        get matches() {
+          return mediaDark;
+        },
+        addEventListener: (_type, fn) => mediaListeners.add(fn),
+        removeEventListener: (_type, fn) => mediaListeners.delete(fn),
+      };
+    }
+    if (query === '(prefers-reduced-motion: reduce)') {
+      return {
+        get matches() {
+          return reducedMotion;
+        },
+      };
+    }
+    return { matches: false };
+  };
+
+  const mockMeta = {
+    content: '',
+    setAttribute(name, value) {
+      if (name === 'content') this.content = value;
+    },
+  };
+  const classSet = new Set();
+  const mockRoot = {
+    dataset: {},
+    classList: {
+      add: (c) => classSet.add(c),
+      remove: (c) => classSet.delete(c),
+      contains: (c) => classSet.has(c),
+    },
+  };
+  const mockDoc = {
+    querySelector: (selector) => (selector === 'meta[name="theme-color"]' ? mockMeta : null),
+  };
+  let nextTimerId = 1;
+  const pendingTimers = new Map();
+  const mockWindow = {
+    addEventListener: (type, fn) => {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => {
+      windowListeners.get(type)?.delete(fn);
+    },
+    setTimeout: (fn) => {
+      const id = nextTimerId++;
+      pendingTimers.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => {
+      pendingTimers.delete(id);
+    },
+  };
+
+  const events = [];
+  const ctrl = createThemeController({
+    storage: webStorage,
+    rootElement: mockRoot,
+    documentObj: mockDoc,
+    windowObj: mockWindow,
+    matchMedia: mockMedia,
+  });
+  const unsub = ctrl.subscribe((snap) => events.push(snap));
+
+  try {
+    assertEqual(ctrl.getPreference(), 'light');
+    assertEqual(ctrl.getResolvedTheme(), 'light');
+    assertEqual(mockRoot.dataset.theme, 'light');
+    assertEqual(mockRoot.dataset.themePreference, 'light');
+    assertEqual(mockMeta.content, THEME_META_COLORS.light);
+    assertEqual(classSet.has('theme-transition'), false, 'Initial mount should not animate transition');
+
+    // Toggle light -> dark triggers temporary transition class when reduced motion is off
+    ctrl.toggleLightDark();
+    assertEqual(ctrl.getPreference(), 'dark');
+    assertEqual(ctrl.getResolvedTheme(), 'dark');
+    assertEqual(rawMap.get(STORAGE_KEYS.THEME), 'dark');
+    assertEqual(mockRoot.dataset.theme, 'dark');
+    assertEqual(mockMeta.content, THEME_META_COLORS.dark);
+    assertEqual(classSet.has('theme-transition'), true);
+    for (const fn of Array.from(pendingTimers.values())) fn();
+    assertEqual(classSet.has('theme-transition'), false);
+
+    // Reduced motion suppresses transition class
+    reducedMotion = true;
+    ctrl.setPreference('light');
+    assertEqual(classSet.has('theme-transition'), false, 'prefers-reduced-motion must skip theme-transition class');
+
+    // System preference reacts dynamically to prefers-color-scheme changes
+    reducedMotion = false;
+    ctrl.setPreference('system');
+    assertEqual(ctrl.getPreference(), 'system');
+    assertEqual(ctrl.getResolvedTheme(), 'light');
+    mediaDark = true;
+    for (const fn of mediaListeners) fn();
+    assertEqual(ctrl.getResolvedTheme(), 'dark');
+    assertEqual(mockRoot.dataset.theme, 'dark');
+    assertEqual(mockMeta.content, THEME_META_COLORS.dark);
+
+    // Cross-tab storage event synchronizes theme state
+    const storageListeners = windowListeners.get('storage') || new Set();
+    for (const fn of storageListeners) {
+      fn({ key: STORAGE_KEYS.THEME, newValue: 'light', storageArea: webStorage });
+    }
+    assertEqual(ctrl.getPreference(), 'light');
+    assertEqual(ctrl.getResolvedTheme(), 'light');
+    assertEqual(mockRoot.dataset.theme, 'light');
+
+    // Unrelated storage area (e.g. sessionStorage) and unrelated keys must be ignored
+    const foreignStorage = { getItem: () => 'dark' };
+    for (const fn of storageListeners) {
+      fn({ key: STORAGE_KEYS.THEME, newValue: 'dark', storageArea: foreignStorage });
+      fn({ key: 'other_key', newValue: 'dark', storageArea: webStorage });
+      fn({ key: null, newValue: null, storageArea: foreignStorage });
+    }
+    assertEqual(ctrl.getPreference(), 'light', 'Foreign storageArea and unrelated keys must not change theme');
+
+    // localStorage.clear() in another tab dispatches StorageEvent with key === null
+    ctrl.setPreference('dark');
+    assertEqual(ctrl.getPreference(), 'dark');
+    rawMap.clear();
+    for (const fn of storageListeners) {
+      fn({ key: null, newValue: null, storageArea: webStorage });
+    }
+    assertEqual(ctrl.getPreference(), 'system', 'Cross-tab localStorage.clear() (key === null) must reset to system');
+    assertEqual(ctrl.getResolvedTheme(), 'dark', 'System media dark still resolves dark after clear');
+    assertEqual(mockRoot.dataset.themePreference, 'system');
+    assert(events.length >= 4, 'Theme subscribers should receive change snapshots');
+
+    // Financial AppState, backups, and resetAllData remain completely decoupled from theme storage
+    ctrl.setPreference('dark');
+    const store = createStore({ storage: webStorage, getToday: () => '2026-12-08' });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 10000,
+      openingUpiPaise: 50000,
+      openingSavingsPaise: 0,
+      dailyBudgetTargetPaise: 0,
+    });
+    const backupJson = store.exportBackup();
+    const parsedBackup = JSON.parse(backupJson);
+    assertEqual(Object.prototype.hasOwnProperty.call(parsedBackup, 'theme'), false, 'Backup must not embed theme key');
+    assertEqual(backupJson.includes('budget_manager_theme_v1'), false, 'Backup JSON must not embed STORAGE_KEYS.THEME');
+    assertEqual(store.getState().schemaVersion, SCHEMA_VERSION);
+
+    await store.resetAllData();
+    assertEqual(store.getState().onboardingCompleted, false, 'Financial resetAllData resets AppState');
+    assertEqual(rawMap.get(STORAGE_KEYS.THEME), 'dark', 'Financial resetAllData must preserve device theme preference');
+  } finally {
+    unsub();
+    ctrl.destroy();
+    assertEqual(mediaListeners.size, 0, 'destroy() must unsubscribe media query listener');
+    assertEqual(windowListeners.get('storage')?.size || 0, 0, 'destroy() must unsubscribe storage listener');
+  }
+});
+
+test('theme Phase 2: zero-FOUC inline pre-paint boot script in index.html sets data-theme before stylesheets', async () => {
+  if (typeof fetch !== 'function' || typeof DOMParser === 'undefined') return;
+
+  const res = await fetch('../index.html');
+  assertEqual(res.ok, true, 'Fetching index.html for FOUC boot test must succeed');
+  const html = await res.text();
+  const parsed = new DOMParser().parseFromString(html, 'text/html');
+  const headChildren = Array.from(parsed.head.children);
+
+  const inlineScriptIndex = headChildren.findIndex(
+    (node) => node.tagName === 'SCRIPT' && node.textContent.includes('budget_manager_theme_v1')
+  );
+  const firstStylesheetIndex = headChildren.findIndex(
+    (node) => node.tagName === 'LINK' && node.getAttribute('rel') === 'stylesheet'
+  );
+  assert(inlineScriptIndex !== -1, 'index.html head must include pre-paint theme boot script');
+  assert(firstStylesheetIndex !== -1, 'index.html head must include stylesheet links');
+  assert(
+    inlineScriptIndex < firstStylesheetIndex,
+    'Theme boot script must execute before stylesheet links to prevent FOUC'
+  );
+
+  const bootScript = headChildren[inlineScriptIndex].textContent;
+  const runBootScript = (storedTheme, systemDark) => {
+    const fakeMeta = {
+      content: '#f8fafc',
+      setAttribute(name, val) {
+        if (name === 'content') this.content = val;
+      },
+    };
+    const fakeDoc = {
+      documentElement: { dataset: {} },
+      querySelector: (selector) => (selector === 'meta[name="theme-color"]' ? fakeMeta : null),
+    };
+    const fakeStorage = {
+      getItem: (key) => (key === STORAGE_KEYS.THEME ? storedTheme : null),
+    };
+    const fakeMatchMedia = () => ({ matches: systemDark });
+    const fakeWindow = { localStorage: fakeStorage, matchMedia: fakeMatchMedia };
+    const exec = new Function('document', 'window', 'localStorage', 'matchMedia', bootScript);
+    exec(fakeDoc, fakeWindow, fakeStorage, fakeMatchMedia);
+    return { dataset: fakeDoc.documentElement.dataset, metaContent: fakeMeta.content };
+  };
+
+  const darkSaved = runBootScript('dark', false);
+  assertEqual(darkSaved.dataset.theme, 'dark');
+  assertEqual(darkSaved.dataset.themePreference, 'dark');
+  assertEqual(darkSaved.metaContent, THEME_META_COLORS.dark);
+
+  const lightSaved = runBootScript('light', true);
+  assertEqual(lightSaved.dataset.theme, 'light');
+  assertEqual(lightSaved.dataset.themePreference, 'light');
+  assertEqual(lightSaved.metaContent, THEME_META_COLORS.light);
+
+  const systemDarkResolved = runBootScript('system', true);
+  assertEqual(systemDarkResolved.dataset.theme, 'dark');
+  assertEqual(systemDarkResolved.dataset.themePreference, 'system');
+
+  const invalidFallback = runBootScript('broken', true);
+  assertEqual(invalidFallback.dataset.theme, 'dark');
+  assertEqual(invalidFallback.dataset.themePreference, 'system');
+});
+
+test('theme Phase 2: header quick toggle, settings Appearance card, and unsaved form preservation', () => {
+  if (typeof document === 'undefined') return;
+
+  const savedBody = Array.from(document.body.childNodes);
+  const savedTheme = document.documentElement.dataset.theme;
+  const savedPref = document.documentElement.dataset.themePreference;
+  const existingMeta = document.querySelector('meta[name="theme-color"]');
+  const savedMetaContent = existingMeta?.getAttribute('content') ?? null;
+
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
+    <main id="app-main"></main>
+    <nav id="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region"></div>
+  `;
+  const testMeta = existingMeta || document.createElement('meta');
+  if (!existingMeta) {
+    testMeta.setAttribute('name', 'theme-color');
+    testMeta.setAttribute('content', THEME_META_COLORS.light);
+    document.head.appendChild(testMeta);
+  }
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  const themeMap = new Map([[STORAGE_KEYS.THEME, 'light']]);
+  const isolatedThemeStorage = {
+    getItem: (k) => (themeMap.has(k) ? themeMap.get(k) : null),
+    setItem: (k, v) => themeMap.set(k, String(v)),
+  };
+  let systemDark = true;
+  const themeController = createThemeController({
+    storage: isolatedThemeStorage,
+    rootElement: document.documentElement,
+    documentObj: document,
+    windowObj: window,
+    matchMedia: (q) => ({ matches: q === '(prefers-color-scheme: dark)' ? systemDark : false }),
+  });
+
+  try {
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-08' });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 15000,
+      openingUpiPaise: 60000,
+      openingSavingsPaise: 0,
+      dailyBudgetTargetPaise: 0,
+    });
+    const balanceBefore = store.getBalances();
+
+    const app = mountApp({ store, themeController });
+    const toggleBtn = document.getElementById('theme-toggle-btn');
+    assert(toggleBtn !== null, 'Header must mount #theme-toggle-btn');
+    assertEqual(document.documentElement.dataset.theme, 'light');
+    assertEqual(toggleBtn.getAttribute('aria-pressed'), 'false');
+    assertEqual(toggleBtn.getAttribute('aria-label'), 'Dark mode');
+    assertEqual(toggleBtn.classList.contains('theme-toggle-btn--active'), false);
+    assert(toggleBtn.textContent.includes('Dark'));
+
+    // Navigate to Settings via top navigation and verify Appearance card controls
+    app.navigate('settings');
+    const appearanceCard = document.getElementById('settings-appearance-card');
+    assert(appearanceCard !== null, 'Settings must render #settings-appearance-card');
+    const themeBtns = Array.from(appearanceCard.querySelectorAll('[data-theme-choice]'));
+    assertEqual(themeBtns.length, 3, 'Appearance card must provide Light, Dark, and System choices');
+
+    // Modify an unsaved Settings control before toggling theme to verify #app-main is not destroyed
+    const cycleSelect = document.getElementById('set-cycle-day');
+    assert(cycleSelect !== null, 'Settings preferences form should be present');
+    cycleSelect.value = '10';
+
+    // Focus #theme-toggle-btn and activate -> preserves same button node & focus, updates semantics, keeps #app-main
+    toggleBtn.focus();
+    assertEqual(document.activeElement, toggleBtn, 'Toggle button must accept focus before activation');
+    toggleBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    toggleBtn.click();
+    assertEqual(document.getElementById('theme-toggle-btn'), toggleBtn, 'Toggle button must be updated in place');
+    assertEqual(document.activeElement, toggleBtn, 'Keyboard focus must remain on #theme-toggle-btn after activation');
+    assertEqual(document.documentElement.dataset.theme, 'dark');
+    assertEqual(themeMap.get(STORAGE_KEYS.THEME), 'dark');
+    assertEqual(toggleBtn.getAttribute('aria-pressed'), 'true');
+    assertEqual(toggleBtn.getAttribute('aria-label'), 'Dark mode');
+    assertEqual(toggleBtn.classList.contains('theme-toggle-btn--active'), true);
+    assertEqual(testMeta.getAttribute('content'), THEME_META_COLORS.dark);
+    assertEqual(document.getElementById('set-cycle-day'), cycleSelect, 'Theme switch must not re-render #app-main');
+    assertEqual(cycleSelect.value, '10', 'Theme switch must preserve unsaved form input');
+
+    // Spacebar activation back to Light also keeps focus on #theme-toggle-btn
+    toggleBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    toggleBtn.click();
+    assertEqual(document.activeElement, toggleBtn, 'Keyboard focus must stay on #theme-toggle-btn across Dark -> Light');
+    assertEqual(document.documentElement.dataset.theme, 'light');
+    assertEqual(toggleBtn.getAttribute('aria-pressed'), 'false');
+    assertEqual(toggleBtn.getAttribute('aria-label'), 'Dark mode');
+
+    // Switch back to Dark for Appearance sync verification
+    toggleBtn.click();
+    assertEqual(document.documentElement.dataset.theme, 'dark');
+
+    const darkChoiceBtn = appearanceCard.querySelector('[data-theme-choice="dark"]');
+    const lightChoiceBtn = appearanceCard.querySelector('[data-theme-choice="light"]');
+    const systemChoiceBtn = appearanceCard.querySelector('[data-theme-choice="system"]');
+    assertEqual(darkChoiceBtn.getAttribute('aria-pressed'), 'true');
+    assertEqual(lightChoiceBtn.getAttribute('aria-pressed'), 'false');
+
+    // Select Light in Appearance card
+    lightChoiceBtn.click();
+    assertEqual(document.documentElement.dataset.theme, 'light');
+    assertEqual(lightChoiceBtn.getAttribute('aria-pressed'), 'true');
+    assertEqual(toggleBtn.getAttribute('aria-pressed'), 'false');
+    assertEqual(toggleBtn.getAttribute('aria-label'), 'Dark mode');
+
+    // Select System (systemDark === true -> resolves dark)
+    systemChoiceBtn.click();
+    assertEqual(document.documentElement.dataset.themePreference, 'system');
+    assertEqual(document.documentElement.dataset.theme, 'dark');
+    assertEqual(systemChoiceBtn.getAttribute('aria-pressed'), 'true');
+    assertEqual(toggleBtn.getAttribute('aria-pressed'), 'true');
+    assert(appearanceCard.textContent.includes('Following device preference (currently Dark theme).'));
+
+    const balanceAfter = store.getBalances();
+    assertEqual(JSON.stringify(balanceAfter), JSON.stringify(balanceBefore), 'Theme toggling must not alter balances');
+    app.destroy();
+  } finally {
+    themeController.destroy();
+    if (!existingMeta && testMeta.parentNode) {
+      testMeta.remove();
+    } else if (existingMeta && savedMetaContent !== null) {
+      existingMeta.setAttribute('content', savedMetaContent);
+    }
+    if (savedTheme === undefined) {
+      delete document.documentElement.dataset.theme;
+    } else {
+      document.documentElement.dataset.theme = savedTheme;
+    }
+    if (savedPref === undefined) {
+      delete document.documentElement.dataset.themePreference;
+    } else {
+      document.documentElement.dataset.themePreference = savedPref;
+    }
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('theme Phase 2: Light and Dark computed tokens and responsive shell layout without overflow', async () => {
+  if (typeof document === 'undefined') return;
+
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.top = '0';
+  iframe.style.width = '320px';
+  iframe.style.height = '740px';
+  iframe.style.border = '0';
+  iframe.style.visibility = 'hidden';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument;
+    const iframeWin = iframe.contentWindow;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en" data-theme="light"><head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/layout.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div id="app" class="app-shell">
+        <header class="app-header">
+          <div class="app-header__inner">
+            <div class="app-header__brand">
+              <span class="brand-dot" aria-hidden="true"></span>
+              <span class="app-header__title">Budget Manager</span>
+            </div>
+            <div id="header-actions" class="app-header__actions">
+              <nav id="top-nav" class="top-nav" aria-label="Primary navigation">
+                <button type="button" class="nav-pill">Dashboard</button>
+                <button type="button" class="nav-pill">Bills &amp; Splits</button>
+                <button type="button" class="nav-pill">History</button>
+                <button type="button" class="nav-pill nav-pill--active">Settings</button>
+              </nav>
+              <div id="theme-toggle-mount">
+                <button id="theme-toggle-btn" type="button" class="theme-toggle-btn" aria-label="Dark mode" aria-pressed="false">
+                  <span class="theme-toggle-btn__label">Dark</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </header>
+        <main id="app-main" class="app-main">
+          <section id="settings-appearance-card" class="glass-card settings-card">
+            <h2 class="card-title">Appearance</h2>
+            <p class="field-hint">Switch between Light, Dark, or your device System theme.</p>
+            <div class="segmented appearance-segmented" role="group" aria-label="Theme preference">
+              <button type="button" class="segmented__btn segmented__btn--active" aria-pressed="true">Light</button>
+              <button type="button" class="segmented__btn" aria-pressed="false">Dark</button>
+              <button type="button" class="segmented__btn" aria-pressed="false">System</button>
+            </div>
+          </section>
+        </main>
+        <nav id="bottom-nav" class="bottom-nav" aria-label="Mobile navigation"></nav>
+      </div>
+    </body></html>`);
+    iframeDoc.close();
+
+    const styleLinks = Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.all(
+      styleLinks.map((link) =>
+        link.sheet
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+              link.addEventListener('load', resolve, { once: true });
+              link.addEventListener('error', resolve, { once: true });
+            })
+      )
+    );
+    for (const link of styleLinks) {
+      assert(Boolean(link.sheet), `Expected theme stylesheet to load: ${link.getAttribute('href')}`);
+    }
+
+    const waitFrame = () =>
+      new Promise((resolve) => iframeWin.requestAnimationFrame(() => iframeWin.requestAnimationFrame(resolve)));
+
+    // Verify Light theme computed tokens + mobile viewports (320px, 360px, 375px) & touch targets
+    await waitFrame();
+    const lightRootStyle = iframeWin.getComputedStyle(iframeDoc.documentElement);
+    const lightCardStyle = iframeWin.getComputedStyle(iframeDoc.getElementById('settings-appearance-card'));
+    assertEqual(lightRootStyle.getPropertyValue('--color-bg').trim(), '#f6f5f1');
+    assertEqual(lightRootStyle.getPropertyValue('--color-surface').trim(), '#ffffff');
+    assertEqual(lightRootStyle.getPropertyValue('--color-primary').trim(), '#1b4d3e');
+    assertEqual(lightRootStyle.getPropertyValue('--color-secondary-accent').trim(), '#2c5282');
+    assertEqual(lightCardStyle.backgroundColor, 'rgb(255, 255, 255)');
+    assertEqual(
+      iframeWin.getComputedStyle(iframeDoc.body).color,
+      'rgb(20, 28, 36)',
+      'Light mode primary text should use deep charcoal-navy #141c24'
+    );
+
+    for (const mobileW of [320, 360, 375]) {
+      iframe.style.width = `${mobileW}px`;
+      await waitFrame();
+      const vpWidth = iframeDoc.documentElement.clientWidth;
+      assert(iframeDoc.documentElement.scrollWidth <= vpWidth, `Theme header/appearance must not overflow ${mobileW}px`);
+      const mobileToggleRect = iframeDoc.getElementById('theme-toggle-btn').getBoundingClientRect();
+      assert(
+        mobileToggleRect.height >= 44,
+        `Mobile ${mobileW}px theme toggle height must be >= 44px (got ${mobileToggleRect.height})`
+      );
+      const segButtons = Array.from(iframeDoc.querySelectorAll('.appearance-segmented .segmented__btn'));
+      assertEqual(segButtons.length, 3);
+      for (const segBtn of segButtons) {
+        const segRect = segBtn.getBoundingClientRect();
+        assert(
+          segRect.height >= 44,
+          `Mobile ${mobileW}px Appearance segmented button height must be >= 44px (got ${segRect.height})`
+        );
+        assert(
+          segRect.right <= vpWidth,
+          `Mobile ${mobileW}px Appearance segmented button must fit inside viewport`
+        );
+      }
+    }
+
+    // Verify 768px tablet header (with all 4 nav pills + theme toggle) does not overflow or wrap
+    iframe.style.width = '768px';
+    await waitFrame();
+    assert(
+      iframeDoc.documentElement.scrollWidth <= iframeDoc.documentElement.clientWidth,
+      '768px header and appearance layout must not overflow'
+    );
+    const tabletToggleRect = iframeDoc.getElementById('theme-toggle-btn').getBoundingClientRect();
+    const tabletBrandRect = iframeDoc.querySelector('.app-header__brand').getBoundingClientRect();
+    assert(
+      tabletBrandRect.right <= tabletToggleRect.left,
+      '768px brand title must stay separate from header actions'
+    );
+
+    // Switch to Dark theme and verify computed dark tokens, hover contrast >= 4.5:1, reduced-motion CSS, & 1280px desktop layout
+    iframeDoc.documentElement.dataset.theme = 'dark';
+    iframe.style.width = '1280px';
+    await waitFrame();
+    const darkRootStyle = iframeWin.getComputedStyle(iframeDoc.documentElement);
+    const darkCardStyle = iframeWin.getComputedStyle(iframeDoc.getElementById('settings-appearance-card'));
+    assertEqual(darkRootStyle.getPropertyValue('--color-bg').trim(), '#111315');
+    assertEqual(darkRootStyle.getPropertyValue('--color-surface').trim(), '#181b1e');
+    assertEqual(darkRootStyle.getPropertyValue('--color-primary-text').trim(), '#7bc0a6');
+    assertEqual(darkRootStyle.getPropertyValue('--color-secondary-accent').trim(), '#7fa6d1');
+    const darkHoverHex = darkRootStyle.getPropertyValue('--color-primary-hover').trim();
+    const darkContrastHex = darkRootStyle.getPropertyValue('--color-primary-contrast').trim();
+    const hexToRgb = (hex) => {
+      const h = hex.replace('#', '');
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+    };
+    const relLum = ([r, g, b]) => {
+      const lin = (c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    };
+    const l1 = relLum(hexToRgb(darkContrastHex));
+    const l2 = relLum(hexToRgb(darkHoverHex));
+    const darkHoverContrast = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    assert(
+      darkHoverContrast >= 4.5,
+      `Dark primary hover contrast with contrast text must be >= 4.5:1 (got ${darkHoverContrast.toFixed(2)}:1 for ${darkHoverHex})`
+    );
+    assertEqual(darkCardStyle.backgroundColor, 'rgb(24, 27, 30)');
+    assertEqual(
+      iframeWin.getComputedStyle(iframeDoc.body).color,
+      'rgb(240, 242, 244)',
+      'Dark mode primary text should use soft white #f0f2f4'
+    );
+    assert(
+      iframeDoc.documentElement.scrollWidth <= iframeDoc.documentElement.clientWidth,
+      'Dark theme desktop 1280px shell must not overflow'
+    );
+
+    // Verify base.css reduced-motion rule overrides html.theme-transition cleanly in CSS cascade
+    const baseSheet = styleLinks.find((l) => l.getAttribute('href').includes('base.css'))?.sheet;
+    assert(Boolean(baseSheet), 'base.css stylesheet must be inspectable');
+    const baseRules = Array.from(baseSheet.cssRules);
+    const transitionRuleIdx = baseRules.findIndex((r) => r.selectorText?.includes('html.theme-transition'));
+    const reducedMotionRuleIdx = baseRules.findIndex((r) =>
+      r.conditionText?.includes('prefers-reduced-motion: reduce')
+    );
+    assert(transitionRuleIdx !== -1 && reducedMotionRuleIdx > transitionRuleIdx, 'Reduced-motion media rule must follow html.theme-transition');
+    const rmInnerRules = Array.from(baseRules[reducedMotionRuleIdx].cssRules);
+    const hasTransitionThemeOverride = rmInnerRules.some(
+      (r) => r.style?.getPropertyValue('--transition-theme').trim() === '0.01ms'
+    );
+    const hasThemeTransitionReset = rmInnerRules.some(
+      (r) =>
+        r.selectorText?.includes('html.theme-transition') &&
+        r.style?.getPropertyPriority('transition-duration') === 'important' &&
+        r.style?.getPropertyValue('transition-duration').trim() === '0.01ms'
+    );
+    assert(hasTransitionThemeOverride, 'Reduced motion must minimize --transition-theme token');
+    assert(hasThemeTransitionReset, 'Reduced motion must override html.theme-transition with !important duration');
+  } finally {
+    iframe.remove();
+  }
+});
+
+test('theme Phase 2.1: Settings subscription cleanup prevents leaks and mountApp.destroy() unsubscribes all global listeners', () => {
+  if (typeof document === 'undefined') return;
+
+  const savedBody = Array.from(document.body.childNodes);
+  const savedTheme = document.documentElement.dataset.theme;
+  const savedPref = document.documentElement.dataset.themePreference;
+
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
+    <main id="app-main"></main>
+    <nav id="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region"></div>
+  `;
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  const memMap = new Map([[STORAGE_KEYS.THEME, 'light']]);
+  const storage = {
+    getItem: (k) => (memMap.has(k) ? memMap.get(k) : null),
+    setItem: (k, v) => memMap.set(k, String(v)),
+  };
+  let activeSubCount = 0;
+  let notifyCount = 0;
+  const baseCtrl = createThemeController({
+    storage,
+    rootElement: document.documentElement,
+    documentObj: document,
+    windowObj: window,
+    matchMedia: () => ({ matches: false }),
+  });
+  const trackedCtrl = {
+    getPreference: () => baseCtrl.getPreference(),
+    getResolvedTheme: () => baseCtrl.getResolvedTheme(),
+    setPreference: (p, opts) => baseCtrl.setPreference(p, opts),
+    toggleLightDark: () => baseCtrl.toggleLightDark(),
+    destroy: () => baseCtrl.destroy(),
+    subscribe(fn) {
+      activeSubCount += 1;
+      const wrapped = (snap) => {
+        notifyCount += 1;
+        fn(snap);
+      };
+      const unsub = baseCtrl.subscribe(wrapped);
+      let cleaned = false;
+      return () => {
+        if (cleaned) return;
+        cleaned = true;
+        activeSubCount -= 1;
+        unsub();
+      };
+    },
+  };
+
+  try {
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-08' });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 10000,
+      openingUpiPaise: 40000,
+      openingSavingsPaise: 0,
+      dailyBudgetTargetPaise: 0,
+    });
+
+    const app = mountApp({ store, themeController: trackedCtrl });
+    assertEqual(activeSubCount, 1, 'Dashboard should hold only mountApp header subscription');
+
+    // Repeatedly render and re-navigate Settings -> must never accumulate Settings listeners
+    app.navigate('settings');
+    assertEqual(activeSubCount, 2, 'Navigating to Settings should add exactly 1 Settings subscription');
+
+    for (let i = 0; i < 12; i += 1) {
+      app.render();
+    }
+    assertEqual(activeSubCount, 2, 'Repeated Settings re-renders must clean up previous Settings subscriptions');
+
+    for (let i = 0; i < 5; i += 1) {
+      app.navigate('history');
+      assertEqual(activeSubCount, 1, 'Leaving Settings must unsubscribe Settings listener');
+      app.navigate('settings');
+      assertEqual(activeSubCount, 2, 'Returning to Settings must hold only 1 Settings listener');
+    }
+
+    notifyCount = 0;
+    trackedCtrl.setPreference('dark');
+    assertEqual(notifyCount, 2, 'Only header + active Settings subscriber should run on theme change');
+
+    app.destroy();
+    assertEqual(activeSubCount, 0, 'mountApp.destroy() must unsubscribe all theme listeners');
+  } finally {
+    baseCtrl.destroy();
+    if (savedTheme === undefined) delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = savedTheme;
+    if (savedPref === undefined) delete document.documentElement.dataset.themePreference;
+    else document.documentElement.dataset.themePreference = savedPref;
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+
+  // Verify owned themeController cleanup when mountApp() creates its own controller
+  const host2 = document.createElement('div');
+  host2.innerHTML = `
+    <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
+    <main id="app-main"></main>
+    <nav id="bottom-nav"></nav>
+    <div id="modal-root"></div>
+    <div id="toast-region"></div>
+  `;
+  const origAdd = window.addEventListener.bind(window);
+  const origRemove = window.removeEventListener.bind(window);
+  const addedWinEvents = [];
+  const removedWinEvents = [];
+  window.addEventListener = (type, fn, opts) => {
+    addedWinEvents.push(type);
+    return origAdd(type, fn, opts);
+  };
+  window.removeEventListener = (type, fn, opts) => {
+    removedWinEvents.push(type);
+    return origRemove(type, fn, opts);
+  };
+  try {
+    document.body.textContent = '';
+    document.body.appendChild(host2);
+    const store2 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-08' });
+    const ownedApp = mountApp({ store: store2 });
+    assert(addedWinEvents.includes('storage'), 'Owned themeController attaches storage listener');
+    assert(addedWinEvents.includes('beforeinstallprompt'), 'mountApp attaches beforeinstallprompt listener');
+    ownedApp.destroy();
+    assert(removedWinEvents.includes('storage'), 'mountApp.destroy() removes owned themeController storage listener');
+    assert(removedWinEvents.includes('beforeinstallprompt'), 'mountApp.destroy() removes beforeinstallprompt listener');
+  } finally {
+    window.addEventListener = origAdd;
+    window.removeEventListener = origRemove;
+    if (savedTheme === undefined) delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = savedTheme;
+    if (savedPref === undefined) delete document.documentElement.dataset.themePreference;
+    else document.documentElement.dataset.themePreference = savedPref;
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('dashboard Phase 3: natural fintech styling, inflow/expense visual bar, zero blur/gradients, Light & Dark contrast, and zero overflow across 320-1440px', async () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-14' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 180000,
+    openingUpiPaise: 640000,
+    openingSavingsPaise: 450000,
+    expectedMonthlyAllowancePaise: 1200000,
+    savingsTargetPaise: 150000,
+  });
+  const periodKey = getActivePeriod(store.getState()).periodKey;
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 18500,
+    effectiveDate: '2026-12-14',
+    periodKey,
+    note: 'Campus Cafe',
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 6000,
+    effectiveDate: '2026-12-14',
+    periodKey,
+    note: 'Metro card',
+  });
+  store.logTransaction({
+    type: 'income',
+    bucket: 'upi',
+    source: 'freelance',
+    amountPaise: 250000,
+    effectiveDate: '2026-12-14',
+    periodKey,
+    note: 'Design gig',
+  });
+  store.addSavingsGoal({ name: 'Headphones', targetPaise: 400000, targetDate: null });
+  store.addRecurringRule({
+    title: 'Hostel Wi-Fi',
+    kind: 'expense',
+    bucket: 'upi',
+    category: 'utilities_recharge',
+    amountPaise: 59900,
+    frequency: 'monthly',
+    startDate: '2026-12-14',
+  });
+
+  const balancesBeforeRender = store.getBalances();
+  const s2sBeforeRender = selectDashboardViewModel(store.getState(), '2026-12-14').safeToSpend;
+
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.top = '0';
+  iframe.style.width = '1280px';
+  iframe.style.height = '900px';
+  iframe.style.border = '0';
+  iframe.style.visibility = 'hidden';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument;
+    const iframeWin = iframe.contentWindow;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en" data-theme="light"><head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/layout.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div id="app" class="app-shell">
+        <header class="app-header">
+          <div class="app-header__inner">
+            <div class="app-header__brand">
+              <span class="brand-dot" aria-hidden="true"></span>
+              <span class="app-header__title">Budget Manager</span>
+            </div>
+            <div id="header-actions" class="app-header__actions">
+              <nav id="top-nav" class="top-nav" aria-label="Primary navigation">
+                <button type="button" class="nav-pill nav-pill--active">Dashboard</button>
+                <button type="button" class="nav-pill">Bills &amp; Splits</button>
+                <button type="button" class="nav-pill">History</button>
+                <button type="button" class="nav-pill">Settings</button>
+              </nav>
+              <div id="theme-toggle-mount">
+                <button id="theme-toggle-btn" type="button" class="theme-toggle-btn" aria-label="Dark mode" aria-pressed="false">
+                  <span class="theme-toggle-btn__label">Dark</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </header>
+        <main id="app-main" class="app-main"></main>
+        <nav id="bottom-nav" class="bottom-nav" aria-label="Mobile navigation">
+          <button type="button" class="bottom-nav__item bottom-nav__item--active">Dashboard</button>
+          <button type="button" class="bottom-nav__item">Bills &amp; Splits</button>
+          <button type="button" class="bottom-nav__item">History</button>
+          <button type="button" class="bottom-nav__item">Settings</button>
+        </nav>
+      </div>
+    </body></html>`);
+    iframeDoc.close();
+
+    const styleLinks = Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.all(
+      styleLinks.map((link) =>
+        link.sheet
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+              link.addEventListener('load', resolve, { once: true });
+              link.addEventListener('error', resolve, { once: true });
+            })
+      )
+    );
+    for (const link of styleLinks) {
+      assert(Boolean(link.sheet), `Expected dashboard stylesheet to load: ${link.getAttribute('href')}`);
+    }
+
+    const dashView = renderDashboardView(store, {
+      onOpenEntryModal: () => {},
+      onNavigate: () => {},
+      onSelectSummaryPeriod: () => {},
+      onSelectQuickBucket: () => {},
+    });
+    const main = iframeDoc.getElementById('app-main');
+    main.appendChild(iframeDoc.adoptNode(dashView));
+
+    // Confirm domain calculations were never altered by dashboard view rendering
+    assertEqual(JSON.stringify(store.getBalances()), JSON.stringify(balancesBeforeRender));
+    assertEqual(
+      JSON.stringify(selectDashboardViewModel(store.getState(), '2026-12-14').safeToSpend),
+      JSON.stringify(s2sBeforeRender)
+    );
+
+    // Confirm required Phase 3 dashboard elements & selectors remain intact, and out-of-scope flow chart is absent
+    assert(main.querySelector('.hero-card') !== null, 'Dashboard must render .hero-card');
+    assert(main.querySelectorAll('.wallet-card').length === 3, 'Dashboard must render 3 .wallet-card items');
+    assertEqual(main.querySelector('.overview-flow'), null, 'Out-of-scope .overview-flow visualization must be absent');
+    assert(main.querySelector('.split-bar .split-bar__cash') !== null, 'Monthly Summary must render cash split bar');
+    assert(main.querySelector('.split-bar .split-bar__upi') !== null, 'Monthly Summary must render upi split bar');
+    assert(main.querySelector('.split-legend__dot--cash') !== null, 'Monthly Summary must render split legend indicators');
+    assert(main.querySelectorAll('.category-bar').length >= 2, 'Category Breakdown must render active categories');
+    assert(main.querySelectorAll('.recent-card .tx-row').length >= 3, 'Recent Transactions must render ledger rows');
+
+    const waitFrame = () =>
+      new Promise((resolve) => iframeWin.requestAnimationFrame(() => iframeWin.requestAnimationFrame(resolve)));
+
+    // Inspect Light & Dark natural styling (no glass blur, no gradient backgrounds, single-line Monthly Summary title)
+    for (const themeName of ['light', 'dark']) {
+      iframeDoc.documentElement.dataset.theme = themeName;
+      iframe.style.width = '1280px';
+      await waitFrame();
+
+      const bodyStyle = iframeWin.getComputedStyle(iframeDoc.body);
+      const heroStyle = iframeWin.getComputedStyle(main.querySelector('.hero-card'));
+      const catFillStyle = iframeWin.getComputedStyle(main.querySelector('.category-bar__fill'));
+      assertEqual(bodyStyle.backgroundImage, 'none', `${themeName} body must not use radial/gradient background`);
+      assertEqual(heroStyle.backgroundImage, 'none', `${themeName} hero-card must not use gradient background`);
+      assertEqual(heroStyle.backdropFilter || 'none', 'none', `${themeName} cards must not use glassmorphism blur`);
+      assertEqual(catFillStyle.backgroundImage, 'none', `${themeName} category fill must use solid understated accent`);
+      assert(parseFloat(heroStyle.borderRadius) <= 14, 'Cards must avoid overly rounded radii');
+
+      const posStyle = iframeWin.getComputedStyle(main.querySelector('.tx-amt--positive'));
+      const negStyle = iframeWin.getComputedStyle(main.querySelector('.tx-amt--negative'));
+      assert(posStyle.color !== negStyle.color, `${themeName} positive and negative ledger values must remain visually distinct`);
+
+      const summaryHeading = Array.from(main.querySelectorAll('.summary-card .card-title')).find(
+        (h) => h.textContent === 'Monthly Summary'
+      );
+      assert(Boolean(summaryHeading), 'Monthly Summary title must exist');
+      assert(
+        summaryHeading.getBoundingClientRect().height <= 32,
+        `${themeName} Monthly Summary heading must stay single-line (height ${summaryHeading.getBoundingClientRect().height})`
+      );
+
+      for (const vpWidth of [320, 360, 375, 768, 1024, 1280, 1440]) {
+        iframe.style.width = `${vpWidth}px`;
+        await waitFrame();
+        const layoutWidth = iframeDoc.documentElement.clientWidth;
+        assert(
+          iframeDoc.documentElement.scrollWidth <= layoutWidth,
+          `Dashboard ${themeName} at ${vpWidth}px must not overflow horizontally (${iframeDoc.documentElement.scrollWidth} > ${layoutWidth})`
+        );
+      }
+    }
+  } finally {
+    iframe.remove();
+  }
+});
+
+test('dashboard Phase 3.1: recurring card stays at predictable right-column position across pending, overdue, upcoming, disabled-locks, and empty states', () => {
+  if (typeof document === 'undefined') return;
+
+  const assertRecurringFirstInRightCol = (storeInstance, label) => {
+    const view = renderDashboardView(storeInstance, {
+      onOpenEntryModal: () => {},
+      onNavigate: () => {},
+    });
+    const cols = view.querySelectorAll(':scope > .dashboard-col');
+    assertEqual(cols.length, 2, `${label}: dashboard must keep 2 columns`);
+    const firstRightCard = cols[1].firstElementChild;
+    assert(
+      Boolean(firstRightCard && firstRightCard.classList.contains('recurring-card')),
+      `${label}: recurring card must remain predictably first in second column`
+    );
+    return view;
+  };
+
+  // 1. Empty state (no recurring rules at all)
+  const storeEmpty = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-14' });
+  storeEmpty.init();
+  storeEmpty.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 100000,
+    openingSavingsPaise: 0,
+  });
+  const emptyView = assertRecurringFirstInRightCol(storeEmpty, 'empty');
+  assert(
+    emptyView.querySelector('.recurring-card').textContent.includes('No recurring transactions are due or upcoming')
+  );
+  assertEqual(emptyView.querySelector('.overview-flow'), null);
+
+  // 2. Upcoming only (nextDueDate 5 days ahead -> no pending items)
+  let currentToday = '2026-12-10';
+  const storeStates = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => currentToday,
+    locks: { request: (_name, fn) => fn() },
+  });
+  storeStates.init();
+  storeStates.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 100000,
+    openingSavingsPaise: 0,
+  });
+  storeStates.addRecurringRule({
+    title: 'Hostel Wi-Fi',
+    kind: 'expense',
+    bucket: 'upi',
+    category: 'utilities_recharge',
+    amountPaise: 59900,
+    frequency: 'monthly',
+    startDate: '2026-12-15',
+  });
+  const upcomingView = assertRecurringFirstInRightCol(storeStates, 'upcoming');
+  assert(upcomingView.querySelector('.recurring-card').textContent.includes('Upcoming (Next 30 Days'));
+  assert(upcomingView.querySelector('.recurring-card').textContent.includes('Hostel Wi-Fi'));
+
+  // 3. Pending due today -> stays at exact same position with Confirm & Skip buttons
+  currentToday = '2026-12-15';
+  const pendingView = assertRecurringFirstInRightCol(storeStates, 'pending');
+  assert(pendingView.querySelector('.recurring-card').textContent.includes('Due today'));
+  assert(pendingView.querySelector('.recurring-card').textContent.includes('Confirm'));
+  assert(pendingView.querySelector('.recurring-card').textContent.includes('Skip'));
+
+  // 4. Overdue (2 days past scheduled date) -> stays at exact same position with Overdue badge
+  currentToday = '2026-12-17';
+  const overdueView = assertRecurringFirstInRightCol(storeStates, 'overdue');
+  assert(overdueView.querySelector('.recurring-card').textContent.includes('Overdue'));
+  assert(overdueView.querySelector('.recurring-row--overdue') !== null);
+
+  // 5. Web Locks unavailable state -> stays at exact same position with disabled notice & buttons
+  const noLockStore = createStore({
+    storage: storeStates.getState ? createMemoryStorage() : createMemoryStorage(),
+    getToday: () => '2026-12-17',
+    locks: null,
+  });
+  noLockStore.init();
+  noLockStore.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 100000,
+    openingSavingsPaise: 0,
+  });
+  noLockStore.addRecurringRule({
+    title: 'Bus Pass',
+    kind: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 30000,
+    frequency: 'monthly',
+    startDate: '2026-12-14',
+  });
+  const lockedOutView = assertRecurringFirstInRightCol(noLockStore, 'locks-unavailable');
+  assert(lockedOutView.querySelector('.recurring-lock-notice') !== null);
 });
 
 export async function runFoundationTests() {

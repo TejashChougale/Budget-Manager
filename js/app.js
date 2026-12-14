@@ -9,6 +9,7 @@ import { renderDashboardView } from './ui/views/dashboardView.js';
 import { renderHistoryView } from './ui/views/historyView.js';
 import { renderOnboardingView } from './ui/views/onboardingView.js';
 import { renderSettingsView } from './ui/views/settingsView.js';
+import { createThemeController } from './ui/theme.js';
 
 /**
  * Registers the Service Worker and manages user-confirmed update activation via SKIP_WAITING.
@@ -248,14 +249,18 @@ export function mountApp({
   store = createStore(),
   serviceWorker = null,
   reloadPage = () => window.location.reload(),
+  themeController: providedThemeController = null,
 } = {}) {
   store.init();
   store.syncPeriodsToDate();
+  const ownsThemeController = !providedThemeController;
+  const themeController = providedThemeController ?? createThemeController();
 
   let activeRoute = 'dashboard';
   let deferredInstallPrompt = null;
   let summaryPeriodKey = null;
   let selectedQuickBucket = null;
+  let activeViewCleanup = null;
   let prevDefaultSpendBucket = store.getState().settings.defaultSpendBucket;
   let prevOnboardingCompleted = store.getState().onboardingCompleted;
   const historyFilters = createDefaultHistoryFilters();
@@ -272,6 +277,63 @@ export function mountApp({
   const mainEl = document.getElementById('app-main');
   const topNavEl = document.getElementById('top-nav');
   const bottomNavEl = document.getElementById('bottom-nav');
+
+  function ensureHeaderActionsMount() {
+    let mountEl = document.getElementById('theme-toggle-mount');
+    if (mountEl) return mountEl;
+    const headerInnerEl = topNavEl?.parentElement ?? document.querySelector('.app-header__inner');
+    if (!headerInnerEl) return null;
+    let actionsEl = document.getElementById('header-actions');
+    if (!actionsEl) {
+      actionsEl = el('div', { id: 'header-actions', className: 'app-header__actions' });
+      headerInnerEl.appendChild(actionsEl);
+      if (topNavEl && topNavEl.parentElement === headerInnerEl) {
+        actionsEl.appendChild(topNavEl);
+      }
+    }
+    mountEl = el('div', { id: 'theme-toggle-mount' });
+    actionsEl.appendChild(mountEl);
+    return mountEl;
+  }
+
+  function renderThemeToggleButton() {
+    const mountEl = ensureHeaderActionsMount();
+    if (!mountEl) return;
+    const resolved = themeController.getResolvedTheme();
+    const isDark = resolved === 'dark';
+
+    let toggleBtn = mountEl.querySelector('#theme-toggle-btn');
+    let iconWrap = toggleBtn?.querySelector('.theme-toggle-btn__icon');
+    let labelSpan = toggleBtn?.querySelector('.theme-toggle-btn__label');
+
+    if (!toggleBtn || !iconWrap || !labelSpan) {
+      mountEl.textContent = '';
+      iconWrap = el('span', { className: 'theme-toggle-btn__icon', 'aria-hidden': 'true' });
+      labelSpan = el('span', { className: 'theme-toggle-btn__label' }, 'Dark');
+      toggleBtn = el(
+        'button',
+        {
+          id: 'theme-toggle-btn',
+          type: 'button',
+          className: 'theme-toggle-btn',
+          'aria-label': 'Dark mode',
+          onClick: () => {
+            themeController.toggleLightDark();
+          },
+        },
+        iconWrap,
+        labelSpan
+      );
+      mountEl.appendChild(toggleBtn);
+    }
+
+    toggleBtn.setAttribute('aria-pressed', String(isDark));
+    toggleBtn.classList.toggle('theme-toggle-btn--active', isDark);
+    toggleBtn.title = isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode';
+    iconWrap.textContent = '';
+    iconWrap.appendChild(createIcon('moon', 16));
+    labelSpan.textContent = 'Dark';
+  }
 
   function navigate(route) {
     activeRoute = route;
@@ -448,6 +510,8 @@ export function mountApp({
     prevOnboardingCompleted = state.onboardingCompleted;
     prevDefaultSpendBucket = state.settings.defaultSpendBucket;
 
+    activeViewCleanup?.();
+    activeViewCleanup = null;
     renderNav(state.onboardingCompleted);
     mainEl.textContent = '';
 
@@ -486,6 +550,10 @@ export function mountApp({
           installPrompt: deferredInstallPrompt,
           onTriggerInstall: triggerInstall,
           settingsUiState,
+          themeController,
+          onCleanup: (fn) => {
+            activeViewCleanup = fn;
+          },
           onSettingsUiChange: () => {
             if (activeRoute === 'settings') {
               render();
@@ -519,15 +587,17 @@ export function mountApp({
     );
   }
 
-  if (typeof window !== 'undefined') {
-    window.addEventListener('beforeinstallprompt', (event) => {
-      event.preventDefault();
-      deferredInstallPrompt = event;
-      render();
-    });
+  function onBeforeInstallPrompt(event) {
+    event.preventDefault();
+    deferredInstallPrompt = event;
+    render();
   }
 
-  store.subscribe((_nextState, meta) => {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+  }
+
+  const unsubStore = store.subscribe((_nextState, meta) => {
     if (meta?.reason === 'backup_restore' || meta?.reason === 'reset' || meta?.reason === 'reload') {
       Object.assign(historyFilters, createDefaultHistoryFilters());
       selectedQuickBucket = null;
@@ -567,9 +637,27 @@ export function mountApp({
     });
   }
 
+  const unsubTheme = themeController.subscribe(() => {
+    renderThemeToggleButton();
+  });
+
+  renderThemeToggleButton();
   render();
 
-  return { store, navigate, render, swUpdater };
+  function destroy() {
+    activeViewCleanup?.();
+    activeViewCleanup = null;
+    unsubTheme?.();
+    unsubStore?.();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    }
+    if (ownsThemeController) {
+      themeController.destroy();
+    }
+  }
+
+  return { store, navigate, render, swUpdater, themeController, destroy };
 }
 
 function bootstrap() {
