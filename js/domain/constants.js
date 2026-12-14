@@ -6,6 +6,7 @@ export const STORAGE_KEYS = Object.freeze({
   RECOVERY: 'budget_manager_recovery_v1',
   QUARANTINE: 'budget_manager_corrupt_quarantine',
   MIGRATION_BACKUP_PREFIX: 'budget_manager_backup_v',
+  THEME: 'budget_manager_theme_v1',
 });
 
 export const BUCKETS = Object.freeze(['cash', 'upi', 'savings']);

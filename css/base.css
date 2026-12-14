@@ -10,16 +10,22 @@ body {
   padding: 0;
   min-height: 100%;
   background-color: var(--color-bg);
-  background-image:
-    radial-gradient(circle at 12% 8%, rgba(20, 184, 166, 0.09) 0%, transparent 42%),
-    radial-gradient(circle at 88% 14%, rgba(99, 102, 241, 0.07) 0%, transparent 40%),
-    radial-gradient(circle at 50% 92%, rgba(14, 165, 233, 0.06) 0%, transparent 45%);
-  background-attachment: fixed;
   color: var(--color-text);
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+html.theme-transition,
+html.theme-transition *,
+html.theme-transition *::before,
+html.theme-transition *::after {
+  transition:
+    background-color var(--transition-theme),
+    color var(--transition-theme),
+    border-color var(--transition-theme),
+    box-shadow var(--transition-theme) !important;
 }
 
 button,
@@ -47,7 +53,7 @@ input:focus,
 select:focus {
   outline: none;
   border-color: var(--color-primary);
-  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
+  box-shadow: 0 0 0 3px var(--color-focus-ring);
 }
 
 button,
@@ -57,7 +63,7 @@ a,
 }
 
 :focus-visible {
-  outline: 2px solid var(--color-primary);
+  outline: 2px solid var(--color-primary-text);
   outline-offset: 2px;
 }
 
@@ -86,4 +92,27 @@ a,
 
 [hidden] {
   display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  [data-theme="light"],
+  [data-theme="dark"] {
+    --transition-fast: 0.01ms;
+    --transition-theme: 0.01ms;
+  }
+
+  html.theme-transition,
+  html.theme-transition *,
+  html.theme-transition *::before,
+  html.theme-transition *::after,
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
 }

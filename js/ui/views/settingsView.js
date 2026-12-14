@@ -309,6 +309,13 @@ function buildRecurringRuleForm({
  *   installPrompt?: object | null,
  *   onTriggerInstall?: () => void,
  *   settingsUiState?: { restoreError: string | null, resetError: string | null },
+ *   themeController?: {
+ *     getPreference: () => 'light' | 'dark' | 'system',
+ *     getResolvedTheme: () => 'light' | 'dark',
+ *     setPreference: (pref: 'light' | 'dark' | 'system') => void,
+ *     subscribe: (fn: () => void) => () => void
+ *   } | null,
+ *   onCleanup?: (fn: () => void) => void,
  *   onSettingsUiChange?: () => void
  * }} [options]
  */
@@ -318,6 +325,8 @@ export function renderSettingsView(
     installPrompt = null,
     onTriggerInstall,
     settingsUiState = { restoreError: null, resetError: null },
+    themeController = null,
+    onCleanup,
     onSettingsUiChange,
   } = {}
 ) {
@@ -1507,14 +1516,101 @@ export function renderSettingsView(
   }
   renderRecurringSettingsCard();
 
-  return el(
+  // Appearance / Theme Card (saved separately from financial AppState in localStorage)
+  let appearanceCard = null;
+  if (themeController) {
+    const themeOptions = [
+      ['light', 'Light'],
+      ['dark', 'Dark'],
+      ['system', 'System'],
+    ];
+    const themeButtons = [];
+    const themeStatusHint = el('span', { className: 'field-hint' });
+    const segmentedEl = el('div', {
+      className: 'segmented appearance-segmented',
+      role: 'group',
+      'aria-label': 'Theme preference',
+    });
+
+    function syncAppearanceUi() {
+      const pref = themeController.getPreference();
+      const resolved = themeController.getResolvedTheme();
+      const resolvedLabel = resolved === 'dark' ? 'Dark' : 'Light';
+      for (const btn of themeButtons) {
+        const isActive = btn.dataset.themeChoice === pref;
+        btn.classList.toggle('segmented__btn--active', isActive);
+        btn.setAttribute('aria-pressed', String(isActive));
+      }
+      themeStatusHint.textContent =
+        pref === 'system'
+          ? `Following device preference (currently ${resolvedLabel} theme).`
+          : `Using ${resolvedLabel} theme across reloads on this device.`;
+    }
+
+    let hasBeenConnected = false;
+    let unsubTheme = null;
+
+    for (const [value, label] of themeOptions) {
+      const btn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'segmented__btn',
+          dataset: { themeChoice: value },
+          onClick: () => {
+            hasBeenConnected = true;
+            themeController.setPreference(value);
+          },
+        },
+        label
+      );
+      themeButtons.push(btn);
+      segmentedEl.appendChild(btn);
+    }
+
+    syncAppearanceUi();
+    unsubTheme = themeController.subscribe(() => {
+      if (segmentedEl.isConnected) {
+        hasBeenConnected = true;
+        syncAppearanceUi();
+      } else if (hasBeenConnected) {
+        unsubTheme?.();
+        unsubTheme = null;
+      }
+    });
+
+    onCleanup?.(() => {
+      unsubTheme?.();
+      unsubTheme = null;
+    });
+
+    appearanceCard = el(
+      'section',
+      { id: 'settings-appearance-card', className: 'glass-card settings-card' },
+      el('h2', { className: 'card-title' }, 'Appearance'),
+      el('p', { className: 'field-hint' }, 'Switch between Light, Dark, or your device System theme.'),
+      segmentedEl,
+      themeStatusHint
+    );
+    appearanceCard._cleanup = () => {
+      unsubTheme?.();
+      unsubTheme = null;
+    };
+  }
+
+  const stackEl = el(
     'div',
     { className: 'settings-stack' },
     prefsForm,
+    appearanceCard,
     shortcutsCard,
     recurringSettingsCard,
     periodInfoCard,
     backupCard,
     dangerCard
   );
+  if (appearanceCard?._cleanup) {
+    stackEl._cleanup = appearanceCard._cleanup;
+  }
+  return stackEl;
 }

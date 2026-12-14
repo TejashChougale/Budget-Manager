@@ -413,19 +413,19 @@ export function renderDashboardView(
     { className: 'wallets-grid', 'aria-label': 'Wallet balances' },
     el(
       'div',
-      { className: 'glass-card wallet-card' },
+      { className: 'glass-card wallet-card wallet-card--cash' },
       el('div', { className: 'wallet-card__head' }, el('span', { className: 'wallet-badge wallet-badge--cash' }, createIcon('cash', 16), 'Cash')),
       el('div', { className: `wallet-card__amount tabular ${vm.balances.cash < 0 ? 'text-danger' : ''}` }, fmtExact(vm.balances.cash))
     ),
     el(
       'div',
-      { className: 'glass-card wallet-card' },
+      { className: 'glass-card wallet-card wallet-card--upi' },
       el('div', { className: 'wallet-card__head' }, el('span', { className: 'wallet-badge wallet-badge--upi' }, createIcon('upi', 16), 'UPI')),
       el('div', { className: `wallet-card__amount tabular ${vm.balances.upi < 0 ? 'text-danger' : ''}` }, fmtExact(vm.balances.upi))
     ),
     el(
       'div',
-      { className: 'glass-card wallet-card' },
+      { className: 'glass-card wallet-card wallet-card--savings' },
       el('div', { className: 'wallet-card__head' }, el('span', { className: 'wallet-badge wallet-badge--savings' }, createIcon('savings', 16), 'Savings')),
       el('div', { className: 'wallet-card__amount tabular' }, fmtExact(vm.balances.savings))
     )
@@ -927,9 +927,19 @@ export function renderDashboardView(
         { className: 'split-ratio' },
         el(
           'div',
-          { className: 'category-bar__meta tabular' },
-          el('span', {}, `Cash ${fmt(ms.cashSpentPaise)} (${ms.cashPercent}%)`),
-          el('span', {}, `UPI ${fmt(ms.upiSpentPaise)} (${ms.upiPercent}%)`)
+          { className: 'category-bar__meta split-legend tabular' },
+          el(
+            'span',
+            { className: 'split-legend__item' },
+            el('span', { className: 'split-legend__dot split-legend__dot--cash', 'aria-hidden': 'true' }),
+            `Cash ${fmt(ms.cashSpentPaise)} (${ms.cashPercent}%)`
+          ),
+          el(
+            'span',
+            { className: 'split-legend__item' },
+            el('span', { className: 'split-legend__dot split-legend__dot--upi', 'aria-hidden': 'true' }),
+            `UPI ${fmt(ms.upiSpentPaise)} (${ms.upiPercent}%)`
+          )
         ),
         el('div', { className: 'split-bar', role: 'img', 'aria-label': `Cash ${ms.cashPercent} percent, UPI ${ms.upiPercent} percent` }, cashBar, upiBar)
       )
@@ -1407,9 +1417,9 @@ export function renderDashboardView(
     'div',
     { className: 'dashboard-col' },
     heroCard,
-    quickAddCard,
-    quickActions,
     walletsRow,
+    quickActions,
+    quickAddCard,
     paybacksCard,
     goalsCard
   );
