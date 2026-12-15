@@ -1,66 +1,78 @@
 # Budget Manager 💰
 
-**Personal Finance & Expense Tracking Website**
+A simple, privacy-focused personal finance web application for tracking everyday expenses, managing allowances and bills, planning savings, and settling shared costs.
 
-Budget Manager is a personal finance website designed to make everyday money management easier. Track expenses, manage budgets, monitor savings, and understand your spending habits through one simple interface.
-
-[🌐 Visit Budget Manager](https://tejashchougale.github.io/Budget-Manager/)
+**[🌐 Live Application](https://tejashchougale.github.io/Budget-Manager/)**
 
 ---
 
-## ✨ Key Features
+## ✨ Features
 
-- **Expense Tracking:** Record and categorize daily expenses.
-- **Cash & UPI Wallets:** Track spending across payment methods.
-- **Quick Spend:** Add frequent expenses with one tap.
-- **Budget Management:** Manage allowances, fixed bills, and rollover.
-- **Recurring Transactions:** Track recurring schedules and confirm or skip due entries.
-- **Friend Splits:** Track shared expenses, repayments, and pending settlements.
-- **Savings Goals:** Set targets and monitor progress.
-- **Spending Streaks:** Track No-Spend Days and within-budget streaks.
-- **Monthly Insights:** Analyze spending categories, payment methods, and spending patterns.
-- **Data Backup:** Export and restore records using JSON and CSV.
+### 💳 Everyday Money Management
+- **Expense Tracking & Categorization:** Record daily expenses across structured categories in rupee (`₹`) precision.
+- **Cash & UPI Wallets:** Monitor Cash and UPI balances separately alongside your Savings wallet and daily Safe-to-Spend limit.
+- **Quick Spend:** Log frequent expenses rapidly using One-Tap Spend chips and quick category shortcuts.
+- **Income Tracking:** Record allowances and additional income, and monitor available funds.
+- **Budget Management:** Configure period allowances, manage fixed monthly bills, and handle cycle rollover preferences.
 
----
+### 🔄 Recurring Transactions & Shared Expenses
+- **Recurring Transaction Schedules:** Create and manage recurring expense, income, and allowance schedules.
+- **Confirm or Skip Due Entries:** Process or skip scheduled entries from the dashboard while keeping rule history intact.
+- **Friend Expense Splits:** Record shared expenses and split amounts owed by friends.
+- **Repayments & Settlements:** Track partial or full repayments and monitor pending settlements and outstanding balances.
 
-## 🔍 Advanced Transaction Search & Filters
+### 🎯 Savings & Insights
+- **Savings Goals:** Create target goals, allocate savings funds, and track progress.
+- **Spending Streaks:** Track completed **No-Spend Days** and **Within-Budget** streaks.
+- **Monthly Spending Insights:** Review top spending categories, highest spending weekday, Cash vs. UPI split ratios, category breakdowns, and monthly PDF summaries.
 
-Find and review records quickly in the **History** tab without affecting wallet balances or budget calculations:
+### 🔎 Transaction Search & Filters
+- **Search Transaction Details:** Search case-insensitively across notes, categories, wallet labels, titles, split friend names, and `Recurring` / `Split` indicators.
+- **Multi-Criteria Filters:** Filter by transaction type, wallet, category, and budget cycle or custom date range.
+- **Amount Bounds & Combined Filtering:** Set minimum and maximum amount filters (`₹`) and combine search with active filters.
+- **Sorting & Pagination:** Sort results by newest, oldest, highest amount, or lowest amount, and load additional entries cleanly with pagination.
+- **Matching Totals & Reset:** View matching transaction counts and clear all active filters in one action.
 
-- **Instant Search:** Filter transactions case-insensitively across notes, display categories, wallet labels, transaction titles, fixed bill names, income sources, and recurring and split metadata (including split friend names and the human-readable `Recurring` and `Split` indicators).
-- **Type & Wallet Filters:** Narrow results by transaction type (`All`, `Income`, `Expenses`, `Transfers`, `Repayments`) and payment method (`All Wallets`, `Cash`, `UPI`, `Savings`).
-- **Category & Date Filtering:** Filter by expense category, select a budget cycle date preset, or pick custom **From** and **To** dates.
-- **Amount Range Bounds:** Set optional minimum and maximum transaction amounts (`₹`) inside the expandable filter drawer.
-- **Combined Filtering:** Combine search terms with any active filters using `AND` logic.
-- **Flexible Sorting:** Order results by **Newest first**, **Oldest first**, **Highest amount**, or **Lowest amount**.
-- **Paginated Results:** Load an initial batch of **50 transactions** with **Show More** for larger histories.
-- **Clear Filter Controls:** Track matching transaction totals and the active-filter badge count (`Filters (N)`), and reset all criteria at once with **Clear All Filters**.
+### 🎨 Modern Interface
+- **Fintech-Inspired Dashboard:** Clean, readable visual hierarchy for balances, period summaries, charts, and recent activity.
+- **Light, Dark & System Themes:** Switch themes from the header toggle or Settings and persist your appearance preference separately across visits.
+- **Responsive Layouts:** Adapted for mobile, tablet, and desktop screen sizes.
+- **Keyboard Accessibility:** Clear focus styling, keyboard-friendly navigation and toggle controls, and ARIA status feedback.
+
+### 📦 Data Management
+- **JSON Export & Restore:** Export complete application backups as JSON and restore them with validation checks.
+- **CSV Export:** Download transaction history in CSV format.
+- **Local Browser Storage:** Store records directly in your browser without creating an account.
 
 ---
 
 ## ⚙️ Technology Stack
 
 | Technology | Purpose |
-| --- | --- |
-| HTML5 | Website structure |
-| CSS3 | Styling and responsive design |
-| Vanilla JavaScript | Application functionality |
-| ES Modules | Code organization |
-| LocalStorage | Browser-based data storage |
-| Service Workers | Website resource caching |
+|---|---|
+| HTML5 | Application structure |
+| CSS3 | Responsive design, themes, and styling |
+| Vanilla JavaScript | Application logic |
+| JavaScript ES Modules | Modular code organization |
+| LocalStorage | Local financial data and preferences |
+| Service Workers | App shell caching for available offline resources |
+| Web App Manifest | Application metadata |
 
-No frontend frameworks or build tools required.
+The application runs with zero external frameworks or build tools. The Service Worker caches the application shell and serves cached resources when available; some resources may still require an internet connection.
 
 ---
 
-## 🔒 Privacy & Data Storage
+## 🔐 Privacy & Data Storage
 
-- No account or login required.
-- Financial records are stored in the browser's local storage.
+Budget Manager keeps your records in your own browser:
+
+- No account or login is required.
+- Financial records are stored in browser LocalStorage.
 - No cloud synchronization is configured.
+- The application does not use a project backend to store financial records.
 - JSON backup and restore are available.
 
-> **Note:** Clearing browser data can remove stored financial records. Keep regular backups.
+> **Important:** Anyone with access to your browser profile may be able to access locally stored records. Clearing browser data or site storage can permanently remove them. Export regular backups.
 
 ---
 
@@ -72,18 +84,30 @@ cd Budget-Manager
 python -m http.server 8000
 ```
 
-Visit `http://localhost:8000` in your browser.
+Then open in your browser:
+
+```text
+http://localhost:8000
+```
+
+Budget Manager uses JavaScript ES Modules and should be served over HTTP rather than opened directly as a local file.
 
 ---
 
 ## 🧪 Testing
 
-The repository includes a browser-based ES module test runner at `tests/test-runner.html`.
+The repository includes a browser-based test runner at:
 
-To run tests locally while serving the project over HTTP (as shown above):
+`http://localhost:8000/tests/test-runner.html`
 
-- Visit `http://localhost:8000/tests/test-runner.html` in a browser.
-- Latest verified run: **67/67 tests passed** (0 failed).
+To inspect the automated test suite locally:
+
+1. Start the local HTTP server (`python -m http.server 8000`).
+2. Open `http://localhost:8000/tests/test-runner.html` in your browser.
+
+**Latest recorded automated test result:** **67/67 tests passed, 0 failures.** *(Recorded baseline result; not re-executed during this documentation update.)*
+
+Modern UI validation was also performed separately across major application routes, Light/Dark/System themes, and responsive viewport sizes.
 
 ---
 
@@ -91,14 +115,25 @@ To run tests locally while serving the project over HTTP (as shown above):
 
 ```text
 Budget-Manager/
+├── assets/
+│   └── icons/
 ├── css/
+│   ├── tokens.css
+│   ├── base.css
+│   ├── layout.css
+│   └── components.css
 ├── js/
 │   ├── domain/
 │   ├── state/
 │   ├── storage/
-│   └── ui/
+│   ├── ui/
+│   └── app.js
 ├── tests/
+│   ├── domain.test.js
+│   └── test-runner.html
+├── docs/
 ├── index.html
+├── manifest.webmanifest
 ├── sw.js
 └── README.md
 ```
@@ -107,10 +142,14 @@ Budget-Manager/
 
 ## 👨‍💻 Developer
 
-**Tejash Chougale**  
-[GitHub Profile](https://github.com/TejashChougale)
+**Tejash Chougale**
+
+- GitHub Profile: https://github.com/TejashChougale
+- Repository: https://github.com/TejashChougale/Budget-Manager
+- Live Application: https://tejashchougale.github.io/Budget-Manager/
+
+---
 
 <p align="center">
-  <strong>Budget Manager</strong><br>
   <sub>Spend wisely. Save consistently.</sub>
 </p>
