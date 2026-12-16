@@ -85,6 +85,7 @@ import { formatPaisePDF, generateMonthlyReportPdf } from '../js/storage/pdfRepor
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
 import { mountApp, registerServiceWorker } from '../js/app.js';
 import { STORAGE_KEYS } from '../js/domain/constants.js';
+import { openEntryModal } from '../js/ui/modals/entryModal.js';
 import {
   THEME_META_COLORS,
   THEME_PREFERENCES,
@@ -10208,6 +10209,573 @@ test('dashboard Phase 3.1: recurring card stays at predictable right-column posi
   });
   const lockedOutView = assertRecurringFirstInRightCol(noLockStore, 'locks-unavailable');
   assert(lockedOutView.querySelector('.recurring-lock-notice') !== null);
+});
+
+test('stage1 edit store: income/allowance cleanup, linked refund date/wallet sync, category lock, multiple refunds, repayment bounds, rollback, and reload persistence', () => {
+  const mem = createMemoryStorage();
+  let failPrimaryWrites = false;
+  const flakyStorage = {
+    get length() {
+      return mem.length;
+    },
+    clear() {
+      mem.clear();
+    },
+    getItem(k) {
+      return mem.getItem(k);
+    },
+    key(i) {
+      return mem.key(i);
+    },
+    removeItem(k) {
+      mem.removeItem(k);
+    },
+    setItem(k, v) {
+      if (k === STORAGE_KEYS.PRIMARY && failPrimaryWrites) {
+        throw new Error('QuotaExceededError: simulated disk full');
+      }
+      mem.setItem(k, v);
+    },
+  };
+
+  const today = '2026-12-20';
+  const store = createStore({ storage: flakyStorage, getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 200000,
+    openingSavingsPaise: 50000,
+  });
+
+  // 1. Income -> Allowance removes stale source; Allowance -> Income requires valid source
+  const incTx = store.logTransaction({
+    type: 'income',
+    bucket: 'upi',
+    source: 'freelance',
+    amountPaise: 75000,
+    effectiveDate: '2026-12-05',
+    note: 'Design sprint',
+  });
+  const editedAsAllowance = store.editEntry(incTx.entry.id, {
+    type: 'allowance',
+    bucket: 'cash',
+    amountPaise: 80000,
+    effectiveDate: '2026-12-06',
+    note: 'Updated stipend',
+  });
+  assertEqual(editedAsAllowance.type, 'allowance');
+  assertEqual(Object.prototype.hasOwnProperty.call(editedAsAllowance, 'source'), false, 'Stale source must be deleted on income->allowance transition');
+  assertEqual(editedAsAllowance.bucket, 'cash');
+  assertEqual(editedAsAllowance.amountPaise, 80000);
+  assertEqual(editedAsAllowance.note, 'Updated stipend');
+  assertEqual(
+    selectHistoryResults(store.getState(), { query: 'Freelance' }).totalMatchingCount,
+    0,
+    'History search must not match removed source after transition'
+  );
+
+  // Switching back allowance -> income without valid source rejects without mutating state
+  const stateBeforeInvalidSwitch = JSON.stringify(store.getState());
+  assertThrows(
+    () =>
+      store.editEntry(incTx.entry.id, {
+        type: 'income',
+        bucket: 'upi',
+        amountPaise: 80000,
+        effectiveDate: '2026-12-06',
+      }),
+    'Allowance->income transition without valid source must fail'
+  );
+  assertEqual(JSON.stringify(store.getState()), stateBeforeInvalidSwitch, 'Rejected allowance->income transition must leave state intact');
+
+  const backToIncome = store.editEntry(incTx.entry.id, {
+    type: 'income',
+    source: 'gift',
+    bucket: 'upi',
+    amountPaise: 85000,
+    effectiveDate: '2026-12-06',
+    note: 'Family gift',
+  });
+  assertEqual(backToIncome.type, 'income');
+  assertEqual(backToIncome.source, 'gift');
+
+  // 2. Expense with multiple linked refunds (partial split repayment in UPI + cash discount refund) + unrelated refund
+  const groupExp = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 100000, // ₹1,000
+    effectiveDate: '2026-12-10',
+    note: 'Hostel dinner',
+    split: { friendName: 'Rohan', owedPaise: 60000 },
+  });
+  const repayUpi = store.settleSplit({
+    splitId: groupExp.split.id,
+    amountPaise: 25000,
+    bucket: 'upi',
+    effectiveDate: '2026-12-12',
+    note: 'First share',
+  });
+  const cashRefund = store.logTransaction({
+    type: 'refund',
+    bucket: 'cash',
+    category: 'food_mess',
+    relatedEntryId: groupExp.entry.id,
+    relatedEffectiveDate: groupExp.entry.effectiveDate,
+    confirmCrossBucket: true,
+    amountPaise: 15000,
+    effectiveDate: '2026-12-15',
+    note: 'Cashback voucher',
+  });
+  const unrelatedExp = store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 30000,
+    effectiveDate: '2026-12-09',
+    note: 'Cab',
+  });
+  const unrelatedRefund = store.logTransaction({
+    type: 'refund',
+    bucket: 'cash',
+    category: 'travel',
+    relatedEntryId: unrelatedExp.entry.id,
+    relatedEffectiveDate: unrelatedExp.entry.effectiveDate,
+    confirmCrossBucket: false,
+    amountPaise: 5000,
+    effectiveDate: '2026-12-11',
+    note: 'Promo discount',
+  });
+
+  // Reject category change when linked refunds exist (no cascade, no partial mutation)
+  const snapshotBeforeCatErr = JSON.stringify(store.getState());
+  assertThrows(
+    () => store.editEntry(groupExp.entry.id, { category: 'entertainment' }),
+    'Category change on expense with linked refunds must reject'
+  );
+  assertEqual(JSON.stringify(store.getState()), snapshotBeforeCatErr);
+
+  // Reject chronological violation (moving date between linked refunds or after earliest refund)
+  assertThrows(
+    () => store.editEntry(groupExp.entry.id, { effectiveDate: '2026-12-13' }),
+    'Moving expense date later than earliest linked refund (2026-12-12) must reject'
+  );
+  assertEqual(JSON.stringify(store.getState()), snapshotBeforeCatErr);
+
+  // Moving date earlier (2026-12-08 <= 2026-12-12 & 2026-12-15) syncs BOTH linked refunds and split, leaving unrelated refund untouched
+  store.editEntry(groupExp.entry.id, { effectiveDate: '2026-12-08' });
+  const afterDateMove = store.getState();
+  assertEqual(afterDateMove.ledger.find((e) => e.id === repayUpi.id).relatedEffectiveDate, '2026-12-08');
+  assertEqual(afterDateMove.ledger.find((e) => e.id === cashRefund.entry.id).relatedEffectiveDate, '2026-12-08');
+  assertEqual(afterDateMove.splitRecords.find((s) => s.id === groupExp.split.id).effectiveDate, '2026-12-08');
+  assertEqual(afterDateMove.ledger.find((e) => e.id === unrelatedRefund.entry.id).relatedEffectiveDate, '2026-12-09');
+
+  // Wallet change (upi -> cash) updates confirmCrossBucket on BOTH linked refunds accurately (repayUpi -> true, cashRefund -> false)
+  store.editEntry(groupExp.entry.id, { bucket: 'cash' });
+  const afterBucketSwap = store.getState();
+  assertEqual(afterBucketSwap.ledger.find((e) => e.id === repayUpi.id).confirmCrossBucket, true, 'UPI repayment vs Cash expense becomes cross-bucket');
+  assertEqual(afterBucketSwap.ledger.find((e) => e.id === cashRefund.entry.id).confirmCrossBucket, false, 'Cash refund vs Cash expense is now same-bucket');
+
+  // Amount reduction guards: cannot drop below split.owedPaise or linked refunds sum; valid reduction preserves split outstanding
+  const snapshotBeforeAmtErr = JSON.stringify(store.getState());
+  assertThrows(
+    () => store.editEntry(groupExp.entry.id, { amountPaise: 50000 }), // < ₹600 owed
+    'Reducing expense below split.owedPaise must fail'
+  );
+  assertThrows(
+    () => store.editEntry(groupExp.entry.id, { split: { friendName: 'Rohan', owedPaise: 20000 } }), // < ₹250 repaid
+    'Reducing owedPaise below already repaid amount must fail'
+  );
+  assertEqual(JSON.stringify(store.getState()), snapshotBeforeAmtErr);
+
+  // Reduce expense to ₹750 with owed ₹550 (valid >= ₹250 repaid & >= ₹400 sum of linked refunds)
+  store.editEntry(groupExp.entry.id, {
+    amountPaise: 75000,
+    split: { friendName: 'Rohan M', owedPaise: 55000 },
+  });
+  const splitAfterEdit = deriveSplitRecordState(
+    store.getState().splitRecords.find((s) => s.id === groupExp.split.id),
+    store.getState().ledger
+  );
+  assertEqual(splitAfterEdit.repaidPaise, 25000);
+  assertEqual(splitAfterEdit.outstandingPaise, 30000);
+
+  // Reject unconfirmed cross-bucket refund edit directly via store API (preserves validation)
+  const snapshotBeforeCrossErr = JSON.stringify(store.getState());
+  assertThrows(
+    () => store.editEntry(cashRefund.entry.id, { bucket: 'upi', confirmCrossBucket: false }),
+    'Linked cross-bucket refund edit without confirmCrossBucket must reject'
+  );
+  assertEqual(JSON.stringify(store.getState()), snapshotBeforeCrossErr);
+
+  // 3. Adjustment & fixed_expense checks + storage failure rollback
+  const corrTx = store.logTransaction({
+    type: 'adjustment',
+    reason: 'correction',
+    direction: 'credit',
+    bucket: 'cash',
+    amountPaise: 12000,
+    effectiveDate: '2026-12-16',
+    note: 'Found cash note',
+  });
+  assertThrows(() => store.editEntry(corrTx.entry.id, { direction: 'debit' }), 'Adjustment direction must stay locked');
+
+  const billRule = store.addFixedRule({
+    title: 'Hostel Net',
+    defaultAmountPaise: 60000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 10,
+  });
+  const billInst = store.getState().fixedExpenseInstances['2026-12-01'].find((i) => i.ruleId === billRule.id);
+  const payBillTx = store.payFixedBill({
+    instanceId: billInst.instanceId,
+    amountPaise: 30000,
+    bucket: 'upi',
+    effectiveDate: '2026-12-10',
+    settleOnPayment: false,
+  });
+  assertThrows(() => store.editEntry(payBillTx.id, { category: 'shopping' }), 'Fixed bill payment category must stay locked');
+  store.editEntry(payBillTx.id, { amountPaise: 45000 });
+  assertEqual(
+    deriveFixedInstanceState(
+      store.getState().fixedExpenseInstances['2026-12-01'].find((i) => i.ruleId === billRule.id),
+      store.getState().ledger
+    ).remainingUnpaidPaise,
+    15000,
+    'Edited fixed_expense payment amount must recalculate remaining unpaid balance'
+  );
+
+  // Storage failure rolls back cleanly without corrupting memory or storage
+  const stateBeforeDiskErr = JSON.stringify(store.getState());
+  const rawBeforeDiskErr = mem.getItem(STORAGE_KEYS.PRIMARY);
+  failPrimaryWrites = true;
+  assertThrows(() => store.editEntry(groupExp.entry.id, { note: 'Should Rollback' }), 'Disk full must throw');
+  failPrimaryWrites = false;
+  assertEqual(JSON.stringify(store.getState()), stateBeforeDiskErr, 'In-memory state must roll back on storage failure');
+  assertEqual(mem.getItem(STORAGE_KEYS.PRIMARY), rawBeforeDiskErr, 'Persisted state must remain untouched on storage failure');
+
+  // Fresh store initialization retains all persisted edits
+  const reloadedStore = createStore({ storage: mem, getToday: () => today });
+  const initRes = reloadedStore.init();
+  assertEqual(initRes.status, 'loaded');
+  validateStateInvariants(reloadedStore.getState(), { today });
+  const reloadedGroup = reloadedStore.getState().ledger.find((e) => e.id === groupExp.entry.id);
+  assertEqual(reloadedGroup.amountPaise, 75000);
+  assertEqual(reloadedGroup.bucket, 'cash');
+  assertEqual(reloadedGroup.effectiveDate, '2026-12-08');
+  assertEqual(reloadedStore.getState().ledger.find((e) => e.id === incTx.entry.id).source, 'gift');
+});
+
+test('stage1 edit modal: refund destination wallet & cross-bucket, adjustment without category, fixed-expense locked fields, income/allowance switch, and repaid-split guards', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-20' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 200000,
+    openingUpiPaise: 300000,
+  });
+
+  const exp = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'academics',
+    amountPaise: 50000,
+    effectiveDate: '2026-12-10',
+    note: 'Textbooks',
+    split: { friendName: 'Meera', owedPaise: 25000 },
+  });
+  const repay = store.settleSplit({
+    splitId: exp.split.id,
+    amountPaise: 10000,
+    bucket: 'upi',
+    effectiveDate: '2026-12-12',
+    note: 'Partial Meera',
+  });
+  const adj = store.logTransaction({
+    type: 'adjustment',
+    reason: 'correction',
+    direction: 'debit',
+    bucket: 'cash',
+    amountPaise: 5000,
+    effectiveDate: '2026-12-14',
+    note: 'Cash discrepancy',
+  });
+  const inc = store.logTransaction({
+    type: 'income',
+    source: 'cashback',
+    bucket: 'upi',
+    amountPaise: 15000,
+    effectiveDate: '2026-12-15',
+    note: 'GPay reward',
+  });
+  const rule = store.addFixedRule({
+    title: 'Mess Dues',
+    defaultAmountPaise: 100000,
+    category: 'food_mess',
+    preferredBucket: 'upi',
+    dueDay: 5,
+  });
+  const billInst = store.getState().fixedExpenseInstances['2026-12-01'].find((i) => i.ruleId === rule.id);
+  const billPay = store.payFixedBill({
+    instanceId: billInst.instanceId,
+    amountPaise: 40000,
+    bucket: 'upi',
+    effectiveDate: '2026-12-11',
+    settleOnPayment: false,
+  });
+
+  const { cleanup } = mountUiTestHarness(store);
+  try {
+    // 1. Refund edit modal shows Destination Wallet, locks category, switches wallet & sets confirmCrossBucket
+    openEntryModal(store, { editingEntry: repay });
+    assertEqual(document.getElementById('entry-modal-title').textContent, 'Edit Repayment');
+    assert(document.body.textContent.includes('Destination Wallet'), 'Refund edit modal must label Destination Wallet');
+    assertEqual(document.getElementById('entry-refund-category').disabled, true, 'Refund category must be locked');
+    assertEqual(document.getElementById('entry-date').min, '2026-12-10', 'Linked refund date min must equal original expense date');
+    const walletSel = document.getElementById('entry-refund-bucket');
+    walletSel.value = 'cash';
+    walletSel.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('entry-amount').value = '150';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const updatedRepay = store.getState().ledger.find((e) => e.id === repay.id);
+    assertEqual(updatedRepay.bucket, 'cash');
+    assertEqual(updatedRepay.confirmCrossBucket, true, 'Switching linked refund wallet to Cash must set confirmCrossBucket = true');
+    assertEqual(updatedRepay.amountPaise, 15000);
+
+    // 1b. Unlinked refund edit modal preserves relatedEntryId: null, locks category, keeps confirmCrossBucket === false
+    const unlinkedRefundTx = store.logTransaction({
+      type: 'refund',
+      bucket: 'upi',
+      category: 'shopping',
+      relatedEntryId: null,
+      relatedEffectiveDate: null,
+      confirmCrossBucket: false,
+      amountPaise: 8000,
+      effectiveDate: '2026-12-16',
+      note: 'Store credit',
+    });
+    openEntryModal(store, { editingEntry: store.getState().ledger.find((e) => e.id === unlinkedRefundTx.entry.id) });
+    assertEqual(document.getElementById('entry-modal-title').textContent, 'Edit Refund');
+    assertEqual(document.getElementById('entry-refund-category').disabled, true);
+    const unlinkedWalletSel = document.getElementById('entry-refund-bucket');
+    unlinkedWalletSel.value = 'cash';
+    unlinkedWalletSel.dispatchEvent(new Event('change', { bubbles: true }));
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const updatedUnlinked = store.getState().ledger.find((e) => e.id === unlinkedRefundTx.entry.id);
+    assertEqual(updatedUnlinked.bucket, 'cash');
+    assertEqual(updatedUnlinked.relatedEntryId, null);
+    assertEqual(updatedUnlinked.confirmCrossBucket, false);
+
+    // 2. Adjustment edit modal has no expense category field and does not inject category property
+    openEntryModal(store, { editingEntry: store.getState().ledger.find((e) => e.id === adj.entry.id) });
+    assertEqual(document.getElementById('entry-modal-title').textContent, 'Edit Balance Adjustment');
+    assertEqual(document.getElementById('entry-adjustment-subtype').value, 'Correction (Debit -)');
+    document.getElementById('entry-amount').value = '75';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const updatedAdj = store.getState().ledger.find((e) => e.id === adj.entry.id);
+    assertEqual(updatedAdj.amountPaise, 7500);
+    assertEqual(Object.prototype.hasOwnProperty.call(updatedAdj, 'category'), false, 'Adjustment edit must never add a category field');
+
+    // 3. Fixed-expense edit modal displays bill title, locks category, and updates unpaid bill balance
+    openEntryModal(store, { editingEntry: store.getState().ledger.find((e) => e.id === billPay.id) });
+    assertEqual(document.getElementById('entry-modal-title').textContent, 'Edit Fixed Bill Payment');
+    assertEqual(document.getElementById('entry-fixed-title').value, 'Mess Dues');
+    assertEqual(document.getElementById('entry-fixed-category').disabled, true, 'Fixed bill payment category must stay locked');
+    document.getElementById('entry-amount').value = '700';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(
+      deriveFixedInstanceState(
+        store.getState().fixedExpenseInstances['2026-12-01'].find((i) => i.ruleId === rule.id),
+        store.getState().ledger
+      ).remainingUnpaidPaise,
+      30000
+    );
+
+    // 4. Income -> Allowance switch removes stale source in modal
+    openEntryModal(store, { editingEntry: store.getState().ledger.find((e) => e.id === inc.entry.id) });
+    const kindSel = document.getElementById('entry-income-kind');
+    kindSel.value = 'allowance';
+    kindSel.dispatchEvent(new Event('change', { bubbles: true }));
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const updatedInc = store.getState().ledger.find((e) => e.id === inc.entry.id);
+    assertEqual(updatedInc.type, 'allowance');
+    assertEqual(Object.prototype.hasOwnProperty.call(updatedInc, 'source'), false);
+
+    // 5. Repaid split expense locks splitToggle and category and prevents lowering owed below repaid
+    openEntryModal(store, { editingEntry: store.getState().ledger.find((e) => e.id === exp.entry.id) });
+    assertEqual(document.getElementById('entry-split-toggle').disabled, true, 'Split toggle must lock after repayments');
+    assertEqual(document.getElementById('entry-expense-category').disabled, true, 'Expense category must lock when linked refunds exist');
+    document.getElementById('entry-split-owed').value = '50';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assert(document.querySelector('#modal-root .form-error').hidden === false, 'Lowering owed below repaid must show visible form error');
+    document.querySelector('#modal-root button[aria-label="Close modal"]').click();
+  } finally {
+    cleanup();
+  }
+});
+
+test('stage1 modal a11y: Tab/Shift+Tab focus trap, Cancel/Escape/backdrop/Save focus restoration, History replacement-row focus, main fallback, and listener cleanup', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-20' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 200000,
+  });
+  const exp1 = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 25000,
+    effectiveDate: '2026-12-10',
+    note: 'Canteen thali',
+  });
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('history');
+
+    // 1. Focus trap (Tab & Shift+Tab) + Cancel focus restoration
+    const editBtn1 = document.querySelector(`.tx-row--history[data-entry-id="${CSS.escape(exp1.entry.id)}"] button[data-history-action="edit"]`);
+    editBtn1.focus();
+    editBtn1.click();
+
+    const modalCard = document.querySelector('#modal-root .modal-card');
+    const closeBtn = modalCard.querySelector('button[aria-label="Close modal"]');
+    const submitBtn = modalCard.querySelector('button[type="submit"]');
+    assert(Boolean(closeBtn) && Boolean(submitBtn));
+
+    // Shift+Tab from first element wraps to last (submitBtn)
+    closeBtn.focus();
+    const shiftTabEvent = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+    document.dispatchEvent(shiftTabEvent);
+    assertEqual(shiftTabEvent.defaultPrevented, true, 'Shift+Tab on first focusable must wrap');
+    assertEqual(document.activeElement, submitBtn);
+
+    // Tab from last element wraps to first (closeBtn)
+    const tabEvent = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    document.dispatchEvent(tabEvent);
+    assertEqual(tabEvent.defaultPrevented, true, 'Tab on last focusable must wrap');
+    assertEqual(document.activeElement, closeBtn);
+
+    // Cancel restores focus to editBtn1
+    modalCard.querySelector('button.btn--ghost').click();
+    assertEqual(document.querySelector('#modal-root').textContent, '');
+    assertEqual(document.activeElement, editBtn1, 'Cancel must restore focus to triggering button');
+
+    // 2. Escape closes & restores focus; re-opening avoids duplicate keydown handlers
+    editBtn1.focus();
+    editBtn1.click();
+    openEntryModal(store, { editingEntry: store.getState().ledger.find((e) => e.id === exp1.entry.id) });
+    const escEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    document.dispatchEvent(escEvent);
+    assertEqual(escEvent.defaultPrevented, true);
+    assertEqual(document.querySelector('#modal-root').textContent, '');
+    assertEqual(document.activeElement, editBtn1, 'Escape must restore focus cleanly');
+
+    // 3. Backdrop click closes & restores focus
+    editBtn1.focus();
+    editBtn1.click();
+    const backdrop = document.querySelector('#modal-root .modal-backdrop');
+    backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    assertEqual(document.activeElement, editBtn1, 'Backdrop click must restore focus');
+
+    // 4. Save triggers History full re-render (detaching editBtn1) and restores focus onto replacement row's Edit button
+    editBtn1.focus();
+    editBtn1.click();
+    document.getElementById('entry-note').value = 'Canteen thali edited';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(editBtn1.isConnected, false, 'Old row button should detach on full mountApp re-render');
+    const replacementEditBtn = document.querySelector(
+      `.tx-row--history[data-entry-id="${CSS.escape(exp1.entry.id)}"] button[data-history-action="edit"]`
+    );
+    assertEqual(document.activeElement, replacementEditBtn, 'Save must focus replacement row Edit button');
+
+    // 5. When filter hides edited row after Save, focus falls back safely inside #app-main (never body)
+    const searchInput = document.querySelector('.history-layout input[type="search"]');
+    searchInput.value = 'thali';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const filteredEditBtn = document.querySelector(
+      `.tx-row--history[data-entry-id="${CSS.escape(exp1.entry.id)}"] button[data-history-action="edit"]`
+    );
+    filteredEditBtn.focus();
+    filteredEditBtn.click();
+    document.getElementById('entry-note').value = 'Completely renamed';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assert(document.activeElement !== document.body, 'Fallback focus after row disappears must not drop to body');
+    assert(document.getElementById('app-main').contains(document.activeElement), 'Fallback focus must remain inside #app-main');
+  } finally {
+    cleanup();
+  }
+});
+
+test('stage1 edit history UI: edited values update cleanly, search drops removed source, and existing row actions & focus remain intact', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-20' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+  });
+  const incTx = store.logTransaction({
+    type: 'income',
+    source: 'freelance',
+    bucket: 'upi',
+    amountPaise: 60000,
+    effectiveDate: '2026-12-10',
+    note: 'Side project',
+  });
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('history');
+    const search = document.querySelector('.history-layout input[type="search"]');
+    search.value = 'Freelance';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 1);
+
+    // Edit income -> allowance, change amount & wallet -> Freelance search returns 0, updated entry visible under All
+    const rowEditBtn = document.querySelector('.tx-row--history button[data-history-action="edit"]');
+    rowEditBtn.focus();
+    rowEditBtn.click();
+    document.getElementById('entry-income-kind').value = 'allowance';
+    document.getElementById('entry-income-kind').dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('entry-income-bucket').value = 'cash';
+    document.getElementById('entry-amount').value = '950';
+    document.getElementById('entry-note').value = 'December allowance';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    assertEqual(document.querySelectorAll('.tx-row--history').length, 0, 'Old Freelance query must stop matching after transition to Allowance');
+    document.querySelector('.empty-state button').click(); // Clear All Filters
+    const updatedRow = document.querySelector(`.tx-row--history[data-entry-id="${CSS.escape(incTx.entry.id)}"]`);
+    assert(Boolean(updatedRow), 'Edited row must render under All');
+    assert(updatedRow.textContent.includes('Monthly Allowance'));
+    assert(updatedRow.textContent.includes('Cash'));
+    assert(updatedRow.textContent.includes('₹950.00'));
+    assert(updatedRow.textContent.includes('December allowance'));
+
+    // Existing row Delete -> Cancel focus restoration remains intact
+    const delBtn = updatedRow.querySelector('button[data-history-action="delete"]');
+    delBtn.focus();
+    delBtn.click();
+    assertEqual(document.activeElement?.dataset?.historyAction, 'cancel');
+    document.activeElement.click();
+    assertEqual(document.activeElement?.dataset?.historyAction, 'delete');
+  } finally {
+    cleanup();
+  }
 });
 
 export async function runFoundationTests() {

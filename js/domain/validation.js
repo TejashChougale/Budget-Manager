@@ -93,16 +93,28 @@ export function validateLedgerEntryShape(entry, { today } = {}) {
   switch (entry.type) {
     case 'allowance':
       assertEnum(entry.bucket, SPEND_BUCKETS, 'allowance.bucket');
+      if (entry.source !== undefined && entry.source !== null) {
+        throw new TypeError('Allowance entry cannot specify an income source');
+      }
+      if (entry.category !== undefined && entry.category !== null) {
+        throw new TypeError('Allowance entry cannot specify an expense category');
+      }
       break;
 
     case 'income':
       assertEnum(entry.bucket, SPEND_BUCKETS, 'income.bucket');
       assertEnum(entry.source, INCOME_SOURCES, 'income.source');
+      if (entry.category !== undefined && entry.category !== null) {
+        throw new TypeError('Income entry cannot specify an expense category');
+      }
       break;
 
     case 'expense':
       assertEnum(entry.bucket, SPEND_BUCKETS, 'expense.bucket');
       assertEnum(entry.category, EXPENSE_CATEGORIES, 'expense.category');
+      if (entry.source !== undefined && entry.source !== null) {
+        throw new TypeError('Expense entry cannot specify an income source');
+      }
       break;
 
     case 'fixed_expense':
@@ -156,6 +168,12 @@ export function validateLedgerEntryShape(entry, { today } = {}) {
     case 'adjustment':
       assertEnum(entry.reason, ADJUSTMENT_REASONS, 'adjustment.reason');
       assertEnum(entry.direction, ADJUSTMENT_DIRECTIONS, 'adjustment.direction');
+      if (entry.category !== undefined && entry.category !== null) {
+        throw new TypeError('Adjustment entry cannot specify an expense category');
+      }
+      if (entry.source !== undefined && entry.source !== null) {
+        throw new TypeError('Adjustment entry cannot specify an income source');
+      }
       if (entry.reason === 'opening_balance') {
         assertEnum(entry.bucket, BUCKETS, 'opening_balance.bucket');
         if (entry.direction !== 'credit') {

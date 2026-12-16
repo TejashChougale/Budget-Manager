@@ -1,7 +1,9 @@
 import { getEntryBucketDeltaBigInt } from '../../domain/balances.js';
 import { EXPENSE_CATEGORIES, INCOME_SOURCES } from '../../domain/constants.js';
+import { findFixedInstanceById } from '../../domain/fixedExpenses.js';
 import { formatPaiseINR, parseINRToPaise, toSafePaiseNumber } from '../../domain/money.js';
 import { getActivePeriod } from '../../domain/periods.js';
+import { deriveSplitRecordState } from '../../domain/splits.js';
 import { el, showToast } from '../dom.js';
 import {
   BUCKET_LABELS,
@@ -11,6 +13,14 @@ import {
 } from '../formatters.js';
 import { createIcon } from '../icons.js';
 
+const ADJUSTMENT_REASON_LABELS = Object.freeze({
+  opening_balance: 'Opening Balance',
+  reconciliation: 'Reconciliation',
+  correction: 'Correction',
+});
+
+let activeModalCleanup = null;
+
 function resolveTransferKind(fromBucket, toBucket) {
   if (fromBucket === toBucket) return null;
   if (toBucket === 'savings') return 'save';
@@ -18,8 +28,66 @@ function resolveTransferKind(fromBucket, toBucket) {
   return 'internal';
 }
 
+function getFocusableModalElements(container) {
+  if (!container) return [];
+  const candidates = Array.from(
+    container.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+    )
+  );
+  return candidates.filter((node) => {
+    if (node.hidden || node.closest('[hidden]') || node.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && node.isConnected) {
+      const style = window.getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function findFallbackMainTarget(originContext) {
+  const mainEl = document.getElementById('app-main');
+  if (!mainEl) return null;
+
+  if (originContext?.entryId) {
+    const escapedId =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(originContext.entryId)
+        : String(originContext.entryId).replace(/"/g, '\\"');
+    const rowEl = mainEl.querySelector(`.tx-row--history[data-entry-id="${escapedId}"]`);
+    if (rowEl) {
+      if (originContext.historyAction) {
+        const matchingBtn = rowEl.querySelector(
+          `button[data-history-action="${originContext.historyAction}"]`
+        );
+        if (matchingBtn && !matchingBtn.disabled) return matchingBtn;
+      }
+      const firstRowBtn = rowEl.querySelector('.tx-actions button:not([disabled])');
+      if (firstRowBtn) return firstRowBtn;
+    }
+  }
+
+  const target =
+    mainEl.querySelector('.history-layout input[type="search"]:not([disabled])') ||
+    mainEl.querySelector('.empty-state button:not([disabled])') ||
+    mainEl.querySelector('.recent-card .tx-row--interactive') ||
+    mainEl.querySelector(
+      'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+  if (target) return target;
+  if (!mainEl.hasAttribute('tabindex')) {
+    mainEl.setAttribute('tabindex', '-1');
+  }
+  return mainEl;
+}
+
 /**
- * Opens an accessible Liquid Glass modal for adding or editing Income, Expense (with optional Lent/Split), or Transfer.
+ * Opens an accessible modal for adding or editing Income, Expense (with optional Lent/Split),
+ * Transfer, Refund/Repayment (edit-only), Fixed Expense payment (edit-only), or Adjustment (edit-only).
  * Enforces all store & domain validations cleanly.
  *
  * @param {object} store
@@ -28,6 +96,10 @@ function resolveTransferKind(fromBucket, toBucket) {
 export function openEntryModal(store, { mode = 'expense', editingEntry = null } = {}) {
   const modalRoot = document.getElementById('modal-root');
   if (!modalRoot) return;
+
+  if (typeof activeModalCleanup === 'function') {
+    activeModalCleanup({ restoreFocus: false });
+  }
 
   const state = store.getState();
   const activePeriod = getActivePeriod(state);
@@ -39,22 +111,82 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
   const today = store.getToday();
   const balances = store.getBalances();
   const isEdit = Boolean(editingEntry);
+
+  const rawActiveEl =
+    typeof document !== 'undefined' &&
+    document.activeElement &&
+    document.activeElement !== document.body &&
+    document.activeElement !== document.documentElement
+      ? document.activeElement
+      : null;
+
+  const originRowEl = rawActiveEl?.closest?.('.tx-row--history');
+  const originContext = {
+    element: rawActiveEl,
+    entryId: editingEntry?.id ?? originRowEl?.dataset?.entryId ?? null,
+    historyAction:
+      rawActiveEl?.dataset?.historyAction ?? (isEdit && originRowEl ? 'edit' : null),
+  };
+
   const existingSplit = isEdit
     ? (state.splitRecords || []).find((s) => s.sourceEntryId === editingEntry.id) ?? null
     : null;
+  const derivedSplit = existingSplit
+    ? deriveSplitRecordState(existingSplit, state.ledger || [])
+    : null;
+  const linkedRefunds = isEdit
+    ? (state.ledger || []).filter((e) => e.type === 'refund' && e.relatedEntryId === editingEntry.id)
+    : [];
+  const hasLinkedRefunds = linkedRefunds.length > 0;
+  const earliestLinkedRefundDate = hasLinkedRefunds
+    ? linkedRefunds.reduce(
+        (minDate, r) => (r.effectiveDate < minDate ? r.effectiveDate : minDate),
+        linkedRefunds[0].effectiveDate
+      )
+    : null;
+
+  const refundOriginalEntry =
+    isEdit && editingEntry.type === 'refund' && editingEntry.relatedEntryId
+      ? (state.ledger || []).find((e) => e.id === editingEntry.relatedEntryId) ?? null
+      : null;
+  const fixedInstance =
+    isEdit && editingEntry.type === 'fixed_expense' && editingEntry.instanceId
+      ? findFixedInstanceById(state, editingEntry.instanceId)
+      : null;
+
+  const isSpecialEdit =
+    isEdit &&
+    (editingEntry.type === 'refund' ||
+      editingEntry.type === 'fixed_expense' ||
+      editingEntry.type === 'adjustment');
 
   let activeMode = isEdit
     ? editingEntry.type === 'allowance' || editingEntry.type === 'income'
       ? 'income'
       : editingEntry.type === 'transfer'
         ? 'transfer'
-        : 'expense'
+        : editingEntry.type === 'refund' ||
+            editingEntry.type === 'fixed_expense' ||
+            editingEntry.type === 'adjustment'
+          ? editingEntry.type
+          : 'expense'
     : mode;
 
   let pendingNegativeConfirm = false;
 
   const errorBox = el('div', { className: 'form-error', role: 'alert', hidden: true });
   const negativeWarningBox = el('div', { className: 'confirm-box', hidden: true });
+
+  const dateMin =
+    isEdit && editingEntry.type === 'refund' && editingEntry.relatedEffectiveDate
+      ? editingEntry.relatedEffectiveDate > activePeriod.startDate
+        ? editingEntry.relatedEffectiveDate
+        : activePeriod.startDate
+      : activePeriod.startDate;
+  const dateMax =
+    earliestLinkedRefundDate && earliestLinkedRefundDate < today
+      ? earliestLinkedRefundDate
+      : today;
 
   const amountInput = el('input', {
     id: 'entry-amount',
@@ -68,8 +200,8 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
   const dateInput = el('input', {
     id: 'entry-date',
     type: 'date',
-    min: activePeriod.startDate,
-    max: today,
+    min: dateMin,
+    max: dateMax,
     value: isEdit ? editingEntry.effectiveDate : today,
     required: true,
   });
@@ -117,17 +249,22 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
       'Cash'
     )
   );
-  const expenseCategorySelect = el('select', { id: 'entry-expense-category' });
+  const expenseCategorySelect = el('select', {
+    id: 'entry-expense-category',
+    disabled: isEdit && editingEntry.type === 'expense' && hasLinkedRefunds,
+  });
   for (const cat of EXPENSE_CATEGORIES) {
     expenseCategorySelect.appendChild(
       el('option', { value: cat, selected: isEdit && editingEntry.category === cat }, CATEGORY_LABELS[cat])
     );
   }
 
+  const splitHasRepayments = Boolean(derivedSplit && derivedSplit.repaidPaise > 0);
   const splitToggle = el('input', {
     id: 'entry-split-toggle',
     type: 'checkbox',
     checked: Boolean(existingSplit),
+    disabled: splitHasRepayments,
   });
   const splitFriendInput = el('input', {
     id: 'entry-split-friend',
@@ -155,12 +292,139 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     el(
       'span',
       { className: 'field-hint' },
-      'Full amount paid leaves your wallet now; use Settle Up in Bills & Splits when repaid.'
+      splitHasRepayments
+        ? `Already repaid: ${formatPaiseINR(derivedSplit.repaidPaise)}. Split cannot be removed and amount owed must remain at least ${formatPaiseINR(derivedSplit.repaidPaise)}.`
+        : 'Full amount paid leaves your wallet now; use Settle Up in Bills & Splits when repaid.'
     )
   );
   splitToggle.addEventListener('change', () => {
     splitFieldsWrap.hidden = !splitToggle.checked;
   });
+
+  // Refund / Repayment fields (edit-only)
+  const refundBucketSelect = el(
+    'select',
+    { id: 'entry-refund-bucket' },
+    el('option', { value: 'upi', selected: isEdit && editingEntry.bucket === 'upi' }, 'UPI'),
+    el('option', { value: 'cash', selected: isEdit && editingEntry.bucket === 'cash' }, 'Cash')
+  );
+  const refundCategorySelect = el('select', { id: 'entry-refund-category', disabled: true });
+  for (const cat of EXPENSE_CATEGORIES) {
+    refundCategorySelect.appendChild(
+      el('option', { value: cat, selected: isEdit && editingEntry.category === cat }, CATEGORY_LABELS[cat])
+    );
+  }
+  const refundCrossWalletHint = el('p', { className: 'field-hint' });
+  function syncRefundHint() {
+    if (!refundOriginalEntry) {
+      refundCrossWalletHint.textContent =
+        isEdit && editingEntry.relatedEntryId === null
+          ? 'Unlinked refund; destination wallet balance is credited.'
+          : '';
+      return;
+    }
+    const dest = refundBucketSelect.value;
+    const origBucket = refundOriginalEntry.bucket;
+    refundCrossWalletHint.textContent =
+      dest !== origBucket
+        ? `Cross-wallet destination confirmed: original transaction used ${BUCKET_LABELS[origBucket]}, crediting ${BUCKET_LABELS[dest]}.`
+        : `Matches original ${BUCKET_LABELS[origBucket]} wallet.`;
+  }
+  refundBucketSelect.addEventListener('change', syncRefundHint);
+  syncRefundHint();
+
+  const refundSection = el(
+    'div',
+    { className: 'modal-fields' },
+    el('div', { className: 'field' }, el('label', { for: 'entry-refund-bucket' }, 'Destination Wallet'), refundBucketSelect),
+    el(
+      'div',
+      { className: 'field' },
+      el('label', { for: 'entry-refund-category' }, 'Category (Locked)'),
+      refundCategorySelect,
+      el(
+        'span',
+        { className: 'field-hint' },
+        editingEntry?.relatedEntryId
+          ? 'Linked refunds and split repayments inherit the original transaction category.'
+          : 'Category is locked on edited refunds.'
+      )
+    ),
+    refundCrossWalletHint
+  );
+
+  // Fixed expense payment fields (edit-only)
+  const fixedBucketSelect = el(
+    'select',
+    { id: 'entry-fixed-bucket' },
+    el('option', { value: 'upi', selected: isEdit && editingEntry.bucket === 'upi' }, 'UPI'),
+    el('option', { value: 'cash', selected: isEdit && editingEntry.bucket === 'cash' }, 'Cash')
+  );
+  const fixedCategorySelect = el('select', { id: 'entry-fixed-category', disabled: true });
+  for (const cat of EXPENSE_CATEGORIES) {
+    fixedCategorySelect.appendChild(
+      el(
+        'option',
+        { value: cat, selected: isEdit && (fixedInstance?.category ?? editingEntry.category) === cat },
+        CATEGORY_LABELS[cat]
+      )
+    );
+  }
+  const fixedBillTitleText = fixedInstance?.titleSnapshot || editingEntry?.note || 'Fixed Monthly Bill';
+  const fixedSection = el(
+    'div',
+    { className: 'modal-fields' },
+    el(
+      'div',
+      { className: 'field' },
+      el('label', {}, 'Fixed Bill'),
+      el('input', {
+        id: 'entry-fixed-title',
+        type: 'text',
+        value: fixedBillTitleText,
+        readOnly: true,
+        'aria-readonly': 'true',
+      })
+    ),
+    el('div', { className: 'field' }, el('label', { for: 'entry-fixed-bucket' }, 'Payment Source'), fixedBucketSelect),
+    el(
+      'div',
+      { className: 'field' },
+      el('label', { for: 'entry-fixed-category' }, 'Category (Locked)'),
+      fixedCategorySelect,
+      el('span', { className: 'field-hint' }, 'Fixed bill category is tied to its monthly bill definition.')
+    )
+  );
+
+  // Balance adjustment fields (edit-only)
+  const adjustmentBucketSelect = el(
+    'select',
+    { id: 'entry-adjustment-bucket' },
+    el('option', { value: 'upi', selected: isEdit && editingEntry.bucket === 'upi' }, 'UPI'),
+    el('option', { value: 'cash', selected: isEdit && editingEntry.bucket === 'cash' }, 'Cash')
+  );
+  const adjustmentSubtypeLabel =
+    isEdit && editingEntry.type === 'adjustment'
+      ? `${ADJUSTMENT_REASON_LABELS[editingEntry.reason] || editingEntry.reason} (${editingEntry.direction === 'credit' ? 'Credit +' : 'Debit -'})`
+      : '';
+  const adjustmentSection = el(
+    'div',
+    { className: 'modal-fields' },
+    el(
+      'div',
+      { className: 'field' },
+      el('label', {}, 'Adjustment Type'),
+      el('input', {
+        id: 'entry-adjustment-subtype',
+        type: 'text',
+        value: adjustmentSubtypeLabel,
+        readOnly: true,
+        'aria-readonly': 'true',
+      }),
+      el('span', { className: 'field-hint' }, 'Adjustment subtype and credit/debit direction cannot be changed.')
+    ),
+    el('div', { className: 'field' }, el('label', { for: 'entry-adjustment-bucket' }, 'Wallet'), adjustmentBucketSelect)
+  );
 
   // Transfer fields
   const transferFromSelect = el(
@@ -214,7 +478,15 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     'div',
     { className: 'modal-fields' },
     el('div', { className: 'field' }, el('label', { for: 'entry-expense-bucket' }, 'Payment Source'), expenseBucketSelect),
-    el('div', { className: 'field' }, el('label', { for: 'entry-expense-category' }, 'Category'), expenseCategorySelect),
+    el(
+      'div',
+      { className: 'field' },
+      el('label', { for: 'entry-expense-category' }, hasLinkedRefunds ? 'Category (Locked)' : 'Category'),
+      expenseCategorySelect,
+      hasLinkedRefunds
+        ? el('span', { className: 'field-hint' }, 'Category cannot be changed after refunds or repayments are logged.')
+        : null
+    ),
     canUseSplit
       ? el(
           'div',
@@ -242,7 +514,12 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     transferHint
   );
 
-  const modeTabsEl = el('div', { className: 'segmented', role: 'tablist', 'aria-label': 'Transaction type' });
+  const modeTabsEl = el('div', {
+    className: 'segmented',
+    role: 'tablist',
+    'aria-label': 'Transaction type',
+    hidden: isSpecialEdit,
+  });
   const tabButtons = {};
 
   function setMode(nextMode) {
@@ -253,6 +530,9 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     incomeSection.hidden = nextMode !== 'income';
     expenseSection.hidden = nextMode !== 'expense';
     transferSection.hidden = nextMode !== 'transfer';
+    refundSection.hidden = nextMode !== 'refund';
+    fixedSection.hidden = nextMode !== 'fixed_expense';
+    adjustmentSection.hidden = nextMode !== 'adjustment';
 
     for (const [key, btn] of Object.entries(tabButtons)) {
       const active = key === nextMode;
@@ -282,13 +562,62 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
   }
   setMode(activeMode);
 
-  function closeModal() {
+  let closed = false;
+  function closeModal({ restoreFocus = true } = {}) {
+    if (closed) return;
+    closed = true;
+    if (activeModalCleanup === closeModal) {
+      activeModalCleanup = null;
+    }
+    const activeBeforeClear =
+      typeof document !== 'undefined' ? document.activeElement : null;
+    const focusWasInsideModal = Boolean(activeBeforeClear && modalRoot.contains(activeBeforeClear));
+    const focusDroppedToRoot =
+      !activeBeforeClear ||
+      activeBeforeClear === document.body ||
+      activeBeforeClear === document.documentElement;
+
     document.removeEventListener('keydown', onKeyDown);
     modalRoot.textContent = '';
+
+    if (restoreFocus && (focusWasInsideModal || focusDroppedToRoot)) {
+      if (originContext.element && originContext.element.isConnected) {
+        originContext.element.focus();
+      } else {
+        const fallbackEl = findFallbackMainTarget(originContext);
+        if (fallbackEl && typeof fallbackEl.focus === 'function') {
+          fallbackEl.focus();
+        }
+      }
+    }
   }
+  activeModalCleanup = closeModal;
 
   function onKeyDown(e) {
-    if (e.key === 'Escape') closeModal();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal({ restoreFocus: true });
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = getFocusableModalElements(modalCardEl);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement;
+      if (e.shiftKey) {
+        if (!modalCardEl.contains(current) || current === first) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!modalCardEl.contains(current) || current === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
   }
   document.addEventListener('keydown', onKeyDown);
 
@@ -319,6 +648,58 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
       };
     }
 
+    if (activeMode === 'refund') {
+      const nextBucket = refundBucketSelect.value;
+      const isLinked = editingEntry.relatedEntryId !== null;
+      return {
+        type: 'refund',
+        bucket: nextBucket,
+        category: editingEntry.category,
+        relatedEntryId: editingEntry.relatedEntryId,
+        relatedEffectiveDate: editingEntry.relatedEffectiveDate,
+        splitId: editingEntry.splitId,
+        confirmCrossBucket: isLinked
+          ? refundOriginalEntry
+            ? nextBucket !== refundOriginalEntry.bucket
+            : editingEntry.confirmCrossBucket
+          : false,
+        ...(editingEntry.reopenFixedBill !== undefined
+          ? { reopenFixedBill: Boolean(editingEntry.reopenFixedBill) }
+          : {}),
+        amountPaise,
+        effectiveDate,
+        periodKey,
+        note,
+      };
+    }
+
+    if (activeMode === 'fixed_expense') {
+      return {
+        type: 'fixed_expense',
+        bucket: fixedBucketSelect.value,
+        category: fixedInstance?.category ?? editingEntry.category,
+        instanceId: editingEntry.instanceId,
+        settleOnPayment: Boolean(editingEntry.settleOnPayment),
+        amountPaise,
+        effectiveDate,
+        periodKey,
+        note,
+      };
+    }
+
+    if (activeMode === 'adjustment') {
+      return {
+        type: 'adjustment',
+        reason: editingEntry.reason,
+        direction: editingEntry.direction,
+        bucket: adjustmentBucketSelect.value,
+        amountPaise,
+        effectiveDate,
+        periodKey,
+        note,
+      };
+    }
+
     if (activeMode === 'expense') {
       let split = isEdit ? null : undefined;
       if (canUseSplit && splitToggle.checked) {
@@ -330,13 +711,18 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
         if (owedPaise > amountPaise) {
           throw new Error('Amount owed by friend cannot exceed total expense amount.');
         }
+        if (derivedSplit && owedPaise < derivedSplit.repaidPaise) {
+          throw new Error(
+            `Amount owed cannot be less than already repaid amount (${formatPaiseINR(derivedSplit.repaidPaise)}).`
+          );
+        }
         split = { friendName, owedPaise };
       }
 
       return {
         type: isEdit ? editingEntry.type : 'expense',
         bucket: expenseBucketSelect.value,
-        category: expenseCategorySelect.value,
+        category: hasLinkedRefunds ? editingEntry.category : expenseCategorySelect.value,
         amountPaise,
         effectiveDate,
         periodKey,
@@ -464,19 +850,55 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
         { className: 'field' },
         el('label', { for: 'entry-date' }, 'Date'),
         dateInput,
-        el('span', { className: 'field-hint' }, `Allowed: ${activePeriod.startDate} to ${today}`)
+        el('span', { className: 'field-hint' }, `Allowed: ${dateMin} to ${dateMax}`)
       )
     ),
     incomeSection,
     expenseSection,
     transferSection,
+    refundSection,
+    fixedSection,
+    adjustmentSection,
     el('div', { className: 'field' }, el('label', { for: 'entry-note' }, 'Description (optional)'), noteInput),
     el(
       'div',
       { className: 'modal-actions' },
-      el('button', { type: 'button', className: 'btn btn--ghost', onClick: closeModal }, 'Cancel'),
+      el('button', { type: 'button', className: 'btn btn--ghost', onClick: () => closeModal({ restoreFocus: true }) }, 'Cancel'),
       el('button', { type: 'submit', className: 'btn btn--primary' }, isEdit ? 'Update' : 'Save')
     )
+  );
+
+  const modalTitleText = !isEdit
+    ? 'New Transaction'
+    : activeMode === 'refund'
+      ? editingEntry.splitId
+        ? 'Edit Repayment'
+        : 'Edit Refund'
+      : activeMode === 'fixed_expense'
+        ? 'Edit Fixed Bill Payment'
+        : activeMode === 'adjustment'
+          ? 'Edit Balance Adjustment'
+          : 'Edit Transaction';
+
+  const modalCardEl = el(
+    'div',
+    {
+      className: 'glass-card modal-card',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'entry-modal-title',
+    },
+    el(
+      'div',
+      { className: 'modal-header' },
+      el('h2', { id: 'entry-modal-title', className: 'card-title' }, modalTitleText),
+      el(
+        'button',
+        { type: 'button', className: 'icon-btn', 'aria-label': 'Close modal', onClick: () => closeModal({ restoreFocus: true }) },
+        createIcon('close', 18)
+      )
+    ),
+    form
   );
 
   const dialog = el(
@@ -484,29 +906,10 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     {
       className: 'modal-backdrop',
       onClick: (e) => {
-        if (e.target === dialog) closeModal();
+        if (e.target === dialog) closeModal({ restoreFocus: true });
       },
     },
-    el(
-      'div',
-      {
-        className: 'glass-card modal-card',
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-labelledby': 'entry-modal-title',
-      },
-      el(
-        'div',
-        { className: 'modal-header' },
-        el('h2', { id: 'entry-modal-title', className: 'card-title' }, isEdit ? 'Edit Transaction' : 'New Transaction'),
-        el(
-          'button',
-          { type: 'button', className: 'icon-btn', 'aria-label': 'Close modal', onClick: closeModal },
-          createIcon('close', 18)
-        )
-      ),
-      form
-    )
+    modalCardEl
   );
 
   modalRoot.textContent = '';

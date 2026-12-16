@@ -29,7 +29,7 @@ import {
   computeTotalAllocatedGoalsPaise,
   createSavingsGoalRecord,
 } from '../domain/goals.js';
-import { assertSafePaiseInt, toSafePaiseNumber } from '../domain/money.js';
+import { assertSafePaiseInt, formatPaiseINR, toSafePaiseNumber } from '../domain/money.js';
 import {
   advancePeriodsWithRollover,
   assertCycleStartDay,
@@ -632,20 +632,140 @@ export function createStore({
   }
 
   function editEntry(entryId, updates) {
+    if (typeof updates !== 'object' || updates === null || Array.isArray(updates)) {
+      throw new TypeError('Edit updates must be an object');
+    }
+
     return commitMutation((draft, today) => {
       const idx = draft.ledger.findIndex((e) => e.id === entryId);
       const previousEntry = idx >= 0 ? draft.ledger[idx] : null;
+      if (!previousEntry) {
+        throw new Error('Target entry does not exist');
+      }
+
       const { split: splitUpdate, ...entryUpdates } = structuredClone(updates);
+      const nowIso = new Date().toISOString();
+
+      const nextType =
+        entryUpdates.type !== undefined ? entryUpdates.type : previousEntry.type;
+      const isIncomeAllowanceSwitch =
+        (previousEntry.type === 'income' && nextType === 'allowance') ||
+        (previousEntry.type === 'allowance' && nextType === 'income');
+
+      if (nextType !== previousEntry.type && !isIncomeAllowanceSwitch) {
+        throw new TypeError(
+          `Cannot change transaction type from "${previousEntry.type}" to "${nextType}"`
+        );
+      }
+
+      if (previousEntry.type === 'adjustment') {
+        if (entryUpdates.reason !== undefined && entryUpdates.reason !== previousEntry.reason) {
+          throw new TypeError('Adjustment subtype cannot be changed');
+        }
+        if (entryUpdates.direction !== undefined && entryUpdates.direction !== previousEntry.direction) {
+          throw new TypeError('Adjustment direction cannot be changed');
+        }
+      }
+
+      if (previousEntry.type === 'fixed_expense') {
+        if (
+          entryUpdates.instanceId !== undefined &&
+          entryUpdates.instanceId !== previousEntry.instanceId
+        ) {
+          throw new Error('Cannot change fixed bill instance link after creation');
+        }
+        const inst = findFixedInstanceById(draft, previousEntry.instanceId);
+        if (inst && entryUpdates.category !== undefined && entryUpdates.category !== inst.category) {
+          throw new Error('Cannot change category of a fixed bill payment');
+        }
+      }
 
       const updated = {
         ...structuredClone(previousEntry),
         ...entryUpdates,
-        id: previousEntry?.id,
-        createdAt: previousEntry?.createdAt,
-        updatedAt: new Date().toISOString(),
+        id: previousEntry.id,
+        type: nextType,
+        createdAt: previousEntry.createdAt,
+        updatedAt: nowIso,
       };
+
+      if (previousEntry.recurringRuleId !== undefined) {
+        updated.recurringRuleId = previousEntry.recurringRuleId;
+      }
+      if (previousEntry.recurringScheduledDate !== undefined) {
+        updated.recurringScheduledDate = previousEntry.recurringScheduledDate;
+      }
+      if (previousEntry.type === 'fixed_expense') {
+        updated.instanceId = previousEntry.instanceId;
+      }
+      if (previousEntry.type === 'refund') {
+        updated.relatedEntryId = previousEntry.relatedEntryId;
+        updated.splitId = previousEntry.splitId;
+      }
+      if (previousEntry.type === 'adjustment') {
+        updated.reason = previousEntry.reason;
+        updated.direction = previousEntry.direction;
+        delete updated.category;
+        delete updated.source;
+      }
+
+      if (updated.type === 'allowance') {
+        delete updated.source;
+        delete updated.category;
+      } else if (updated.type === 'income') {
+        delete updated.category;
+      } else if (updated.type === 'expense') {
+        delete updated.source;
+      } else if (updated.type === 'transfer') {
+        delete updated.category;
+        delete updated.source;
+        if (
+          (entryUpdates.fromBucket !== undefined || entryUpdates.toBucket !== undefined) &&
+          entryUpdates.transferKind === undefined &&
+          updated.fromBucket !== updated.toBucket
+        ) {
+          if (updated.toBucket === 'savings') updated.transferKind = 'save';
+          else if (updated.fromBucket === 'savings') updated.transferKind = 'withdraw_savings';
+          else updated.transferKind = 'internal';
+        }
+      }
+
       if (typeof updated.note === 'string') {
         updated.note = updated.note.trim().slice(0, MAX_NOTE_LENGTH);
+      }
+
+      if (updated.type === 'refund') {
+        if (updated.relatedEntryId === null) {
+          updated.relatedEffectiveDate = null;
+          if (entryUpdates.confirmCrossBucket === undefined) {
+            updated.confirmCrossBucket = false;
+          }
+        } else {
+          const orig = draft.ledger.find((e) => e.id === updated.relatedEntryId);
+          if (!orig || (orig.type !== 'expense' && orig.type !== 'fixed_expense')) {
+            throw new Error('Linked original transaction does not exist');
+          }
+          if (entryUpdates.category !== undefined && entryUpdates.category !== orig.category) {
+            throw new Error(
+              'Cannot change category of a linked refund or repayment; it must match the original transaction'
+            );
+          }
+          updated.category = orig.category;
+          updated.relatedEffectiveDate = orig.effectiveDate;
+          if (updated.effectiveDate < orig.effectiveDate) {
+            throw new RangeError(
+              `Refund or repayment date (${updated.effectiveDate}) cannot precede original transaction date (${orig.effectiveDate})`
+            );
+          }
+          if (updated.bucket !== orig.bucket && updated.confirmCrossBucket !== true) {
+            throw new Error(
+              'Cross-wallet refund or repayment requires cross-bucket confirmation'
+            );
+          }
+          if (updated.bucket === orig.bucket && entryUpdates.confirmCrossBucket === undefined) {
+            updated.confirmCrossBucket = false;
+          }
+        }
       }
 
       validateEntryMutation({
@@ -656,25 +776,94 @@ export function createStore({
         today,
       });
 
-      draft.ledger[idx] = updated;
+      const linkedRefunds =
+        previousEntry.type === 'expense' || previousEntry.type === 'fixed_expense'
+          ? draft.ledger.filter((e) => e.type === 'refund' && e.relatedEntryId === entryId)
+          : [];
 
-      // Keep linked split record consistent on edit if provided or existing
+      if (linkedRefunds.length > 0) {
+        if (updated.category !== previousEntry.category) {
+          throw new Error(
+            'Cannot change category for a transaction that already has linked refunds or repayments'
+          );
+        }
+
+        let linkedRefundSumBig = 0n;
+        for (const r of linkedRefunds) {
+          linkedRefundSumBig += BigInt(r.amountPaise);
+          if (r.effectiveDate < updated.effectiveDate) {
+            throw new RangeError(
+              `Cannot set date to ${updated.effectiveDate}: linked refund/repayment on ${r.effectiveDate} cannot precede it`
+            );
+          }
+        }
+
+        if (BigInt(updated.amountPaise) < linkedRefundSumBig) {
+          throw new RangeError(
+            `Amount cannot be less than linked refunds/repayments (${formatPaiseINR(toSafePaiseNumber(linkedRefundSumBig, 'Linked refunds'))})`
+          );
+        }
+
+        for (const r of linkedRefunds) {
+          let touched = false;
+          if (
+            updated.effectiveDate !== previousEntry.effectiveDate &&
+            r.relatedEffectiveDate !== updated.effectiveDate
+          ) {
+            r.relatedEffectiveDate = updated.effectiveDate;
+            touched = true;
+          }
+          const expectedCrossBucket = r.bucket !== updated.bucket;
+          if (updated.bucket !== previousEntry.bucket && r.confirmCrossBucket !== expectedCrossBucket) {
+            r.confirmCrossBucket = expectedCrossBucket;
+            touched = true;
+          }
+          if (touched) {
+            r.updatedAt = nowIso;
+          }
+        }
+      }
+
+      // Check split updates and repayment bounds before mutating draft
       const splitIdx = draft.splitRecords.findIndex((s) => s.sourceEntryId === entryId);
+      const existingSplit = splitIdx >= 0 ? draft.splitRecords[splitIdx] : null;
+      const derivedSplit = existingSplit
+        ? deriveSplitRecordState(existingSplit, draft.ledger)
+        : null;
+
+      if (splitIdx >= 0 && updated.type !== 'expense') {
+        throw new Error('Cannot change type of an expense that has an attached split record');
+      }
+
       if (splitUpdate !== undefined && updated.type === 'expense') {
-        if (splitUpdate === null && splitIdx >= 0) {
-          const existingSplit = draft.splitRecords[splitIdx];
-          const derived = deriveSplitRecordState(existingSplit, draft.ledger);
-          if (derived.repaidPaise > 0) {
+        if (splitUpdate === null && existingSplit) {
+          if (derivedSplit.repaidPaise > 0) {
             throw new Error('Cannot remove split after repayments have been logged');
           }
           draft.splitRecords.splice(splitIdx, 1);
         } else if (splitUpdate !== null) {
-          const friendName = String(splitUpdate.friendName || '').trim();
-          assertSafePaiseInt(splitUpdate.owedPaise, { allowZero: false, allowNegative: false });
-          if (splitIdx >= 0) {
-            draft.splitRecords[splitIdx].friendName = friendName;
-            draft.splitRecords[splitIdx].owedPaise = splitUpdate.owedPaise;
-            draft.splitRecords[splitIdx].effectiveDate = updated.effectiveDate;
+          const friendName =
+            typeof splitUpdate.friendName === 'string' ? splitUpdate.friendName.trim() : '';
+          if (!friendName || friendName.length > MAX_FRIEND_NAME_LENGTH) {
+            throw new TypeError(`Friend name is required (max ${MAX_FRIEND_NAME_LENGTH} chars)`);
+          }
+          assertSafePaiseInt(splitUpdate.owedPaise, {
+            allowZero: false,
+            allowNegative: false,
+            label: 'split.owedPaise',
+          });
+          if (splitUpdate.owedPaise > updated.amountPaise) {
+            throw new RangeError('Amount owed by friend cannot exceed total expense amount');
+          }
+          if (derivedSplit && splitUpdate.owedPaise < derivedSplit.repaidPaise) {
+            throw new RangeError(
+              `Amount owed cannot be less than already repaid amount (${formatPaiseINR(derivedSplit.repaidPaise)})`
+            );
+          }
+          if (existingSplit) {
+            existingSplit.friendName = friendName;
+            existingSplit.owedPaise = splitUpdate.owedPaise;
+            existingSplit.effectiveDate = updated.effectiveDate;
           } else {
             draft.splitRecords.push({
               id: generateId('split'),
@@ -682,14 +871,20 @@ export function createStore({
               friendName,
               owedPaise: splitUpdate.owedPaise,
               effectiveDate: updated.effectiveDate,
-              createdAt: new Date().toISOString(),
+              createdAt: nowIso,
             });
           }
         }
-      } else if (splitIdx >= 0) {
-        draft.splitRecords[splitIdx].effectiveDate = updated.effectiveDate;
+      } else if (existingSplit) {
+        if (existingSplit.owedPaise > updated.amountPaise) {
+          throw new RangeError(
+            `Total expense amount cannot be less than the split amount owed (${formatPaiseINR(existingSplit.owedPaise)})`
+          );
+        }
+        existingSplit.effectiveDate = updated.effectiveDate;
       }
 
+      draft.ledger[idx] = updated;
       return updated;
     });
   }
