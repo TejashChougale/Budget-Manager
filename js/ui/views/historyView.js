@@ -250,7 +250,7 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     const isConfirming = confirmDeleteId === entry.id;
     const actionsEl = el('div', { className: 'tx-actions' });
 
-    if (permissions.editable || permissions.deletable) {
+    if (permissions.editable || permissions.deletable || permissions.duplicable) {
       if (isConfirming && permissions.deletable) {
         actionsEl.append(
           el(
@@ -299,6 +299,22 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
           )
         );
       } else {
+        if (permissions.duplicable) {
+          actionsEl.appendChild(
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'icon-btn',
+                'data-history-action': 'duplicate',
+                'aria-label': `Duplicate ${info.title}`,
+                title: 'Duplicate transaction',
+                onClick: () => onOpenEntryModal({ duplicatingEntry: entry }),
+              },
+              createIcon('copy', 15)
+            )
+          );
+        }
         if (permissions.editable) {
           actionsEl.appendChild(
             el(

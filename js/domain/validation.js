@@ -27,7 +27,7 @@ import {
 import { addDays, isValidCivilDate } from './dates.js';
 import { deriveFixedInstanceState } from './fixedExpenses.js';
 import { assertSafePaiseInt, sumPaiseBigInt, toSafePaiseNumber } from './money.js';
-import { assertCycleStartDay, getSortedPeriods } from './periods.js';
+import { assertCycleStartDay, getActivePeriod, getSortedPeriods } from './periods.js';
 import {
   validateRecurringOccurrencesCollection,
   validateRecurringRulesCollection,
@@ -678,4 +678,206 @@ export function validateEntryMutation({ state, action, entry, previousEntry, tod
       );
     }
   }
+}
+
+export const DUPLICABLE_LEDGER_ENTRY_TYPES = Object.freeze([
+  'expense',
+  'income',
+  'allowance',
+  'transfer',
+]);
+
+export const DUPLICABLE_TRANSFER_KINDS = Object.freeze([
+  'internal',
+  'save',
+  'withdraw_savings',
+]);
+
+const CREATE_ENTRY_ALLOWED_FIELDS = Object.freeze({
+  allowance: ['type', 'amountPaise', 'effectiveDate', 'periodKey', 'note', 'bucket'],
+  income: ['type', 'amountPaise', 'effectiveDate', 'periodKey', 'note', 'bucket', 'source'],
+  expense: ['type', 'amountPaise', 'effectiveDate', 'periodKey', 'note', 'bucket', 'category'],
+  transfer: [
+    'type',
+    'amountPaise',
+    'effectiveDate',
+    'periodKey',
+    'note',
+    'transferKind',
+    'fromBucket',
+    'toBucket',
+  ],
+  fixed_expense: [
+    'type',
+    'amountPaise',
+    'effectiveDate',
+    'periodKey',
+    'note',
+    'bucket',
+    'category',
+    'instanceId',
+    'settleOnPayment',
+  ],
+  refund: [
+    'type',
+    'amountPaise',
+    'effectiveDate',
+    'periodKey',
+    'note',
+    'bucket',
+    'category',
+    'relatedEntryId',
+    'relatedEffectiveDate',
+    'splitId',
+    'confirmCrossBucket',
+    'reopenFixedBill',
+  ],
+  adjustment: ['type', 'amountPaise', 'effectiveDate', 'periodKey', 'note', 'reason', 'direction', 'bucket'],
+});
+
+const FALLBACK_CREATE_FIELDS = Object.freeze(['type', 'amountPaise', 'effectiveDate', 'periodKey', 'note']);
+
+/**
+ * Strips system-managed, recurring, and cross-type fields from standard creation inputs
+ * while preserving legitimate fixed_expense and refund fields needed by existing callers.
+ *
+ * @param {object} rawFields
+ * @returns {object}
+ */
+export function sanitizeCreateEntryFields(rawFields) {
+  if (!isPlainObject(rawFields)) {
+    throw new TypeError('Transaction input must be an object');
+  }
+  const allowedKeys = Object.prototype.hasOwnProperty.call(CREATE_ENTRY_ALLOWED_FIELDS, rawFields.type)
+    ? CREATE_ENTRY_ALLOWED_FIELDS[rawFields.type]
+    : FALLBACK_CREATE_FIELDS;
+  const clean = {};
+  for (const key of allowedKeys) {
+    if (Object.prototype.hasOwnProperty.call(rawFields, key) && rawFields[key] !== undefined) {
+      clean[key] = rawFields[key];
+    }
+  }
+  return clean;
+}
+
+/**
+ * Returns whether a historical or active ledger entry can be duplicated into a new transaction.
+ *
+ * @param {object | null | undefined} entry
+ * @param {object | null | undefined} [state]
+ * @returns {{ duplicable: boolean, reason: string | null }}
+ */
+export function isEntryDuplicable(entry, state = null) {
+  if (!isPlainObject(entry)) {
+    return { duplicable: false, reason: 'Transaction data is unavailable.' };
+  }
+  if (entry.type === 'fixed_expense') {
+    return { duplicable: false, reason: 'Fixed bill payments cannot be duplicated.' };
+  }
+  if (entry.type === 'refund') {
+    return { duplicable: false, reason: 'Refunds and split repayments cannot be duplicated.' };
+  }
+  if (entry.type === 'adjustment') {
+    return { duplicable: false, reason: 'Balance adjustments cannot be duplicated.' };
+  }
+  if (entry.type === 'transfer') {
+    if (entry.transferKind === 'rollover_sweep') {
+      return { duplicable: false, reason: 'Period rollover sweeps cannot be duplicated.' };
+    }
+    if (!DUPLICABLE_TRANSFER_KINDS.includes(entry.transferKind)) {
+      return { duplicable: false, reason: 'This transfer type cannot be duplicated.' };
+    }
+  } else if (!DUPLICABLE_LEDGER_ENTRY_TYPES.includes(entry.type)) {
+    return { duplicable: false, reason: 'This transaction type cannot be duplicated.' };
+  }
+
+  if (state !== null && state !== undefined) {
+    const activePeriod = getActivePeriod(state);
+    if (!activePeriod) {
+      return { duplicable: false, reason: 'Complete onboarding with an active period before duplicating.' };
+    }
+  }
+
+  return { duplicable: true, reason: null };
+}
+
+/**
+ * Builds a clean standalone creation draft (defaulted to today and activePeriod) from a source entry,
+ * stripping IDs, timestamps, original period/date, recurring metadata, and repayment history.
+ *
+ * @param {object} sourceEntry
+ * @param {{ state?: object | null, splitRecords?: Array<object> | null, activePeriod?: object | null, today: string }} opts
+ * @returns {object}
+ */
+export function buildDuplicateEntryDraft(
+  sourceEntry,
+  { state = null, splitRecords = null, activePeriod = null, today = null } = {}
+) {
+  const eligibility = isEntryDuplicable(sourceEntry, state);
+  if (!eligibility.duplicable) {
+    throw new Error(eligibility.reason || 'Transaction cannot be duplicated');
+  }
+
+  const resolvedPeriod = activePeriod ?? (state ? getActivePeriod(state) : null);
+  if (!resolvedPeriod || resolvedPeriod.status !== 'active') {
+    throw new Error('An active period is required to duplicate a transaction');
+  }
+  if (!isValidCivilDate(today)) {
+    throw new TypeError(`Valid civil date is required for duplicate transaction (got "${today}")`);
+  }
+  if (today < resolvedPeriod.startDate || today > resolvedPeriod.endDate) {
+    throw new RangeError(
+      `Today (${today}) falls outside active period "${resolvedPeriod.periodKey}" [${resolvedPeriod.startDate}, ${resolvedPeriod.endDate}]`
+    );
+  }
+
+  const note =
+    typeof sourceEntry.note === 'string'
+      ? sourceEntry.note.trim().slice(0, MAX_NOTE_LENGTH)
+      : '';
+
+  const draft = sanitizeCreateEntryFields({
+    ...sourceEntry,
+    effectiveDate: today,
+    periodKey: resolvedPeriod.periodKey,
+    note,
+  });
+
+  validateLedgerEntryShape(
+    {
+      ...draft,
+      id: 'dup_preview',
+      createdAt: '2000-01-01T00:00:00.000Z',
+      updatedAt: '2000-01-01T00:00:00.000Z',
+    },
+    { today }
+  );
+
+  if (sourceEntry.type === 'expense') {
+    const resolvedSplits = Array.isArray(splitRecords)
+      ? splitRecords
+      : Array.isArray(state?.splitRecords)
+        ? state.splitRecords
+        : [];
+    const linkedSplit = resolvedSplits.find((s) => s && s.sourceEntryId === sourceEntry.id);
+    if (linkedSplit) {
+      const friendName =
+        typeof linkedSplit.friendName === 'string'
+          ? linkedSplit.friendName.trim().slice(0, MAX_FRIEND_NAME_LENGTH)
+          : '';
+      if (
+        friendName &&
+        Number.isSafeInteger(linkedSplit.owedPaise) &&
+        linkedSplit.owedPaise > 0 &&
+        linkedSplit.owedPaise <= draft.amountPaise
+      ) {
+        draft.split = {
+          friendName,
+          owedPaise: linkedSplit.owedPaise,
+        };
+      }
+    }
+  }
+
+  return draft;
 }

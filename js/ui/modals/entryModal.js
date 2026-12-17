@@ -1,9 +1,11 @@
-import { getEntryBucketDeltaBigInt } from '../../domain/balances.js';
+import { computeBucketBalances, getEntryBucketDeltaBigInt } from '../../domain/balances.js';
 import { EXPENSE_CATEGORIES, INCOME_SOURCES } from '../../domain/constants.js';
+import { isValidCivilDate } from '../../domain/dates.js';
 import { findFixedInstanceById } from '../../domain/fixedExpenses.js';
 import { formatPaiseINR, parseINRToPaise, toSafePaiseNumber } from '../../domain/money.js';
-import { getActivePeriod } from '../../domain/periods.js';
+import { advancePeriodsWithRollover, getActivePeriod } from '../../domain/periods.js';
 import { deriveSplitRecordState } from '../../domain/splits.js';
+import { buildDuplicateEntryDraft, isEntryDuplicable } from '../../domain/validation.js';
 import { el, showToast } from '../dom.js';
 import {
   BUCKET_LABELS,
@@ -86,14 +88,14 @@ function findFallbackMainTarget(originContext) {
 }
 
 /**
- * Opens an accessible modal for adding or editing Income, Expense (with optional Lent/Split),
+ * Opens an accessible modal for adding, editing, or duplicating Income, Expense (with optional Lent/Split),
  * Transfer, Refund/Repayment (edit-only), Fixed Expense payment (edit-only), or Adjustment (edit-only).
  * Enforces all store & domain validations cleanly.
  *
  * @param {object} store
- * @param {{ mode?: 'income' | 'expense' | 'transfer', editingEntry?: object | null }} opts
+ * @param {{ mode?: 'income' | 'expense' | 'transfer', editingEntry?: object | null, duplicatingEntry?: object | null }} opts
  */
-export function openEntryModal(store, { mode = 'expense', editingEntry = null } = {}) {
+export function openEntryModal(store, { mode = 'expense', editingEntry = null, duplicatingEntry = null } = {}) {
   const modalRoot = document.getElementById('modal-root');
   if (!modalRoot) return;
 
@@ -101,16 +103,10 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     activeModalCleanup({ restoreFocus: false });
   }
 
-  const state = store.getState();
-  const activePeriod = getActivePeriod(state);
-  if (!activePeriod) {
-    showToast('Complete onboarding first.', 'warning');
+  if (editingEntry && duplicatingEntry) {
+    showToast('Cannot edit and duplicate a transaction at the same time.', 'danger');
     return;
   }
-
-  const today = store.getToday();
-  const balances = store.getBalances();
-  const isEdit = Boolean(editingEntry);
 
   const rawActiveEl =
     typeof document !== 'undefined' &&
@@ -123,17 +119,111 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
   const originRowEl = rawActiveEl?.closest?.('.tx-row--history');
   const originContext = {
     element: rawActiveEl,
-    entryId: editingEntry?.id ?? originRowEl?.dataset?.entryId ?? null,
+    entryId: editingEntry?.id ?? duplicatingEntry?.id ?? originRowEl?.dataset?.entryId ?? null,
     historyAction:
-      rawActiveEl?.dataset?.historyAction ?? (isEdit && originRowEl ? 'edit' : null),
+      rawActiveEl?.dataset?.historyAction ??
+      (editingEntry ? 'edit' : duplicatingEntry ? 'duplicate' : null),
   };
+
+  let state = store.getState();
+  let activePeriod = getActivePeriod(state);
+  if (!activePeriod) {
+    showToast('Complete onboarding first.', 'warning');
+    return;
+  }
+
+  const today = store.getToday();
+  const isEdit = Boolean(editingEntry);
+  const isDuplicate = Boolean(duplicatingEntry);
+
+  function abortDuplicateOpen(message, tone = 'warning', restoreAfterSync = false) {
+    showToast(message, tone);
+    if (restoreAfterSync && originContext.element && !originContext.element.isConnected) {
+      findFallbackMainTarget(originContext)?.focus?.();
+    }
+  }
+
+  let duplicateSource = null;
+  let duplicateDraft = null;
+  if (isDuplicate) {
+    const initialSource =
+      (state.ledger || []).find((entry) => entry.id === duplicatingEntry?.id) ?? null;
+    if (!initialSource) {
+      abortDuplicateOpen('Transaction no longer exists and cannot be duplicated.');
+      return;
+    }
+
+    const initialEligibility = isEntryDuplicable(initialSource, state);
+    if (!initialEligibility.duplicable) {
+      abortDuplicateOpen(initialEligibility.reason || 'This transaction cannot be duplicated.');
+      return;
+    }
+
+    let periodSynced = false;
+    if (activePeriod.endDate < today && typeof store.syncPeriodsToDate === 'function') {
+      try {
+        store.syncPeriodsToDate(today);
+        periodSynced = true;
+        state = store.getState();
+        activePeriod = getActivePeriod(state);
+      } catch (err) {
+        abortDuplicateOpen(err?.message || 'Unable to advance expired period.', 'danger');
+        return;
+      }
+      if (!activePeriod) {
+        abortDuplicateOpen('Complete onboarding first.', 'warning', periodSynced);
+        return;
+      }
+    }
+
+    duplicateSource = periodSynced
+      ? (state.ledger || []).find((entry) => entry.id === duplicatingEntry.id) ?? null
+      : initialSource;
+    if (!duplicateSource) {
+      abortDuplicateOpen('Transaction no longer exists and cannot be duplicated.', 'warning', periodSynced);
+      return;
+    }
+
+    const eligibility = isEntryDuplicable(duplicateSource, state);
+    if (!eligibility.duplicable) {
+      abortDuplicateOpen(
+        eligibility.reason || 'This transaction cannot be duplicated.',
+        'warning',
+        periodSynced
+      );
+      return;
+    }
+
+    try {
+      duplicateDraft = buildDuplicateEntryDraft(duplicateSource, {
+        state,
+        activePeriod,
+        today,
+      });
+    } catch (err) {
+      abortDuplicateOpen(
+        err?.message || 'Unable to prepare duplicate transaction.',
+        'danger',
+        periodSynced
+      );
+      return;
+    }
+  }
+
+  const balances = store.getBalances();
+
+  const prefillEntry = isEdit ? editingEntry : isDuplicate ? duplicateDraft : null;
+  const hasPrefill = Boolean(prefillEntry);
 
   const existingSplit = isEdit
     ? (state.splitRecords || []).find((s) => s.sourceEntryId === editingEntry.id) ?? null
-    : null;
-  const derivedSplit = existingSplit
-    ? deriveSplitRecordState(existingSplit, state.ledger || [])
-    : null;
+    : isDuplicate && duplicateDraft?.split
+      ? { friendName: duplicateDraft.split.friendName, owedPaise: duplicateDraft.split.owedPaise }
+      : null;
+  const derivedSplit =
+    isEdit && existingSplit
+      ? deriveSplitRecordState(existingSplit, state.ledger || [])
+      : null;
   const linkedRefunds = isEdit
     ? (state.ledger || []).filter((e) => e.type === 'refund' && e.relatedEntryId === editingEntry.id)
     : [];
@@ -160,15 +250,15 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
       editingEntry.type === 'fixed_expense' ||
       editingEntry.type === 'adjustment');
 
-  let activeMode = isEdit
-    ? editingEntry.type === 'allowance' || editingEntry.type === 'income'
+  let activeMode = hasPrefill
+    ? prefillEntry.type === 'allowance' || prefillEntry.type === 'income'
       ? 'income'
-      : editingEntry.type === 'transfer'
+      : prefillEntry.type === 'transfer'
         ? 'transfer'
-        : editingEntry.type === 'refund' ||
-            editingEntry.type === 'fixed_expense' ||
-            editingEntry.type === 'adjustment'
-          ? editingEntry.type
+        : prefillEntry.type === 'refund' ||
+            prefillEntry.type === 'fixed_expense' ||
+            prefillEntry.type === 'adjustment'
+          ? prefillEntry.type
           : 'expense'
     : mode;
 
@@ -193,7 +283,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     type: 'text',
     inputMode: 'decimal',
     placeholder: 'e.g. 120 or 1,200.50',
-    value: isEdit ? paiseToEditableString(editingEntry.amountPaise) : '',
+    value: hasPrefill ? paiseToEditableString(prefillEntry.amountPaise) : '',
     required: true,
   });
 
@@ -211,27 +301,27 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     type: 'text',
     maxLength: 140,
     placeholder: 'Optional note (e.g. Canteen lunch)',
-    value: isEdit ? editingEntry.note || '' : '',
+    value: hasPrefill ? prefillEntry.note || '' : '',
   });
 
   // Income fields
   const incomeKindSelect = el(
     'select',
-    { id: 'entry-income-kind' },
-    el('option', { value: 'allowance', selected: isEdit && editingEntry.type === 'allowance' }, 'Monthly Allowance'),
-    el('option', { value: 'income', selected: !isEdit || editingEntry.type === 'income' }, 'Extra Income')
+    { id: 'entry-income-kind', disabled: isDuplicate },
+    el('option', { value: 'allowance', selected: hasPrefill && prefillEntry.type === 'allowance' }, 'Monthly Allowance'),
+    el('option', { value: 'income', selected: !hasPrefill || prefillEntry.type === 'income' }, 'Extra Income')
   );
   const incomeSourceSelect = el('select', { id: 'entry-income-source' });
   for (const src of INCOME_SOURCES) {
     incomeSourceSelect.appendChild(
-      el('option', { value: src, selected: isEdit && editingEntry.source === src }, INCOME_SOURCE_LABELS[src])
+      el('option', { value: src, selected: hasPrefill && prefillEntry.source === src }, INCOME_SOURCE_LABELS[src])
     );
   }
   const incomeBucketSelect = el(
     'select',
     { id: 'entry-income-bucket' },
-    el('option', { value: 'upi', selected: isEdit ? editingEntry.bucket === 'upi' : true }, 'UPI'),
-    el('option', { value: 'cash', selected: isEdit && editingEntry.bucket === 'cash' }, 'Cash')
+    el('option', { value: 'upi', selected: hasPrefill ? prefillEntry.bucket === 'upi' : true }, 'UPI'),
+    el('option', { value: 'cash', selected: hasPrefill && prefillEntry.bucket === 'cash' }, 'Cash')
   );
 
   // Expense fields + Lent / Split with Friend
@@ -240,12 +330,12 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     { id: 'entry-expense-bucket' },
     el(
       'option',
-      { value: 'upi', selected: (isEdit ? editingEntry.bucket : state.settings.defaultSpendBucket) === 'upi' },
+      { value: 'upi', selected: (hasPrefill ? prefillEntry.bucket : state.settings.defaultSpendBucket) === 'upi' },
       'UPI'
     ),
     el(
       'option',
-      { value: 'cash', selected: (isEdit ? editingEntry.bucket : state.settings.defaultSpendBucket) === 'cash' },
+      { value: 'cash', selected: (hasPrefill ? prefillEntry.bucket : state.settings.defaultSpendBucket) === 'cash' },
       'Cash'
     )
   );
@@ -255,7 +345,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
   });
   for (const cat of EXPENSE_CATEGORIES) {
     expenseCategorySelect.appendChild(
-      el('option', { value: cat, selected: isEdit && editingEntry.category === cat }, CATEGORY_LABELS[cat])
+      el('option', { value: cat, selected: hasPrefill && prefillEntry.category === cat }, CATEGORY_LABELS[cat])
     );
   }
 
@@ -294,7 +384,9 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
       { className: 'field-hint' },
       splitHasRepayments
         ? `Already repaid: ${formatPaiseINR(derivedSplit.repaidPaise)}. Split cannot be removed and amount owed must remain at least ${formatPaiseINR(derivedSplit.repaidPaise)}.`
-        : 'Full amount paid leaves your wallet now; use Settle Up in Bills & Splits when repaid.'
+        : isDuplicate && existingSplit
+          ? 'New split will start open with ₹0 repaid; existing repayments are not copied.'
+          : 'Full amount paid leaves your wallet now; use Settle Up in Bills & Splits when repaid.'
     )
   );
   splitToggle.addEventListener('change', () => {
@@ -430,16 +522,16 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
   const transferFromSelect = el(
     'select',
     { id: 'entry-transfer-from' },
-    el('option', { value: 'upi', selected: !isEdit || editingEntry.fromBucket === 'upi' }, 'UPI'),
-    el('option', { value: 'cash', selected: isEdit && editingEntry.fromBucket === 'cash' }, 'Cash'),
-    el('option', { value: 'savings', selected: isEdit && editingEntry.fromBucket === 'savings' }, 'Savings')
+    el('option', { value: 'upi', selected: !hasPrefill || prefillEntry.type !== 'transfer' || prefillEntry.fromBucket === 'upi' }, 'UPI'),
+    el('option', { value: 'cash', selected: hasPrefill && prefillEntry.fromBucket === 'cash' }, 'Cash'),
+    el('option', { value: 'savings', selected: hasPrefill && prefillEntry.fromBucket === 'savings' }, 'Savings')
   );
   const transferToSelect = el(
     'select',
     { id: 'entry-transfer-to' },
-    el('option', { value: 'savings', selected: !isEdit || editingEntry.toBucket === 'savings' }, 'Savings'),
-    el('option', { value: 'cash', selected: isEdit && editingEntry.toBucket === 'cash' }, 'Cash'),
-    el('option', { value: 'upi', selected: isEdit && editingEntry.toBucket === 'upi' }, 'UPI')
+    el('option', { value: 'savings', selected: !hasPrefill || prefillEntry.type !== 'transfer' || prefillEntry.toBucket === 'savings' }, 'Savings'),
+    el('option', { value: 'cash', selected: hasPrefill && prefillEntry.toBucket === 'cash' }, 'Cash'),
+    el('option', { value: 'upi', selected: hasPrefill && prefillEntry.toBucket === 'upi' }, 'UPI')
   );
   const transferHint = el('p', { className: 'field-hint' });
 
@@ -473,7 +565,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
     el('div', { className: 'field' }, el('label', { for: 'entry-income-bucket' }, 'Destination Wallet'), incomeBucketSelect)
   );
 
-  const canUseSplit = !isEdit || editingEntry.type === 'expense';
+  const canUseSplit = !hasPrefill || prefillEntry.type === 'expense';
   const expenseSection = el(
     'div',
     { className: 'modal-fields' },
@@ -552,7 +644,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
         type: 'button',
         role: 'tab',
         className: 'segmented__btn',
-        disabled: isEdit && key !== activeMode,
+        disabled: (isEdit || isDuplicate) && key !== activeMode,
         onClick: () => setMode(key),
       },
       label
@@ -621,10 +713,22 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
   }
   document.addEventListener('keydown', onKeyDown);
 
+  function shouldSyncExpiredAdd(effectiveDate) {
+    return (
+      !isEdit &&
+      !isDuplicate &&
+      activePeriod.endDate < today &&
+      isValidCivilDate(effectiveDate) &&
+      effectiveDate > activePeriod.endDate &&
+      effectiveDate <= today
+    );
+  }
+
   function buildPayload(amountPaise) {
     const effectiveDate = dateInput.value;
     const note = noteInput.value.trim();
-    const periodKey = activePeriod.periodKey;
+    const periodKey = shouldSyncExpiredAdd(effectiveDate) ? undefined : activePeriod.periodKey;
+    const periodField = periodKey !== undefined ? { periodKey } : {};
 
     if (activeMode === 'income') {
       if (incomeKindSelect.value === 'allowance') {
@@ -633,7 +737,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
           bucket: incomeBucketSelect.value,
           amountPaise,
           effectiveDate,
-          periodKey,
+          ...periodField,
           note,
         };
       }
@@ -643,7 +747,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
         source: incomeSourceSelect.value,
         amountPaise,
         effectiveDate,
-        periodKey,
+        ...periodField,
         note,
       };
     }
@@ -725,7 +829,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
         category: hasLinkedRefunds ? editingEntry.category : expenseCategorySelect.value,
         amountPaise,
         effectiveDate,
-        periodKey,
+        ...periodField,
         note,
         ...(split !== undefined ? { split } : {}),
       };
@@ -744,18 +848,28 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
       toBucket,
       amountPaise,
       effectiveDate,
-      periodKey,
+      ...periodField,
       note,
     };
   }
 
+  function getEffectiveBalancesForPreview(candidateEntry) {
+    if (!shouldSyncExpiredAdd(candidateEntry.effectiveDate)) {
+      return balances;
+    }
+    const previewDraft = structuredClone(state);
+    advancePeriodsWithRollover(previewDraft, today);
+    return computeBucketBalances(previewDraft.ledger);
+  }
+
   function checkProjectedSpendNegative(candidateEntry) {
+    const effectiveBalances = getEffectiveBalancesForPreview(candidateEntry);
     const nextCashBig =
-      BigInt(balances.cash) -
+      BigInt(effectiveBalances.cash) -
       (isEdit ? getEntryBucketDeltaBigInt(editingEntry, 'cash') : 0n) +
       getEntryBucketDeltaBigInt(candidateEntry, 'cash');
     const nextUpiBig =
-      BigInt(balances.upi) -
+      BigInt(effectiveBalances.upi) -
       (isEdit ? getEntryBucketDeltaBigInt(editingEntry, 'upi') : 0n) +
       getEntryBucketDeltaBigInt(candidateEntry, 'upi');
 
@@ -818,8 +932,22 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
         store.editEntry(editingEntry.id, payload);
         showToast('Transaction updated.', 'success');
       } else {
-        store.logTransaction(payload);
-        showToast('Transaction saved.', 'success');
+        const syncAdd = shouldSyncExpiredAdd(payload.effectiveDate);
+        const result = syncAdd
+          ? store.logTransaction(payload, { syncExpiredPeriod: true })
+          : store.logTransaction(payload);
+        if (isDuplicate && result?.entry?.id) {
+          const escapedNewId =
+            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+              ? CSS.escape(result.entry.id)
+              : String(result.entry.id).replace(/"/g, '\\"');
+          if (document.querySelector(`#app-main .tx-row--history[data-entry-id="${escapedNewId}"]`)) {
+            originContext.element = null;
+            originContext.entryId = result.entry.id;
+            originContext.historyAction = 'duplicate';
+          }
+        }
+        showToast(isDuplicate ? 'Transaction duplicated.' : 'Transaction saved.', 'success');
       }
       closeModal();
     } catch (err) {
@@ -864,21 +992,23 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null } 
       'div',
       { className: 'modal-actions' },
       el('button', { type: 'button', className: 'btn btn--ghost', onClick: () => closeModal({ restoreFocus: true }) }, 'Cancel'),
-      el('button', { type: 'submit', className: 'btn btn--primary' }, isEdit ? 'Update' : 'Save')
+      el('button', { type: 'submit', className: 'btn btn--primary' }, isEdit ? 'Update' : isDuplicate ? 'Save Duplicate' : 'Save')
     )
   );
 
-  const modalTitleText = !isEdit
-    ? 'New Transaction'
-    : activeMode === 'refund'
-      ? editingEntry.splitId
-        ? 'Edit Repayment'
-        : 'Edit Refund'
-      : activeMode === 'fixed_expense'
-        ? 'Edit Fixed Bill Payment'
-        : activeMode === 'adjustment'
-          ? 'Edit Balance Adjustment'
-          : 'Edit Transaction';
+  const modalTitleText = isDuplicate
+    ? 'Duplicate Transaction'
+    : !isEdit
+      ? 'New Transaction'
+      : activeMode === 'refund'
+        ? editingEntry.splitId
+          ? 'Edit Repayment'
+          : 'Edit Refund'
+        : activeMode === 'fixed_expense'
+          ? 'Edit Fixed Bill Payment'
+          : activeMode === 'adjustment'
+            ? 'Edit Balance Adjustment'
+            : 'Edit Transaction';
 
   const modalCardEl = el(
     'div',

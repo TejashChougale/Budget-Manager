@@ -20,6 +20,7 @@ import {
 } from '../domain/recurring.js';
 import { computeSafeToSpend } from '../domain/safeToSpend.js';
 import { selectSplitSummary } from '../domain/splits.js';
+import { isEntryDuplicable } from '../domain/validation.js';
 import {
   BUCKET_LABELS,
   CATEGORY_LABELS,
@@ -87,10 +88,13 @@ export function countAdvancedHistoryFilters(filters = {}) {
 }
 
 function getEntryPermissionsFast(entry, state, linkedRefundParents) {
+  const { duplicable, reason: duplicateLockReason } = isEntryDuplicable(entry, state);
   if (entry.type === 'adjustment' && entry.reason === 'opening_balance') {
     return {
       editable: false,
       deletable: false,
+      duplicable,
+      duplicateLockReason,
       lockReason: 'Opening balances are locked after onboarding.',
     };
   }
@@ -98,6 +102,8 @@ function getEntryPermissionsFast(entry, state, linkedRefundParents) {
     return {
       editable: false,
       deletable: false,
+      duplicable,
+      duplicateLockReason,
       lockReason: 'Rollover entries are system-managed.',
     };
   }
@@ -106,6 +112,8 @@ function getEntryPermissionsFast(entry, state, linkedRefundParents) {
     return {
       editable: false,
       deletable: false,
+      duplicable,
+      duplicateLockReason,
       lockReason: 'Closed period transactions cannot be modified.',
     };
   }
@@ -113,17 +121,25 @@ function getEntryPermissionsFast(entry, state, linkedRefundParents) {
     return {
       editable: true,
       deletable: false,
+      duplicable,
+      duplicateLockReason,
       lockReason: 'Delete linked repayments/refunds before deleting this transaction.',
     };
   }
-  return { editable: true, deletable: true, lockReason: null };
+  return {
+    editable: true,
+    deletable: true,
+    duplicable,
+    duplicateLockReason,
+    lockReason: null,
+  };
 }
 
 /**
- * Determines whether a ledger entry can be edited or deleted under Revision 7 rules.
+ * Determines whether a ledger entry can be edited, deleted, or duplicated.
  * @param {object} entry
  * @param {object} state
- * @returns {{ editable: boolean, deletable: boolean, lockReason: string | null }}
+ * @returns {{ editable: boolean, deletable: boolean, duplicable: boolean, duplicateLockReason: string | null, lockReason: string | null }}
  */
 export function getEntryPermissions(entry, state) {
   const linkedRefundParents = new Set();

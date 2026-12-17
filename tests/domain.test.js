@@ -64,10 +64,16 @@ import {
   validateRecurringRulesCollection,
 } from '../js/domain/recurring.js';
 import { deriveSplitRecordState } from '../js/domain/splits.js';
-import { validateStateInvariants } from '../js/domain/validation.js';
+import {
+  buildDuplicateEntryDraft,
+  isEntryDuplicable,
+  sanitizeCreateEntryFields,
+  validateStateInvariants,
+} from '../js/domain/validation.js';
 import {
   HISTORY_PAGE_SIZE,
   countAdvancedHistoryFilters,
+  getEntryPermissions,
   prepareHistorySearchContext,
   selectCategoryBreakdown,
   selectDashboardViewModel,
@@ -10773,6 +10779,1343 @@ test('stage1 edit history UI: edited values update cleanly, search drops removed
     assertEqual(document.activeElement?.dataset?.historyAction, 'cancel');
     document.activeElement.click();
     assertEqual(document.activeElement?.dataset?.historyAction, 'delete');
+  } finally {
+    cleanup();
+  }
+});
+
+// --- Stage 2: Duplicate Transaction ---
+
+test('stage2 duplicate domain: eligibility covers all eligible/ineligible types, closed periods, and draft sanitization', () => {
+  const activeState = {
+    periods: {
+      '2026-11-01': { periodKey: '2026-11-01', startDate: '2026-11-01', endDate: '2026-11-30', status: 'closed' },
+      '2026-12-01': { periodKey: '2026-12-01', startDate: '2026-12-01', endDate: '2026-12-31', status: 'active' },
+    },
+    ledger: [],
+    splitRecords: [
+      {
+        id: 'split_old_1',
+        sourceEntryId: 'exp_rec_split',
+        friendName: 'Kiran Verma',
+        owedPaise: 25000,
+        effectiveDate: '2026-11-12',
+        createdAt: '2026-11-12T10:00:00.000Z',
+      },
+    ],
+  };
+
+  const eligibleSamples = [
+    {
+      id: 'exp_rec_split',
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 50000,
+      effectiveDate: '2026-11-12',
+      periodKey: '2026-11-01',
+      note: 'Team lunch',
+      recurringRuleId: 'rec_lunch',
+      recurringScheduledDate: '2026-11-12',
+      createdAt: '2026-11-12T10:00:00.000Z',
+      updatedAt: '2026-11-12T10:00:00.000Z',
+    },
+    {
+      id: 'inc_1',
+      type: 'income',
+      bucket: 'upi',
+      source: 'freelance',
+      amountPaise: 75000,
+      effectiveDate: '2026-11-05',
+      periodKey: '2026-11-01',
+      note: 'Design gig',
+    },
+    {
+      id: 'all_1',
+      type: 'allowance',
+      bucket: 'cash',
+      amountPaise: 100000,
+      effectiveDate: '2026-12-02',
+      periodKey: '2026-12-01',
+      note: 'Pocket money',
+    },
+    {
+      id: 'tr_int',
+      type: 'transfer',
+      transferKind: 'internal',
+      fromBucket: 'upi',
+      toBucket: 'cash',
+      amountPaise: 20000,
+      effectiveDate: '2026-11-15',
+      periodKey: '2026-11-01',
+      note: 'ATM withdrawal',
+    },
+    {
+      id: 'tr_save',
+      type: 'transfer',
+      transferKind: 'save',
+      fromBucket: 'cash',
+      toBucket: 'savings',
+      amountPaise: 30000,
+      effectiveDate: '2026-12-03',
+      periodKey: '2026-12-01',
+      note: 'Reserve',
+    },
+    {
+      id: 'tr_wdr',
+      type: 'transfer',
+      transferKind: 'withdraw_savings',
+      fromBucket: 'savings',
+      toBucket: 'upi',
+      amountPaise: 10000,
+      effectiveDate: '2026-12-04',
+      periodKey: '2026-12-01',
+      note: 'Emergency float',
+    },
+  ];
+
+  for (const sample of eligibleSamples) {
+    assertEqual(isEntryDuplicable(sample, activeState).duplicable, true, `Should allow ${sample.id}`);
+    assertEqual(getEntryPermissions(sample, activeState).duplicable, true, `Permissions should allow ${sample.id}`);
+  }
+
+  const closedExpPerm = getEntryPermissions(eligibleSamples[0], activeState);
+  assertEqual(closedExpPerm.editable, false);
+  assertEqual(closedExpPerm.deletable, false);
+  assertEqual(closedExpPerm.duplicable, true);
+
+  const ineligibleSamples = [
+    { id: 'fix_1', type: 'fixed_expense', bucket: 'upi', category: 'utilities_recharge', instanceId: 'inst_1', settleOnPayment: false, amountPaise: 10000, effectiveDate: '2026-12-05', periodKey: '2026-12-01', note: 'WiFi' },
+    { id: 'ref_1', type: 'refund', bucket: 'upi', category: 'food_mess', relatedEntryId: 'exp_1', relatedEffectiveDate: '2026-12-02', splitId: null, confirmCrossBucket: false, amountPaise: 5000, effectiveDate: '2026-12-06', periodKey: '2026-12-01', note: 'Refund' },
+    { id: 'ref_split', type: 'refund', bucket: 'upi', category: 'food_mess', relatedEntryId: 'exp_rec_split', relatedEffectiveDate: '2026-11-12', splitId: 'split_old_1', confirmCrossBucket: false, amountPaise: 10000, effectiveDate: '2026-12-06', periodKey: '2026-12-01', note: 'Repaid' },
+    { id: 'adj_open', type: 'adjustment', reason: 'opening_balance', direction: 'credit', bucket: 'cash', amountPaise: 50000, effectiveDate: '2026-11-01', periodKey: '2026-11-01', note: 'Opening' },
+    { id: 'adj_rec', type: 'adjustment', reason: 'correction', direction: 'debit', bucket: 'cash', amountPaise: 5000, effectiveDate: '2026-12-05', periodKey: '2026-12-01', note: 'Correction' },
+    { id: 'tr_sweep', type: 'transfer', transferKind: 'rollover_sweep', fromBucket: 'upi', toBucket: 'savings', amountPaise: 15000, effectiveDate: '2026-11-30', periodKey: '2026-11-01', note: 'Rollover' },
+  ];
+
+  for (const sample of ineligibleSamples) {
+    assertEqual(isEntryDuplicable(sample, activeState).duplicable, false, `Should reject ${sample.id}`);
+    assertEqual(getEntryPermissions(sample, activeState).duplicable, false, `Permissions should reject ${sample.id}`);
+    assertThrows(() => buildDuplicateEntryDraft(sample, { state: activeState, today: '2026-12-20' }), `buildDuplicateEntryDraft should throw for ${sample.id}`);
+  }
+
+  // No active period => not duplicable
+  const closedOnlyState = {
+    periods: { '2026-11-01': activeState.periods['2026-11-01'] },
+    ledger: [],
+    splitRecords: [],
+  };
+  assertEqual(isEntryDuplicable(eligibleSamples[0], closedOnlyState).duplicable, false);
+
+  // Stale active period => buildDuplicateEntryDraft throws RangeError explicitly
+  assertThrows(() =>
+    buildDuplicateEntryDraft(eligibleSamples[0], { state: activeState, today: '2027-01-05' })
+  );
+
+  // Recurring + closed-period + split draft sanitization
+  const draft = buildDuplicateEntryDraft(eligibleSamples[0], {
+    state: activeState,
+    today: '2026-12-20',
+  });
+  assertEqual(draft.type, 'expense');
+  assertEqual(draft.effectiveDate, '2026-12-20');
+  assertEqual(draft.periodKey, '2026-12-01');
+  assertEqual(draft.amountPaise, 50000);
+  assertEqual(draft.bucket, 'upi');
+  assertEqual(draft.category, 'food_mess');
+  assertEqual(draft.note, 'Team lunch');
+  assertEqual('id' in draft, false);
+  assertEqual('createdAt' in draft, false);
+  assertEqual('updatedAt' in draft, false);
+  assertEqual('recurringRuleId' in draft, false);
+  assertEqual('recurringScheduledDate' in draft, false);
+  assertEqual(draft.split?.friendName, 'Kiran Verma');
+  assertEqual(draft.split?.owedPaise, 25000);
+  assertEqual('id' in draft.split, false);
+  assertEqual('sourceEntryId' in draft.split, false);
+
+  // Direct sanitizeCreateEntryFields strips unsupported keys while retaining legitimate refund/fixed_expense keys
+  const cleanExp = sanitizeCreateEntryFields({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    source: 'salary',
+    amountPaise: 1000,
+    effectiveDate: '2026-12-20',
+    periodKey: '2026-12-01',
+    note: 'Coffee',
+    recurringRuleId: 'rec_hack',
+    recurringScheduledDate: '2026-12-20',
+    splitId: 'split_hack',
+    relatedEntryId: 'exp_hack',
+    instanceId: 'inst_hack',
+    id: 'txn_hack',
+  });
+  assertEqual('recurringRuleId' in cleanExp, false);
+  assertEqual('recurringScheduledDate' in cleanExp, false);
+  assertEqual('source' in cleanExp, false);
+  assertEqual('splitId' in cleanExp, false);
+  assertEqual('relatedEntryId' in cleanExp, false);
+  assertEqual('instanceId' in cleanExp, false);
+  assertEqual('id' in cleanExp, false);
+
+  const cleanFixed = sanitizeCreateEntryFields({
+    type: 'fixed_expense',
+    bucket: 'upi',
+    category: 'utilities_recharge',
+    instanceId: 'inst_1',
+    settleOnPayment: true,
+    amountPaise: 2000,
+    effectiveDate: '2026-12-20',
+    periodKey: '2026-12-01',
+    recurringRuleId: 'rec_hack',
+  });
+  assertEqual(cleanFixed.instanceId, 'inst_1');
+  assertEqual(cleanFixed.settleOnPayment, true);
+  assertEqual('recurringRuleId' in cleanFixed, false);
+});
+
+test('stage2 duplicate store: duplicates closed & active items with fresh IDs, strips recurring metadata, isolates splits, and preserves fixed/refund creation', async () => {
+  let today = '2026-11-10';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 200000,
+    openingUpiPaise: 500000,
+  });
+
+  // Closed-period transactions: split expense with partial repayment, income, allowance, transfers, fixed bill + refund
+  const splitTx = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 60000,
+    effectiveDate: '2026-11-05',
+    note: 'Closed period split',
+    split: { friendName: 'Aarav', owedPaise: 30000 },
+  });
+  store.settleSplit({
+    splitId: splitTx.split.id,
+    amountPaise: 10000,
+    bucket: 'cash',
+    effectiveDate: '2026-11-06',
+    note: 'PartialNov',
+  });
+
+  const novIncome = store.logTransaction({
+    type: 'income',
+    source: 'freelance',
+    bucket: 'upi',
+    amountPaise: 40000,
+    effectiveDate: '2026-11-07',
+    note: 'Nov freelance',
+  });
+  const novAllowance = store.logTransaction({
+    type: 'allowance',
+    bucket: 'cash',
+    amountPaise: 50000,
+    effectiveDate: '2026-11-08',
+    note: 'Nov allowance',
+  });
+  const novInternal = store.logTransaction({
+    type: 'transfer',
+    transferKind: 'internal',
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 15000,
+    effectiveDate: '2026-11-08',
+    note: 'Internal move',
+  });
+  const novSave = store.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 50000,
+    effectiveDate: '2026-11-09',
+    note: 'Nov save',
+  });
+  const novWithdraw = store.logTransaction({
+    type: 'transfer',
+    transferKind: 'withdraw_savings',
+    fromBucket: 'savings',
+    toBucket: 'cash',
+    amountPaise: 10000,
+    effectiveDate: '2026-11-10',
+    note: 'Nov withdraw',
+  });
+
+  // Recurring rule confirmed in Nov
+  const recRule = store.addRecurringRule({
+    title: 'Gym membership',
+    kind: 'expense',
+    amountPaise: 120000,
+    bucket: 'upi',
+    category: 'health',
+    frequency: 'monthly',
+    startDate: '2026-11-10',
+  });
+  const recConfirm = await store.confirmRecurringOccurrence(recRule.id, '2026-11-10');
+  const recEntry = recConfirm.entry;
+  assertEqual(recEntry.recurringRuleId, recRule.id);
+
+  // Move to Dec 2026 -> Nov 2026 is now closed
+  today = '2026-12-15';
+  store.syncPeriodsToDate(today);
+  const activeDecPeriod = getActivePeriod(store.getState());
+  assertEqual(activeDecPeriod.periodKey, '2026-12-01');
+
+  // Verify fixed bill + refund logTransaction flows still work in active period
+  const bill = store.addFixedRule({
+    title: 'Internet',
+    defaultAmountPaise: 70000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 5,
+  });
+  const decInst = store.getState().fixedExpenseInstances['2026-12-01'].find((i) => i.ruleId === bill.id);
+  const paidBill = store.logTransaction({
+    type: 'fixed_expense',
+    bucket: 'upi',
+    category: 'utilities_recharge',
+    instanceId: decInst.instanceId,
+    settleOnPayment: true,
+    amountPaise: 70000,
+    effectiveDate: '2026-12-12',
+    note: 'Fiber',
+  });
+  assertEqual(paidBill.entry.type, 'fixed_expense');
+  const billRefund = store.logTransaction({
+    type: 'refund',
+    bucket: 'upi',
+    category: 'utilities_recharge',
+    relatedEntryId: paidBill.entry.id,
+    relatedEffectiveDate: '2026-12-12',
+    splitId: null,
+    confirmCrossBucket: false,
+    reopenFixedBill: false,
+    amountPaise: 5000,
+    effectiveDate: '2026-12-14',
+    note: 'Promo cashback',
+  });
+  assertEqual(billRefund.entry.type, 'refund');
+
+  // Direct logTransaction() strips recurring metadata if callers smuggle it
+  const smuggled = store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'food_mess',
+    amountPaise: 5000,
+    effectiveDate: '2026-12-15',
+    note: 'Smuggle test',
+    recurringRuleId: recRule.id,
+    recurringScheduledDate: '2026-12-15',
+  });
+  assertEqual(smuggled.entry.recurringRuleId, undefined);
+  assertEqual(smuggled.entry.recurringScheduledDate, undefined);
+
+  // Duplicate every eligible closed-period entry into Dec active period
+  for (const src of [splitTx.entry, novIncome.entry, novAllowance.entry, novInternal.entry, novSave.entry, novWithdraw.entry, recEntry]) {
+    const stateSnap = store.getState();
+    const draft = buildDuplicateEntryDraft(src, { state: stateSnap, today });
+    const created = store.logTransaction(draft);
+    assert(created.entry.id !== src.id, `Duplicate of ${src.id} must receive a fresh id`);
+    assertEqual(created.entry.effectiveDate, today);
+    assertEqual(created.entry.periodKey, '2026-12-01');
+    assertEqual(created.entry.type, src.type);
+    assertEqual(created.entry.amountPaise, src.amountPaise);
+    assertEqual(created.entry.recurringRuleId, undefined, 'Recurring rule id must not be copied');
+    assertEqual(created.entry.recurringScheduledDate, undefined, 'Recurring scheduled date must not be copied');
+
+    if (src.id === splitTx.entry.id) {
+      assert(Boolean(created.split), 'Duplicated split expense must create a fresh split record');
+      assert(created.split.id !== splitTx.split.id, 'Duplicated split must have a fresh split id');
+      assertEqual(created.split.sourceEntryId, created.entry.id);
+      assertEqual(created.split.friendName, 'Aarav');
+      assertEqual(created.split.owedPaise, 30000);
+      assertEqual(created.split.effectiveDate, today);
+      const dupDerived = deriveSplitRecordState(created.split, store.getState().ledger);
+      assertEqual(dupDerived.repaidPaise, 0, 'Duplicated split must start with 0 repaid');
+      assertEqual(dupDerived.outstandingPaise, 30000);
+      assertEqual(dupDerived.status, 'open');
+
+      // Settling original split further does NOT mutate duplicated split
+      store.settleSplit({
+        splitId: splitTx.split.id,
+        amountPaise: 20000,
+        bucket: 'upi',
+        effectiveDate: '2026-12-15',
+        note: 'Remaining on original',
+      });
+      const dupAfterOrigSettle = deriveSplitRecordState(created.split, store.getState().ledger);
+      assertEqual(dupAfterOrigSettle.repaidPaise, 0, 'Original settlement must not affect duplicate split');
+    }
+  }
+
+  validateStateInvariants(store.getState(), { today });
+});
+
+test('stage2 duplicate modal: prefills fields cleanly, defaults to today, fixes type, syncs stale active period, isolates splits, and restores focus on Cancel/Escape', () => {
+  if (typeof document === 'undefined') return;
+
+  let today = '2026-11-15';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 200000,
+  });
+
+  const expSplit = store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 45000,
+    effectiveDate: '2026-11-05',
+    note: 'Cab share',
+    split: { friendName: 'Meera', owedPaise: 20000 },
+  });
+  store.settleSplit({
+    splitId: expSplit.split.id,
+    amountPaise: 5000,
+    bucket: 'upi',
+    effectiveDate: '2026-11-06',
+    note: 'Part 1',
+  });
+  const allowanceTx = store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 100000,
+    effectiveDate: '2026-11-02',
+    note: 'Monthly allowance',
+  });
+  store.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 25000,
+    effectiveDate: '2026-11-02',
+    note: 'Build savings',
+  });
+  const transferTx = store.logTransaction({
+    type: 'transfer',
+    transferKind: 'withdraw_savings',
+    fromBucket: 'savings',
+    toBucket: 'upi',
+    amountPaise: 15000,
+    effectiveDate: '2026-11-03',
+    note: 'Use savings',
+  });
+  const incomeTx = store.logTransaction({
+    type: 'income',
+    source: 'freelance',
+    bucket: 'upi',
+    amountPaise: 75000,
+    effectiveDate: '2026-11-04',
+    note: 'Logo gig',
+  });
+  const { cleanup } = mountUiTestHarness(store);
+  try {
+    const triggerBtn = document.createElement('button');
+    triggerBtn.type = 'button';
+    triggerBtn.textContent = 'Trigger Dup';
+    document.body.appendChild(triggerBtn);
+    triggerBtn.focus();
+
+    // 1. Open split expense duplicate: verify title, button label, today date, locked tabs, editable split starting open
+    openEntryModal(store, { duplicatingEntry: expSplit.entry });
+    assertEqual(document.getElementById('entry-modal-title')?.textContent, 'Duplicate Transaction');
+    assertEqual(document.querySelector('#modal-root button[type="submit"]')?.textContent, 'Save Duplicate');
+    assertEqual(document.getElementById('entry-date')?.value, '2026-11-15');
+    assertEqual(document.getElementById('entry-amount')?.value, '450');
+    assertEqual(document.getElementById('entry-expense-bucket')?.value, 'cash');
+    assertEqual(document.getElementById('entry-expense-category')?.value, 'travel');
+    assertEqual(document.getElementById('entry-note')?.value, 'Cab share');
+
+    const tabs = Array.from(document.querySelectorAll('#modal-root [role="tab"]'));
+    const expTab = tabs.find((t) => t.textContent === 'Expense');
+    const incTab = tabs.find((t) => t.textContent === 'Income');
+    const trTab = tabs.find((t) => t.textContent === 'Transfer');
+    assertEqual(expTab.getAttribute('aria-selected'), 'true');
+    assertEqual(incTab.disabled, true, 'Cannot switch from Expense during duplication');
+    assertEqual(trTab.disabled, true, 'Cannot switch from Expense during duplication');
+
+    const splitToggle = document.getElementById('entry-split-toggle');
+    assertEqual(splitToggle.checked, true);
+    assertEqual(splitToggle.disabled, false, 'Split checkbox should remain editable when duplicating');
+    assertEqual(document.getElementById('entry-expense-category')?.disabled, false, 'Original linked refunds must not lock category during duplicate');
+    assertEqual(document.getElementById('entry-split-friend')?.value, 'Meera');
+    assertEqual(document.getElementById('entry-split-owed')?.value, '200');
+    assert(document.querySelector('.split-subcard .field-hint')?.textContent.includes('₹0 repaid'));
+
+    // Verify Stage 1 focus trap (Shift+Tab / Tab wraps) & Escape restores focus to triggerBtn
+    const closeBtn = document.querySelector('#modal-root button[aria-label="Close modal"]');
+    const saveDupBtn = document.querySelector('#modal-root button[type="submit"]');
+    closeBtn.focus();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true }));
+    assertEqual(document.activeElement, saveDupBtn, 'Shift+Tab on first focusable should wrap to submit button');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    assertEqual(document.activeElement, closeBtn, 'Tab on last focusable should wrap to close button');
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assertEqual(document.getElementById('modal-root')?.children.length, 0);
+    assertEqual(document.activeElement, triggerBtn, 'Escape must restore focus to duplicate trigger');
+
+    // 2. Allowance and Income duplicates lock income-kind select and prefill source/bucket
+    openEntryModal(store, { duplicatingEntry: allowanceTx.entry });
+    assertEqual(document.getElementById('entry-income-kind')?.value, 'allowance');
+    assertEqual(document.getElementById('entry-income-kind')?.disabled, true);
+    assertEqual(document.getElementById('entry-income-bucket')?.value, 'upi');
+    document.querySelector('#modal-root button.btn--ghost').click(); // Cancel
+    assertEqual(document.activeElement, triggerBtn, 'Cancel must restore focus to duplicate trigger');
+
+    openEntryModal(store, { duplicatingEntry: incomeTx.entry });
+    assertEqual(document.getElementById('entry-income-kind')?.value, 'income');
+    assertEqual(document.getElementById('entry-income-kind')?.disabled, true);
+    assertEqual(document.getElementById('entry-income-source')?.value, 'freelance');
+    assertEqual(document.getElementById('entry-note')?.value, 'Logo gig');
+    document.querySelector('#modal-root button.btn--ghost').click();
+
+    // 3. Transfer duplicate prefills transfer buckets
+    const saveTx = store.getState().ledger.find((e) => e.id === transferTx.entry.id);
+    assert(Boolean(saveTx));
+    openEntryModal(store, { duplicatingEntry: saveTx });
+    assertEqual(document.getElementById('entry-transfer-from')?.value, 'savings');
+    assertEqual(document.getElementById('entry-transfer-to')?.value, 'upi');
+    assertEqual(document.getElementById('entry-date')?.value, '2026-11-15');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+
+    // 4. Stale active-period test: advance system date past Nov 30 without pre-calling syncPeriodsToDate
+    today = '2026-12-22';
+    openEntryModal(store, { duplicatingEntry: expSplit.entry });
+    assertEqual(getActivePeriod(store.getState()).periodKey, '2026-12-01', 'openEntryModal should sync stale active period before building duplicate');
+    assertEqual(document.getElementById('entry-date')?.value, '2026-12-22');
+    assertEqual(document.getElementById('entry-date')?.min, '2026-12-01');
+    assertEqual(document.getElementById('entry-date')?.max, '2026-12-22');
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    const stateAfterSave = store.getState();
+    const dupEntries = stateAfterSave.ledger.filter((e) => e.note === 'Cab share');
+    assertEqual(dupEntries.length, 2);
+    const createdDup = dupEntries.find((e) => e.id !== expSplit.entry.id);
+    assertEqual(createdDup.periodKey, '2026-12-01');
+    assertEqual(createdDup.effectiveDate, '2026-12-22');
+    const createdDupSplit = stateAfterSave.splitRecords.find((s) => s.sourceEntryId === createdDup.id);
+    assert(Boolean(createdDupSplit));
+    assertEqual(deriveSplitRecordState(createdDupSplit, stateAfterSave.ledger).repaidPaise, 0);
+
+    triggerBtn.remove();
+  } finally {
+    cleanup();
+  }
+});
+
+test('stage2 duplicate history UI & responsive: History renders Duplicate on eligible active & closed rows only, restores focus, and fits 320px/360px/375px/1280px', async () => {
+  if (typeof document === 'undefined') return;
+
+  let today = '2026-11-15';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 150000,
+    openingUpiPaise: 300000,
+  });
+
+  const bill = store.addFixedRule({
+    title: 'Rent',
+    defaultAmountPaise: 100000,
+    category: 'rent_hostel',
+    preferredBucket: 'upi',
+    dueDay: 5,
+  });
+  const novInst = store.getState().fixedExpenseInstances['2026-11-01'].find((i) => i.ruleId === bill.id);
+  const novBillPaid = store.logTransaction({
+    type: 'fixed_expense',
+    bucket: 'upi',
+    category: 'rent_hostel',
+    instanceId: novInst.instanceId,
+    settleOnPayment: true,
+    amountPaise: 100000,
+    effectiveDate: '2026-11-05',
+    note: 'Rent Nov',
+  });
+  const novRefund = store.logTransaction({
+    type: 'refund',
+    bucket: 'upi',
+    category: 'food_mess',
+    relatedEntryId: null,
+    relatedEffectiveDate: null,
+    splitId: null,
+    confirmCrossBucket: false,
+    amountPaise: 5000,
+    effectiveDate: '2026-11-10',
+    note: 'Nov refund',
+  });
+  const recRule = store.addRecurringRule({
+    title: 'Sub Nov',
+    kind: 'expense',
+    amountPaise: 25000,
+    bucket: 'upi',
+    category: 'entertainment',
+    frequency: 'monthly',
+    startDate: '2026-11-12',
+  });
+  const novRec = (await store.confirmRecurringOccurrence(recRule.id, '2026-11-12')).entry;
+
+  store.updateSettings({ rolloverMode: 'sweep_to_savings' });
+  today = '2026-12-18';
+  store.syncPeriodsToDate(today);
+  const decAllowance = store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 150000,
+    effectiveDate: '2026-12-15',
+    note: 'Dec allowance',
+  }).entry;
+  const decIncome = store.logTransaction({
+    type: 'income',
+    source: 'gift',
+    bucket: 'cash',
+    amountPaise: 80000,
+    effectiveDate: '2026-12-15',
+    note: 'Family gift',
+  }).entry;
+  const decExp = store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'food_mess',
+    amountPaise: 30000,
+    effectiveDate: '2026-12-16',
+    note: 'Lunch Dec',
+  });
+  const decTransfer = store.logTransaction({
+    type: 'transfer',
+    transferKind: 'internal',
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 20000,
+    effectiveDate: '2026-12-16',
+    note: 'Wallet rebalance',
+  }).entry;
+  const decAdj = store.logTransaction({
+    type: 'adjustment',
+    reason: 'correction',
+    direction: 'credit',
+    bucket: 'cash',
+    amountPaise: 2000,
+    effectiveDate: '2026-12-17',
+    note: 'Cash count',
+  }).entry;
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('history');
+
+    // Dashboard should NOT have History duplicate actions
+    app.navigate('dashboard');
+    assertEqual(document.querySelectorAll('button[data-history-action="duplicate"]').length, 0);
+    app.navigate('history');
+
+    const getRow = (id) => document.querySelector(`.tx-row--history[data-entry-id="${CSS.escape(id)}"]`);
+    assert(Boolean(getRow(decExp.entry.id)?.querySelector('button[data-history-action="duplicate"]')), 'Active expense has Duplicate');
+    assert(Boolean(getRow(decAllowance.id)?.querySelector('button[data-history-action="duplicate"]')), 'Active allowance has Duplicate');
+    assert(Boolean(getRow(decIncome.id)?.querySelector('button[data-history-action="duplicate"]')), 'Active income has Duplicate');
+    assert(Boolean(getRow(decTransfer.id)?.querySelector('button[data-history-action="duplicate"]')), 'Active transfer has Duplicate');
+    assert(Boolean(getRow(novRec.id)?.querySelector('button[data-history-action="duplicate"]')), 'Closed-period recurring expense has Duplicate');
+    assert(Boolean(getRow(novRec.id)?.querySelector('.lock-tag')), 'Closed-period eligible row preserves lock icon');
+
+    assertEqual(getRow(novBillPaid.entry.id)?.querySelector('button[data-history-action="duplicate"]'), null, 'fixed_expense must not show Duplicate');
+    assertEqual(getRow(novRefund.entry.id)?.querySelector('button[data-history-action="duplicate"]'), null, 'refund must not show Duplicate');
+    assertEqual(getRow(decAdj.id)?.querySelector('button[data-history-action="duplicate"]'), null, 'adjustment must not show Duplicate');
+    const sweepEntry = store.getState().ledger.find((e) => e.transferKind === 'rollover_sweep');
+    assert(Boolean(sweepEntry), 'Expected rollover_sweep entry after sweep_to_savings period close');
+    assertEqual(getRow(sweepEntry.id)?.querySelector('button[data-history-action="duplicate"]'), null, 'rollover_sweep must not show Duplicate');
+
+    // Trigger Duplicate on closed recurring row -> Escape restores focus to same row's Duplicate button
+    const novDupBtn = getRow(novRec.id).querySelector('button[data-history-action="duplicate"]');
+    novDupBtn.focus();
+    novDupBtn.click();
+    assertEqual(document.getElementById('entry-modal-title')?.textContent, 'Duplicate Transaction');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assertEqual(
+      document.activeElement,
+      getRow(novRec.id).querySelector('button[data-history-action="duplicate"]'),
+      'Escape should restore focus to closed-row Duplicate button'
+    );
+
+    // Submit Duplicate -> creates new today row in active period without recurringRuleId and focuses new row Duplicate button
+    getRow(novRec.id).querySelector('button[data-history-action="duplicate"]').click();
+    const beforeCount = store.getState().ledger.length;
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const afterLedger = store.getState().ledger;
+    assertEqual(afterLedger.length, beforeCount + 1);
+    const createdDup = afterLedger[afterLedger.length - 1];
+    assertEqual(createdDup.effectiveDate, '2026-12-18');
+    assertEqual(createdDup.periodKey, '2026-12-01');
+    assertEqual(createdDup.recurringRuleId, undefined);
+    const focusedRow = document.activeElement?.closest?.('.tx-row--history');
+    assertEqual(focusedRow?.dataset?.entryId, createdDup.id, 'Focus should land on newly duplicated row in History');
+  } finally {
+    cleanup();
+  }
+
+  // Responsive verification at 320px, 360px, 375px, and 1280px with Duplicate + Edit + Delete + Lock rows
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.top = '0';
+  iframe.style.width = '320px';
+  iframe.style.height = '800px';
+  iframe.style.visibility = 'hidden';
+  document.body.appendChild(iframe);
+  try {
+    const iframeDoc = iframe.contentDocument;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en"><head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/layout.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div id="app" class="app-shell">
+        <header class="app-header"><div class="app-header__inner"><div class="app-header__brand"><span class="app-header__title">Budget Manager</span></div><nav id="top-nav" class="top-nav"></nav></div></header>
+        <main id="app-main" class="app-main"></main>
+        <nav id="bottom-nav" class="bottom-nav"></nav>
+      </div>
+    </body></html>`);
+    iframeDoc.close();
+    const styleLinks = Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.all(
+      styleLinks.map((link) =>
+        link.sheet
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+              link.addEventListener('load', resolve, { once: true });
+              link.addEventListener('error', resolve, { once: true });
+            })
+      )
+    );
+    const view = renderHistoryView(store, { onOpenEntryModal: () => {} });
+    const main = iframeDoc.getElementById('app-main');
+    main.appendChild(iframeDoc.adoptNode(view));
+
+    const iframeWin = iframe.contentWindow;
+    const waitFrame = () => new Promise((r) => iframeWin.requestAnimationFrame(() => r()));
+
+    for (const width of [320, 360, 375]) {
+      iframe.style.width = `${width}px`;
+      await waitFrame();
+      await waitFrame();
+      const layoutWidth = iframeDoc.documentElement.clientWidth;
+      assert(
+        iframeDoc.documentElement.scrollWidth <= layoutWidth,
+        `Stage 2 History mobile ${width}px must not overflow horizontally`
+      );
+      const dupButtons = Array.from(main.querySelectorAll('button[data-history-action="duplicate"]')).filter(
+        (b) => !b.hidden && b.offsetParent !== null
+      );
+      assert(dupButtons.length >= 2, 'Expected both active and closed Duplicate buttons visible');
+      for (const btn of dupButtons) {
+        const rect = btn.getBoundingClientRect();
+        assert(rect.width >= 44 && rect.height >= 44, `Duplicate mobile target below 44px at ${width}px: ${rect.width}x${rect.height}`);
+        assert(rect.right <= layoutWidth + 1, `Duplicate button overflowed right edge at ${width}px`);
+      }
+    }
+
+    iframe.style.width = '1280px';
+    await waitFrame();
+    await waitFrame();
+    const desktopDupBtn = main.querySelector('button[data-history-action="duplicate"]');
+    const dRect = desktopDupBtn.getBoundingClientRect();
+    assert(dRect.height < 44, `Desktop Duplicate .icon-btn should remain compact (<44px), got ${dRect.height}`);
+  } finally {
+    iframe.remove();
+  }
+});
+
+test('stage2 duplicate sync boundaries: limits period sync to expired duplicate opens, re-resolves refreshed/deleted source, and preserves Add/Edit/Duplicate focus restoration', () => {
+  if (typeof document === 'undefined') return;
+
+  // 1. Add, Edit, and unexpired Duplicate do NOT call syncPeriodsToDate; focus stays intact
+  let todayA = '2026-11-15';
+  const storage1 = createMemoryStorage();
+  const baseStore = createStore({ storage: storage1, getToday: () => todayA });
+  baseStore.init();
+  baseStore.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 150000,
+    openingUpiPaise: 300000,
+  });
+  const novExp = baseStore.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 25000,
+    effectiveDate: '2026-11-15',
+    note: 'Mess lunch',
+  });
+
+  let syncCalls = 0;
+  const wrappedStore = {
+    ...baseStore,
+    syncPeriodsToDate(...args) {
+      syncCalls += 1;
+      return baseStore.syncPeriodsToDate(...args);
+    },
+  };
+
+  {
+    const { app, cleanup } = mountUiTestHarness(wrappedStore);
+    try {
+      syncCalls = 0; // Reset after mountApp() initial startup sync
+
+      // Unexpired Duplicate (today = 2026-11-20 <= 2026-11-30) does NOT sync periods
+      todayA = '2026-11-20';
+      app.navigate('history');
+      const dupBtnUnexpired = document.querySelector(
+        `.tx-row--history[data-entry-id="${CSS.escape(novExp.entry.id)}"] button[data-history-action="duplicate"]`
+      );
+      dupBtnUnexpired.focus();
+      dupBtnUnexpired.click();
+      assertEqual(syncCalls, 0, 'Unexpired Duplicate modal open must not sync periods');
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      assertEqual(document.activeElement, dupBtnUnexpired, 'Unexpired Duplicate Escape must restore focus');
+
+      // Advance clock past Nov 30 without pre-syncing
+      todayA = '2026-12-05';
+
+      // Expired Add modal open does NOT sync periods & preserves Dashboard trigger focus on Cancel
+      app.navigate('dashboard');
+      const quickAddBtn = Array.from(document.querySelectorAll('#app-main button')).find((b) =>
+        b.textContent.includes('Expense')
+      );
+      quickAddBtn.focus();
+      quickAddBtn.click();
+      assertEqual(syncCalls, 0, 'Add modal open must not sync expired periods');
+      assertEqual(getActivePeriod(baseStore.getState()).periodKey, '2026-11-01', 'Add open must leave Nov period active');
+      document.querySelector('#modal-root button.btn--ghost').click();
+      assertEqual(quickAddBtn.isConnected, true, 'Add cancel should not have detached triggering button via sync re-render');
+      assertEqual(document.activeElement, quickAddBtn, 'Add Cancel must restore focus to triggering button');
+
+      // Expired Edit modal open does NOT sync periods, keeps entry editable, and restores focus to Edit button
+      app.navigate('history');
+      const editBtn = document.querySelector(
+        `.tx-row--history[data-entry-id="${CSS.escape(novExp.entry.id)}"] button[data-history-action="edit"]`
+      );
+      editBtn.focus();
+      editBtn.click();
+      assertEqual(syncCalls, 0, 'Edit modal open must not sync expired periods');
+      assertEqual(getActivePeriod(baseStore.getState()).periodKey, '2026-11-01', 'Edit open must keep entry period active');
+      assertEqual(document.getElementById('entry-date')?.value, '2026-11-15');
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      assertEqual(editBtn.isConnected, true, 'Edit Escape should keep row button connected without sync re-render');
+      assertEqual(document.activeElement, editBtn, 'Edit Escape must restore focus to Edit button');
+
+      // Deleted source on unexpired period aborts cleanly before opening modal
+      const tempExp = baseStore.logTransaction({
+        type: 'expense',
+        bucket: 'cash',
+        category: 'travel',
+        amountPaise: 10000,
+        effectiveDate: '2026-11-16',
+        note: 'Temp bus',
+      });
+      baseStore.deleteEntry(tempExp.entry.id);
+      const standaloneTrigger = document.createElement('button');
+      standaloneTrigger.type = 'button';
+      standaloneTrigger.textContent = 'Check deleted';
+      document.body.appendChild(standaloneTrigger);
+      standaloneTrigger.focus();
+      document.getElementById('toast-region').textContent = '';
+      openEntryModal(wrappedStore, { duplicatingEntry: tempExp.entry });
+      assertEqual(syncCalls, 0, 'Already-deleted source must not sync expired periods');
+      assertEqual(document.getElementById('modal-root').children.length, 0, 'Deleted source must not open modal');
+      assert(
+        document.querySelector('#toast-region .toast--warning')?.textContent.includes('no longer exists'),
+        'Deleted source must show warning toast'
+      );
+      assertEqual(document.activeElement, standaloneTrigger);
+      standaloneTrigger.remove();
+    } finally {
+      cleanup();
+    }
+  }
+
+  // 2. Expired Duplicate syncs period AND re-resolves updated entry from external tab
+  const sharedStorage2 = createMemoryStorage();
+  let tabAToday = '2026-11-15';
+  const tabA = createStore({ storage: sharedStorage2, getToday: () => tabAToday });
+  tabA.init();
+  tabA.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 200000,
+    openingUpiPaise: 400000,
+  });
+  const origExp = tabA.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 45000,
+    effectiveDate: '2026-11-10',
+    note: 'Before external update',
+    split: { friendName: 'Rohan', owedPaise: 15000 },
+  });
+  const staleEntryRef = tabA.getState().ledger.find((e) => e.id === origExp.entry.id);
+
+  // Tab B updates the same entry & its split in shared storage
+  const tabB = createStore({ storage: sharedStorage2, getToday: () => '2026-11-16' });
+  tabB.init();
+  tabB.editEntry(origExp.entry.id, {
+    amountPaise: 70000,
+    note: 'Updated in Tab B',
+    split: { friendName: 'Rohan', owedPaise: 35000 },
+  });
+
+  let syncCountA = 0;
+  const wrappedTabA = {
+    ...tabA,
+    syncPeriodsToDate(...args) {
+      syncCountA += 1;
+      return tabA.syncPeriodsToDate(...args);
+    },
+  };
+
+  {
+    const { app, cleanup } = mountUiTestHarness(wrappedTabA);
+    try {
+      syncCountA = 0;
+      tabAToday = '2026-12-06'; // Now expired vs 2026-11-30; Tab A still holds stale Nov History state
+      app.navigate('history');
+      const dupBtn = document.querySelector(
+        `.tx-row--history[data-entry-id="${CSS.escape(origExp.entry.id)}"] button[data-history-action="duplicate"]`
+      );
+      dupBtn.focus();
+      openEntryModal(wrappedTabA, { duplicatingEntry: staleEntryRef });
+
+      assertEqual(syncCountA, 1, 'Expired Duplicate must call syncPeriodsToDate once');
+      assertEqual(getActivePeriod(tabA.getState()).periodKey, '2026-12-01', 'Active period must roll to Dec');
+      assertEqual(document.getElementById('entry-amount')?.value, '700', 'Must prefill refreshed amount after sync');
+      assertEqual(document.getElementById('entry-note')?.value, 'Updated in Tab B', 'Must prefill refreshed note after sync');
+      assertEqual(document.getElementById('entry-split-owed')?.value, '350', 'Must prefill refreshed split after sync');
+      assertEqual(document.getElementById('entry-date')?.value, '2026-12-06');
+
+      // Escape restores focus cleanly to closed-row Duplicate button after sync re-render
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      const updatedRowDupBtn = document.querySelector(
+        `.tx-row--history[data-entry-id="${CSS.escape(origExp.entry.id)}"] button[data-history-action="duplicate"]`
+      );
+      assertEqual(document.activeElement, updatedRowDupBtn, 'Escape must focus post-sync History row Duplicate button');
+    } finally {
+      cleanup();
+    }
+  }
+
+  // 3. Cross-tab deletion discovered during expired Duplicate sync aborts cleanly without opening stale modal
+  const sharedStorage3 = createMemoryStorage();
+  let tab3Today = '2026-11-15';
+  const tab3A = createStore({ storage: sharedStorage3, getToday: () => tab3Today });
+  tab3A.init();
+  tab3A.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 200000,
+  });
+  const doomedExp = tab3A.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'chai_snacks',
+    amountPaise: 5000,
+    effectiveDate: '2026-11-12',
+    note: 'Deleted remotely',
+  });
+
+  const { app, cleanup } = mountUiTestHarness(tab3A);
+  try {
+    app.navigate('history');
+    const staleBtn = document.querySelector(
+      `.tx-row--history[data-entry-id="${CSS.escape(doomedExp.entry.id)}"] button[data-history-action="duplicate"]`
+    );
+    assert(Boolean(staleBtn), 'Expected stale Duplicate button in History before remote delete');
+
+    // Remote Tab B deletes entry in sharedStorage3 without notifying Tab A
+    const tab3B = createStore({ storage: sharedStorage3, getToday: () => '2026-11-16' });
+    tab3B.init();
+    tab3B.deleteEntry(doomedExp.entry.id);
+
+    // Tab A crosses period boundary and user clicks the still-rendered stale Duplicate button
+    tab3Today = '2026-12-08';
+    document.getElementById('toast-region').textContent = '';
+    staleBtn.focus();
+    staleBtn.click();
+
+    assertEqual(getActivePeriod(tab3A.getState()).periodKey, '2026-12-01');
+    assertEqual(document.getElementById('modal-root').children.length, 0, 'Externally deleted entry must abort modal open');
+    assert(
+      document.querySelector('#toast-region .toast--warning')?.textContent.includes('no longer exists'),
+      'Externally deleted entry must show warning toast'
+    );
+    assert(document.activeElement !== document.body, 'Aborting after sync re-render must not drop focus to document.body');
+  } finally {
+    cleanup();
+  }
+});
+
+test('stage2 add & expired-period submit: protects Cancel, rolls back failures atomically, handles sweep & negative confirm, preserves backdated Add, and supports all Add entry types & splits', () => {
+  if (typeof document === 'undefined') return;
+
+  // Part 1: Normal Add flows (Expense plain/split, Income <-> Allowance switch, Transfer, negative confirm & cancel)
+  let today1 = '2026-11-15';
+  const store1 = createStore({ storage: createMemoryStorage(), getToday: () => today1 });
+  store1.init();
+  store1.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 10000,   // ₹100
+    openingUpiPaise: 100000,   // ₹1,000
+    openingSavingsPaise: 20000, // ₹200
+  });
+
+  {
+    const { cleanup } = mountUiTestHarness(store1);
+    try {
+      const triggerBtn = document.createElement('button');
+      triggerBtn.type = 'button';
+      triggerBtn.textContent = 'Open Add';
+      document.body.appendChild(triggerBtn);
+      triggerBtn.focus();
+
+      // 1a. Plain Expense in Add mode
+      openEntryModal(store1, { mode: 'expense' });
+      assertEqual(document.getElementById('entry-modal-title')?.textContent, 'New Transaction');
+      document.getElementById('entry-amount').value = '120';
+      document.getElementById('entry-expense-bucket').value = 'upi';
+      document.getElementById('entry-expense-category').value = 'food_mess';
+      document.getElementById('entry-note').value = 'Plain lunch';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      const plainEntry = store1.getState().ledger.find((e) => e.note === 'Plain lunch');
+      assert(Boolean(plainEntry), 'Plain Add expense should persist');
+      assertEqual(store1.getState().splitRecords.length, 0);
+
+      // 1b. Split Expense in Add mode
+      openEntryModal(store1, { mode: 'expense' });
+      document.getElementById('entry-amount').value = '300';
+      document.getElementById('entry-expense-bucket').value = 'upi';
+      document.getElementById('entry-expense-category').value = 'travel';
+      document.getElementById('entry-note').value = 'Shared auto';
+      const splitChk = document.getElementById('entry-split-toggle');
+      splitChk.checked = true;
+      splitChk.dispatchEvent(new Event('change', { bubbles: true }));
+      document.getElementById('entry-split-friend').value = 'Kabir';
+      document.getElementById('entry-split-owed').value = '150';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      const splitEntry = store1.getState().ledger.find((e) => e.note === 'Shared auto');
+      assert(Boolean(splitEntry));
+      const createdSplit = store1.getState().splitRecords.find((s) => s.sourceEntryId === splitEntry.id);
+      assertEqual(createdSplit?.friendName, 'Kabir');
+      assertEqual(createdSplit?.owedPaise, 15000);
+
+      // 1c. Switch tab to Income and toggle Income -> Allowance -> Income
+      openEntryModal(store1, { mode: 'expense' });
+      const incTab = Array.from(document.querySelectorAll('#modal-root [role="tab"]')).find((t) => t.textContent === 'Income');
+      incTab.click();
+      const kindSel = document.getElementById('entry-income-kind');
+      const sourceSel = document.getElementById('entry-income-source');
+      const sourceField = sourceSel.closest('.field');
+      kindSel.value = 'allowance';
+      kindSel.dispatchEvent(new Event('change', { bubbles: true }));
+      assertEqual(sourceField.hidden, true, 'Switching Add Income -> Allowance must hide source field');
+      document.getElementById('entry-amount').value = '500';
+      document.getElementById('entry-income-bucket').value = 'upi';
+      document.getElementById('entry-note').value = 'Mid-month allowance';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      const addAllow = store1.getState().ledger.find((e) => e.note === 'Mid-month allowance');
+      assertEqual(addAllow?.type, 'allowance');
+      assertEqual('source' in addAllow, false);
+
+      openEntryModal(store1, { mode: 'income' });
+      assertEqual(kindSel.disabled, false, 'Add mode must allow switching Income/Allowance');
+      document.getElementById('entry-income-kind').value = 'income';
+      document.getElementById('entry-income-kind').dispatchEvent(new Event('change', { bubbles: true }));
+      assertEqual(document.getElementById('entry-income-source').closest('.field').hidden, false);
+      document.getElementById('entry-income-source').value = 'gift';
+      document.getElementById('entry-income-bucket').value = 'cash';
+      document.getElementById('entry-amount').value = '200';
+      document.getElementById('entry-note').value = 'Gift cash';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      const addInc = store1.getState().ledger.find((e) => e.note === 'Gift cash');
+      assertEqual(addInc?.type, 'income');
+      assertEqual(addInc?.source, 'gift');
+
+      // 1d. Add Transfer mode (internal upi -> cash)
+      openEntryModal(store1, { mode: 'transfer' });
+      document.getElementById('entry-transfer-from').value = 'upi';
+      document.getElementById('entry-transfer-to').value = 'cash';
+      document.getElementById('entry-amount').value = '50';
+      document.getElementById('entry-note').value = 'ATM';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      const addTr = store1.getState().ledger.find((e) => e.note === 'ATM');
+      assertEqual(addTr?.transferKind, 'internal');
+
+      // 1e. Negative-balance warning: Edit Amount / Cancel leaves ledger unchanged, Yes Save persists
+      // Current cash = 10000 + 20000 + 5000 = 35000 paise (₹350)
+      const countBeforeNeg = store1.getState().ledger.length;
+      openEntryModal(store1, { mode: 'expense' });
+      document.getElementById('entry-amount').value = '500';
+      document.getElementById('entry-expense-bucket').value = 'cash';
+      document.getElementById('entry-expense-category').value = 'shopping';
+      document.getElementById('entry-note').value = 'Over cash';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      const confirmBox = document.querySelector('#modal-root .confirm-box');
+      assertEqual(confirmBox.hidden, false, 'Expected negative Cash warning box');
+      assert(confirmBox.textContent.includes('-₹150.00'));
+      assertEqual(store1.getState().ledger.length, countBeforeNeg, 'Warning prompt must not persist yet');
+
+      // Edit Amount hides confirm box without saving; Cancel keeps state untouched
+      Array.from(confirmBox.querySelectorAll('button')).find((b) => b.textContent === 'Edit Amount').click();
+      assertEqual(confirmBox.hidden, true);
+      document.querySelector('#modal-root button.btn--ghost').click();
+      assertEqual(store1.getState().ledger.length, countBeforeNeg);
+
+      // Re-open, trigger warning, click Yes, Save Entry -> persists
+      openEntryModal(store1, { mode: 'expense' });
+      document.getElementById('entry-amount').value = '500';
+      document.getElementById('entry-expense-bucket').value = 'cash';
+      document.getElementById('entry-expense-category').value = 'shopping';
+      document.getElementById('entry-note').value = 'Confirmed negative';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      const yesBtn = Array.from(document.querySelectorAll('#modal-root .confirm-box button')).find((b) =>
+        b.textContent.includes('Yes, Save Entry')
+      );
+      yesBtn.click();
+      assertEqual(store1.getState().ledger.length, countBeforeNeg + 1);
+      assertEqual(store1.getBalances().cash, -15000);
+
+      triggerBtn.remove();
+    } finally {
+      cleanup();
+    }
+  }
+
+  // Part 2: Expired Add submission behavior (Cancel, invalid fail, insufficient Savings rollback, backdated Nov save, atomic Dec save + recovery)
+  let today2 = '2026-11-15';
+  const store2 = createStore({ storage: createMemoryStorage(), getToday: () => today2 });
+  store2.init();
+  store2.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,    // ₹500
+    openingUpiPaise: 80000,     // ₹800
+    openingSavingsPaise: 10000, // ₹100
+    rolloverMode: 'carry_forward',
+  });
+
+  {
+    const { cleanup } = mountUiTestHarness(store2);
+    try {
+      today2 = '2026-12-05'; // Expired Nov 30
+
+      // 2a. Open expired Add & Cancel -> no rollover
+      openEntryModal(store2, { mode: 'expense' });
+      document.querySelector('#modal-root button.btn--ghost').click();
+      assertEqual(getActivePeriod(store2.getState()).periodKey, '2026-11-01');
+      assertEqual(store2.getRecoverySnapshot(), null);
+
+      // 2b. Invalid amount & invalid future date -> errorBox shown, no rollover
+      openEntryModal(store2, { mode: 'expense' });
+      document.getElementById('entry-amount').value = 'not-a-number';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      assertEqual(document.querySelector('#modal-root .form-error').hidden, false);
+      assertEqual(getActivePeriod(store2.getState()).periodKey, '2026-11-01');
+
+      document.getElementById('entry-amount').value = '100';
+      document.getElementById('entry-date').value = '2026-12-06'; // Future (> today2)
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      assertEqual(document.querySelector('#modal-root .form-error').hidden, false);
+      assertEqual(getActivePeriod(store2.getState()).periodKey, '2026-11-01');
+      document.querySelector('#modal-root button.btn--ghost').click();
+
+      // 2c. Failed withdraw_savings (> ₹100 Savings) -> invariant error aborts atomically WITHOUT rolling period forward!
+      openEntryModal(store2, { mode: 'transfer' });
+      document.getElementById('entry-transfer-from').value = 'savings';
+      document.getElementById('entry-transfer-to').value = 'upi';
+      document.getElementById('entry-amount').value = '500'; // Exceeds ₹100 Savings
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      assertEqual(document.querySelector('#modal-root .form-error').hidden, false);
+      assertEqual(getActivePeriod(store2.getState()).periodKey, '2026-11-01', 'Failed Savings withdrawal must NOT roll Nov into Dec');
+      assertEqual(store2.getState().periods['2026-11-01'].status, 'active');
+      assertEqual(store2.getRecoverySnapshot(), null);
+      document.querySelector('#modal-root button.btn--ghost').click();
+
+      // 2d. Backdated Add within existing active Nov period ('2026-11-28') saves into Nov without rollover!
+      openEntryModal(store2, { mode: 'expense' });
+      document.getElementById('entry-date').value = '2026-11-28';
+      document.getElementById('entry-amount').value = '80';
+      document.getElementById('entry-expense-bucket').value = 'cash';
+      document.getElementById('entry-expense-category').value = 'chai_snacks';
+      document.getElementById('entry-note').value = 'Backdated Nov chai';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      const backdated = store2.getState().ledger.find((e) => e.note === 'Backdated Nov chai');
+      assertEqual(backdated?.effectiveDate, '2026-11-28');
+      assertEqual(backdated?.periodKey, '2026-11-01');
+      assertEqual(getActivePeriod(store2.getState()).periodKey, '2026-11-01', 'Backdated Nov save must leave Nov active');
+
+      // 2e. Valid today ('2026-12-05') Add rolls over Nov -> Dec atomically in ONE commitMutation with recovery snapshot
+      let mutations = 0;
+      const unsub = store2.subscribe((_s, meta) => {
+        if (meta?.reason === 'mutation') mutations += 1;
+      });
+      openEntryModal(store2, { mode: 'expense' });
+      document.getElementById('entry-amount').value = '150';
+      document.getElementById('entry-expense-bucket').value = 'upi';
+      document.getElementById('entry-expense-category').value = 'groceries';
+      document.getElementById('entry-note').value = 'Dec groceries';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      unsub();
+
+      assertEqual(mutations, 1, 'Expired Add rollover + creation must commit atomically in ONE mutation');
+      assertEqual(getActivePeriod(store2.getState()).periodKey, '2026-12-01');
+      assertEqual(store2.getState().periods['2026-11-01'].status, 'closed');
+      const decEntry = store2.getState().ledger.find((e) => e.note === 'Dec groceries');
+      assertEqual(decEntry?.effectiveDate, '2026-12-05');
+      assertEqual(decEntry?.periodKey, '2026-12-01');
+      assert(Boolean(store2.getRecoverySnapshot()), 'Rollover during expired Add must save pre-rollover recovery snapshot');
+      assertEqual(getActivePeriod(store2.getRecoverySnapshot().state).periodKey, '2026-11-01');
+    } finally {
+      cleanup();
+    }
+  }
+
+  // Part 3: Expired Add with sweep_to_savings preserves projected negative-spending warning before final Yes Save confirmation
+  let today3 = '2026-11-15';
+  const store3 = createStore({ storage: createMemoryStorage(), getToday: () => today3 });
+  store3.init();
+  store3.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000, // ₹500
+    openingUpiPaise: 80000,  // ₹800
+    rolloverMode: 'sweep_to_savings',
+  });
+  {
+    const { cleanup } = mountUiTestHarness(store3);
+    try {
+      today3 = '2026-12-05';
+      openEntryModal(store3, { mode: 'expense' });
+      document.getElementById('entry-amount').value = '200';
+      document.getElementById('entry-expense-bucket').value = 'upi';
+      document.getElementById('entry-expense-category').value = 'food_mess';
+      document.getElementById('entry-note').value = 'Post-sweep negative test';
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+      const warnBox = document.querySelector('#modal-root .confirm-box');
+      assertEqual(warnBox.hidden, false, 'Post-rollover sweep balance drop must trigger projected negative-spend warning');
+      assertEqual(getActivePeriod(store3.getState()).periodKey, '2026-11-01', 'Confirm prompt must NOT roll over period before final confirmation');
+
+      let sweepMutations = 0;
+      const unsub = store3.subscribe((_s, meta) => {
+        if (meta?.reason === 'mutation') sweepMutations += 1;
+      });
+      const yesBtn = Array.from(warnBox.querySelectorAll('button')).find((b) => b.textContent.includes('Yes, Save Entry'));
+      yesBtn.click();
+      unsub();
+
+      assertEqual(sweepMutations, 1, 'Sweep rollover + confirmed negative expense must commit atomically');
+      assertEqual(getActivePeriod(store3.getState()).periodKey, '2026-12-01');
+      assert(store3.getState().ledger.some((e) => e.transferKind === 'rollover_sweep'), 'Expected rollover_sweep on Dec advance');
+      assertEqual(store3.getBalances().upi, -20000);
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test('stage2 transfer duplicate UI matrix: prefills and submits all six internal, save, and withdraw_savings bucket combinations cleanly', () => {
+  if (typeof document === 'undefined') return;
+
+  let today = '2026-11-20';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 500000,    // ₹5,000
+    openingUpiPaise: 500000,     // ₹5,000
+    openingSavingsPaise: 500000, // ₹5,000
+  });
+
+  const combos = [
+    { kind: 'internal', from: 'upi', to: 'cash', paise: 10000, amtText: '100', origDate: '2026-11-02', note: 'Dup int u->c' },
+    { kind: 'internal', from: 'cash', to: 'upi', paise: 15000, amtText: '150', origDate: '2026-11-03', note: 'Dup int c->u' },
+    { kind: 'save', from: 'upi', to: 'savings', paise: 20000, amtText: '200', origDate: '2026-11-04', note: 'Dup save u->s' },
+    { kind: 'save', from: 'cash', to: 'savings', paise: 25000, amtText: '250', origDate: '2026-11-05', note: 'Dup save c->s' },
+    { kind: 'withdraw_savings', from: 'savings', to: 'upi', paise: 30000, amtText: '300', origDate: '2026-11-06', note: 'Dup wdr s->u' },
+    { kind: 'withdraw_savings', from: 'savings', to: 'cash', paise: 35000, amtText: '350', origDate: '2026-11-07', note: 'Dup wdr s->c' },
+  ];
+
+  const seeded = combos.map((c) =>
+    store.logTransaction({
+      type: 'transfer',
+      transferKind: c.kind,
+      fromBucket: c.from,
+      toBucket: c.to,
+      amountPaise: c.paise,
+      effectiveDate: c.origDate,
+      note: c.note,
+    }).entry
+  );
+
+  const { cleanup } = mountUiTestHarness(store);
+  try {
+    for (let i = 0; i < combos.length; i += 1) {
+      const c = combos[i];
+      const orig = seeded[i];
+      const balBefore = store.getBalances();
+      const countBefore = store.getState().ledger.length;
+
+      openEntryModal(store, { duplicatingEntry: orig });
+      assertEqual(document.getElementById('entry-modal-title')?.textContent, 'Duplicate Transaction');
+      assertEqual(document.getElementById('entry-transfer-from')?.value, c.from, `${c.kind} ${c.from}->${c.to} fromBucket prefill`);
+      assertEqual(document.getElementById('entry-transfer-to')?.value, c.to, `${c.kind} ${c.from}->${c.to} toBucket prefill`);
+      assertEqual(document.getElementById('entry-amount')?.value, c.amtText, `${c.kind} amount prefill`);
+      assertEqual(document.getElementById('entry-date')?.value, today, `${c.kind} date defaults to today`);
+      assertEqual(document.getElementById('entry-note')?.value, c.note, `${c.kind} note prefill`);
+
+      const tabs = Array.from(document.querySelectorAll('#modal-root [role="tab"]'));
+      assertEqual(tabs.find((t) => t.textContent === 'Expense')?.disabled, true);
+      assertEqual(tabs.find((t) => t.textContent === 'Income')?.disabled, true);
+      assertEqual(tabs.find((t) => t.textContent === 'Transfer')?.getAttribute('aria-selected'), 'true');
+
+      document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+      const ledgerAfter = store.getState().ledger;
+      assertEqual(ledgerAfter.length, countBefore + 1);
+      const dup = ledgerAfter[ledgerAfter.length - 1];
+      assert(dup.id !== orig.id, `Duplicate ${c.from}->${c.to} must get fresh id`);
+      assertEqual(dup.type, 'transfer');
+      assertEqual(dup.transferKind, c.kind);
+      assertEqual(dup.fromBucket, c.from);
+      assertEqual(dup.toBucket, c.to);
+      assertEqual(dup.amountPaise, c.paise);
+      assertEqual(dup.effectiveDate, today);
+      assertEqual(dup.periodKey, '2026-11-01');
+
+      const balAfter = store.getBalances();
+      assertEqual(balAfter[c.from], balBefore[c.from] - c.paise, `${c.from} deducted accurately`);
+      assertEqual(balAfter[c.to], balBefore[c.to] + c.paise, `${c.to} credited accurately`);
+    }
+    validateStateInvariants(store.getState(), { today });
   } finally {
     cleanup();
   }

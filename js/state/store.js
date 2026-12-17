@@ -51,7 +51,11 @@ import {
 } from '../domain/recurring.js';
 import { computeSafeToSpend } from '../domain/safeToSpend.js';
 import { deriveSplitRecordState } from '../domain/splits.js';
-import { validateEntryMutation, validateStateInvariants } from '../domain/validation.js';
+import {
+  sanitizeCreateEntryFields,
+  validateEntryMutation,
+  validateStateInvariants,
+} from '../domain/validation.js';
 import {
   exportBackupJSON,
   exportLedgerCSV,
@@ -420,7 +424,9 @@ export function createStore({
 
     const prevCommitted = currentState;
     const savedRaw = adapter.savePrimaryState(draft);
-    if (saveRecovery) {
+    const shouldSaveRecovery =
+      typeof saveRecovery === 'function' ? Boolean(saveRecovery(result, draft)) : Boolean(saveRecovery);
+    if (shouldSaveRecovery) {
       try {
         adapter.saveRecoverySnapshot(prevCommitted);
       } catch {
@@ -541,6 +547,24 @@ export function createStore({
     );
   }
 
+  function advanceExpiredPeriodDraft(draft, targetDate, closedAtIso = new Date().toISOString()) {
+    const activePeriod = getActivePeriod(draft);
+    if (!activePeriod || activePeriod.endDate >= targetDate) {
+      return { changed: false, closedPeriodKeys: [], activePeriod };
+    }
+    const rollover = advancePeriodsWithRollover(draft, targetDate, closedAtIso);
+    sealMissingPastDailyCaps(draft, targetDate);
+    const nextActivePeriod = getActivePeriod(draft);
+    if (!nextActivePeriod) {
+      throw new Error('No active period available');
+    }
+    return {
+      changed: Boolean(rollover.changed),
+      closedPeriodKeys: rollover.closedPeriodKeys,
+      activePeriod: nextActivePeriod,
+    };
+  }
+
   function syncPeriodsToDate(targetDate = getToday()) {
     if (!currentState.onboardingCompleted) {
       return { changed: false, closedPeriodKeys: [], activePeriodKey: null };
@@ -550,7 +574,14 @@ export function createStore({
       return { changed: false, closedPeriodKeys: [], activePeriodKey: active?.periodKey ?? null };
     }
     return commitMutation(
-      (draft) => advancePeriodsWithRollover(draft, targetDate),
+      (draft) => {
+        const syncRes = advanceExpiredPeriodDraft(draft, targetDate);
+        return {
+          changed: syncRes.changed,
+          closedPeriodKeys: syncRes.closedPeriodKeys,
+          activePeriodKey: syncRes.activePeriod?.periodKey ?? null,
+        };
+      },
       { saveRecovery: true, todayOverride: targetDate }
     );
   }
@@ -559,72 +590,94 @@ export function createStore({
    * Centralized logTransaction() service supporting income, allowance, expense
    * (with optional Lent / Split with Friend), transfers, fixed bill payments, and refunds.
    */
-  function logTransaction(input) {
-    return commitMutation((draft, today) => {
-      const nowIso = new Date().toISOString();
-      const activePeriod = getActivePeriod(draft);
-      if (!activePeriod) {
-        throw new Error('No active period available');
-      }
-
-      const { split, ...entryFields } = structuredClone(input);
-
-      const entry = {
-        ...entryFields,
-        id: generateId('txn'),
-        periodKey: entryFields.periodKey || activePeriod.periodKey,
-        effectiveDate: entryFields.effectiveDate || today,
-        note:
-          typeof entryFields.note === 'string'
-            ? entryFields.note.trim().slice(0, MAX_NOTE_LENGTH)
-            : '',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-
-      if (entry.type === 'fixed_expense') {
-        const inst = findFixedInstanceById(draft, entry.instanceId);
-        if (!inst) {
-          throw new Error('Target fixed bill instance not found');
+  function logTransaction(input, { syncExpiredPeriod = false } = {}) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new TypeError('Transaction input must be an object');
+    }
+    let didAdvancePeriod = false;
+    return commitMutation(
+      (draft, today) => {
+        const nowIso = new Date().toISOString();
+        let activePeriod = getActivePeriod(draft);
+        if (!activePeriod) {
+          throw new Error('No active period available');
         }
-        inst.isSkipped = false;
-        inst.manualSettlement = null;
-        if (entry.settleOnPayment === undefined) {
-          entry.settleOnPayment = false;
-        }
-      }
 
-      validateEntryMutation({ state: draft, action: 'create', entry, today });
-      draft.ledger.push(entry);
+        const { split, ...rawEntryFields } = structuredClone(input);
+        const entryFields = sanitizeCreateEntryFields(rawEntryFields);
+        const effectiveDate = entryFields.effectiveDate || today;
 
-      let createdSplit = null;
-      if (split && entry.type === 'expense') {
-        const friendName =
-          typeof split.friendName === 'string' ? split.friendName.trim() : '';
-        if (!friendName || friendName.length > MAX_FRIEND_NAME_LENGTH) {
-          throw new TypeError(`Friend name is required (max ${MAX_FRIEND_NAME_LENGTH} chars)`);
+        if (
+          syncExpiredPeriod &&
+          !entryFields.periodKey &&
+          activePeriod.endDate < today &&
+          isValidCivilDate(effectiveDate) &&
+          effectiveDate > activePeriod.endDate &&
+          effectiveDate <= today
+        ) {
+          const syncResult = advanceExpiredPeriodDraft(draft, today, nowIso);
+          didAdvancePeriod = syncResult.changed;
+          activePeriod = syncResult.activePeriod;
         }
-        assertSafePaiseInt(split.owedPaise, {
-          allowZero: false,
-          allowNegative: false,
-          label: 'split.owedPaise',
-        });
-        if (split.owedPaise > entry.amountPaise) {
-          throw new RangeError('Amount owed by friend cannot exceed total expense amount');
-        }
-        createdSplit = {
-          id: generateId('split'),
-          sourceEntryId: entry.id,
-          friendName,
-          owedPaise: split.owedPaise,
-          effectiveDate: entry.effectiveDate,
+
+        const entry = {
+          ...entryFields,
+          id: generateId('txn'),
+          periodKey: entryFields.periodKey || activePeriod.periodKey,
+          effectiveDate,
+          note:
+            typeof entryFields.note === 'string'
+              ? entryFields.note.trim().slice(0, MAX_NOTE_LENGTH)
+              : '',
           createdAt: nowIso,
+          updatedAt: nowIso,
         };
-        draft.splitRecords.push(createdSplit);
-      }
 
-      return { entry, split: createdSplit };
-    });
+        if (entry.type === 'fixed_expense') {
+          const inst = findFixedInstanceById(draft, entry.instanceId);
+          if (!inst) {
+            throw new Error('Target fixed bill instance not found');
+          }
+          inst.isSkipped = false;
+          inst.manualSettlement = null;
+          if (entry.settleOnPayment === undefined) {
+            entry.settleOnPayment = false;
+          }
+        }
+
+        validateEntryMutation({ state: draft, action: 'create', entry, today });
+        draft.ledger.push(entry);
+
+        let createdSplit = null;
+        if (split && entry.type === 'expense') {
+          const friendName =
+            typeof split.friendName === 'string' ? split.friendName.trim() : '';
+          if (!friendName || friendName.length > MAX_FRIEND_NAME_LENGTH) {
+            throw new TypeError(`Friend name is required (max ${MAX_FRIEND_NAME_LENGTH} chars)`);
+          }
+          assertSafePaiseInt(split.owedPaise, {
+            allowZero: false,
+            allowNegative: false,
+            label: 'split.owedPaise',
+          });
+          if (split.owedPaise > entry.amountPaise) {
+            throw new RangeError('Amount owed by friend cannot exceed total expense amount');
+          }
+          createdSplit = {
+            id: generateId('split'),
+            sourceEntryId: entry.id,
+            friendName,
+            owedPaise: split.owedPaise,
+            effectiveDate: entry.effectiveDate,
+            createdAt: nowIso,
+          };
+          draft.splitRecords.push(createdSplit);
+        }
+
+        return { entry, split: createdSplit };
+      },
+      { saveRecovery: () => didAdvancePeriod }
+    );
   }
 
   function addEntry(entryInput) {
@@ -1923,12 +1976,7 @@ export function createStore({
 
           const processedAt = new Date().toISOString();
           if (activePeriod.endDate < today) {
-            advancePeriodsWithRollover(draft, today, processedAt);
-            sealMissingPastDailyCaps(draft, today);
-            activePeriod = getActivePeriod(draft);
-            if (!activePeriod) {
-              throw new Error('No active period available');
-            }
+            activePeriod = advanceExpiredPeriodDraft(draft, today, processedAt).activePeriod;
           }
 
           const entry = buildRecurringLedgerEntry(
