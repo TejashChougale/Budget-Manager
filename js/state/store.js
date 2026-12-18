@@ -100,6 +100,8 @@ export function createStore({
   let lastQuickSpendTap = null;
   let lastPersistedRaw = null;
   let quarantinedRawAtInit = null;
+  let quarantinedPayloadFallback = null;
+  let migrationPersistenceBlocked = false;
   let recurringLockDepth = 0;
 
   function generateUniqueRecurringId(existingRules, existingOccurrences = []) {
@@ -193,6 +195,73 @@ export function createStore({
     }
   }
 
+  function enterQuarantineState(rawPayload, reason, noticeType, baseMessage) {
+    let quarantinePersisted = true;
+    try {
+      adapter.quarantineCorruptPayload(rawPayload, reason);
+      quarantinedPayloadFallback = null;
+    } catch {
+      quarantinePersisted = false;
+      quarantinedPayloadFallback = {
+        quarantinedAt: new Date().toISOString(),
+        reason,
+        rawPayload,
+      };
+    }
+    currentState = createInitialAppState();
+    lastPersistedRaw = null;
+    quarantinedRawAtInit = rawPayload;
+    migrationPersistenceBlocked = false;
+    startupNotice = {
+      type: noticeType,
+      message: quarantinePersisted
+        ? baseMessage
+        : `${baseMessage} Browser storage prevented saving a quarantine copy; use Download Quarantined Data now before replacing or clearing storage.`,
+    };
+    return { status: 'quarantined', notice: startupNotice };
+  }
+
+  function persistMigratedState(migrated, migratedFromVersion, rawPayload) {
+    let backupSaved = false;
+    let primarySaved = false;
+    let persistenceError = null;
+    try {
+      adapter.saveMigrationBackup(migratedFromVersion, rawPayload);
+      backupSaved = true;
+      lastPersistedRaw = adapter.savePrimaryState(migrated);
+      primarySaved = true;
+    } catch (err) {
+      persistenceError = err;
+    }
+
+    currentState = migrated;
+    quarantinedRawAtInit = null;
+    quarantinedPayloadFallback = null;
+
+    if (!backupSaved || !primarySaved) {
+      lastPersistedRaw = rawPayload;
+      migrationPersistenceBlocked = true;
+      const stageLabel = !backupSaved ? 'migration backup' : 'migrated data';
+      startupNotice = {
+        type: 'migration_persistence_failed',
+        message: `Migrated from schema v${migratedFromVersion} in memory, but saving the ${stageLabel} failed (${persistenceError?.message || 'storage write error'}). Original stored data is preserved and edits are locked until persistence is resolved.`,
+      };
+      return { persisted: false, notice: startupNotice };
+    }
+
+    migrationPersistenceBlocked = false;
+    startupNotice = null;
+    return { persisted: true, notice: null };
+  }
+
+  function assertMigrationPersistenceUnblocked() {
+    if (migrationPersistenceBlocked) {
+      throw new Error(
+        'Cannot modify data because migration persistence failed; original stored data is preserved until persistence is resolved.'
+      );
+    }
+  }
+
   function init() {
     const today = getToday();
     const rawResult = adapter.loadPrimaryRaw();
@@ -201,50 +270,75 @@ export function createStore({
       currentState = createInitialAppState();
       lastPersistedRaw = null;
       quarantinedRawAtInit = null;
+      quarantinedPayloadFallback = null;
+      migrationPersistenceBlocked = false;
+      startupNotice = null;
       return { status: 'fresh', notice: null };
     }
 
     if (rawResult.status === 'corrupt') {
-      adapter.quarantineCorruptPayload(rawResult.raw, rawResult.error.message);
-      currentState = createInitialAppState();
-      lastPersistedRaw = null;
-      quarantinedRawAtInit = rawResult.raw;
-      startupNotice = {
-        type: 'corrupt_quarantined',
-        message: 'Stored data was corrupted and quarantined for recovery.',
-      };
-      return { status: 'quarantined', notice: startupNotice };
+      return enterQuarantineState(
+        rawResult.raw,
+        rawResult.error.message,
+        'corrupt_quarantined',
+        'Stored data was corrupted and quarantined for recovery.'
+      );
     }
 
+    let migrated;
+    let migratedFromVersion;
+    let sealedOnInit;
     try {
-      const { state: migrated, migratedFromVersion } = migrateState(rawResult.data);
-      const sealedOnInit = syncDailyCapSnapshots(migrated, today);
+      const migrationResult = migrateState(rawResult.data);
+      migrated = migrationResult.state;
+      migratedFromVersion = migrationResult.migratedFromVersion;
+      sealedOnInit = syncDailyCapSnapshots(migrated, today);
       validateStateInvariants(migrated, { today });
-
-      if (migratedFromVersion !== null) {
-        adapter.saveMigrationBackup(migratedFromVersion, rawResult.raw);
-        lastPersistedRaw = adapter.savePrimaryState(migrated);
-      } else if (sealedOnInit) {
-        lastPersistedRaw = adapter.savePrimaryState(migrated);
-      } else {
-        lastPersistedRaw = rawResult.raw;
-      }
-
-      currentState = migrated;
-      quarantinedRawAtInit = null;
-      startupNotice = null;
-      return { status: 'loaded', notice: null };
     } catch (err) {
-      adapter.quarantineCorruptPayload(rawResult.raw, err.message);
-      currentState = createInitialAppState();
-      lastPersistedRaw = null;
-      quarantinedRawAtInit = rawResult.raw;
-      startupNotice = {
-        type: 'invalid_quarantined',
-        message: `Stored data failed validation (${err.message}) and was quarantined.`,
-      };
-      return { status: 'quarantined', notice: startupNotice };
+      return enterQuarantineState(
+        rawResult.raw,
+        err.message,
+        'invalid_quarantined',
+        `Stored data failed validation (${err.message}) and was quarantined.`
+      );
     }
+
+    if (migratedFromVersion !== null) {
+      const { persisted, notice } = persistMigratedState(
+        migrated,
+        migratedFromVersion,
+        rawResult.raw
+      );
+      return persisted
+        ? { status: 'loaded', notice: null }
+        : { status: 'loaded_persistence_warning', notice };
+    }
+
+    if (sealedOnInit) {
+      try {
+        lastPersistedRaw = adapter.savePrimaryState(migrated);
+      } catch (err) {
+        currentState = migrated;
+        lastPersistedRaw = rawResult.raw;
+        quarantinedRawAtInit = null;
+        quarantinedPayloadFallback = null;
+        migrationPersistenceBlocked = false;
+        startupNotice = {
+          type: 'persistence_warning',
+          message: `Loaded stored data, but daily cap snapshot persistence failed (${err?.message || 'storage write error'}). Original stored data remains intact.`,
+        };
+        return { status: 'loaded_persistence_warning', notice: startupNotice };
+      }
+    } else {
+      lastPersistedRaw = rawResult.raw;
+    }
+
+    currentState = migrated;
+    quarantinedRawAtInit = null;
+    quarantinedPayloadFallback = null;
+    migrationPersistenceBlocked = false;
+    startupNotice = null;
+    return { status: 'loaded', notice: null };
   }
 
   function syncFromExternalStorageIfChanged() {
@@ -264,11 +358,21 @@ export function createStore({
       return false;
     }
     const today = getToday();
-    const { state: migrated } = migrateState(rawResult.data);
+    const { state: migrated, migratedFromVersion } = migrateState(rawResult.data);
+    if (migratedFromVersion !== null) {
+      syncDailyCapSnapshots(migrated, today);
+    }
     validateStateInvariants(migrated, { today });
+    if (migratedFromVersion !== null) {
+      persistMigratedState(migrated, migratedFromVersion, rawResult.raw);
+      notify({ reason: 'reload' });
+      return true;
+    }
     currentState = migrated;
     lastPersistedRaw = rawResult.raw;
     quarantinedRawAtInit = null;
+    quarantinedPayloadFallback = null;
+    migrationPersistenceBlocked = false;
     startupNotice = null;
     notify({ reason: 'reload' });
     return true;
@@ -385,15 +489,22 @@ export function createStore({
 
   function commitMutation(
     mutatorFn,
-    { saveRecovery = false, todayOverride, allowDuringRecurringLock = false } = {}
+    {
+      saveRecovery = false,
+      todayOverride,
+      allowDuringRecurringLock = false,
+      onPersistenceError = null,
+    } = {}
   ) {
     if (recurringLockDepth > 0 && !allowDuringRecurringLock) {
       throw new Error(
         'Cannot execute an uncoordinated store mutation while this store holds the recurring Web Lock'
       );
     }
+    assertMigrationPersistenceUnblocked();
 
     syncFromExternalStorageIfChanged();
+    assertMigrationPersistenceUnblocked();
     const expectedPreWriteRaw = lastPersistedRaw;
 
     const today = todayOverride ?? getToday();
@@ -423,7 +534,15 @@ export function createStore({
     }
 
     const prevCommitted = currentState;
-    const savedRaw = adapter.savePrimaryState(draft);
+    let savedRaw;
+    try {
+      savedRaw = adapter.savePrimaryState(draft);
+    } catch (err) {
+      if (typeof onPersistenceError === 'function') {
+        return onPersistenceError(err);
+      }
+      throw err;
+    }
     const shouldSaveRecovery =
       typeof saveRecovery === 'function' ? Boolean(saveRecovery(result, draft)) : Boolean(saveRecovery);
     if (shouldSaveRecovery) {
@@ -437,6 +556,8 @@ export function createStore({
     currentState = draft;
     lastPersistedRaw = savedRaw;
     quarantinedRawAtInit = null;
+    quarantinedPayloadFallback = null;
+    startupNotice = null;
     notify({ reason: 'mutation' });
     return result;
   }
@@ -566,13 +687,18 @@ export function createStore({
   }
 
   function syncPeriodsToDate(targetDate = getToday()) {
-    if (!currentState.onboardingCompleted) {
-      return { changed: false, closedPeriodKeys: [], activePeriodKey: null };
+    if (!currentState.onboardingCompleted || migrationPersistenceBlocked) {
+      return {
+        changed: false,
+        closedPeriodKeys: [],
+        activePeriodKey: currentState.onboardingCompleted ? getActivePeriod(currentState)?.periodKey ?? null : null,
+      };
     }
     const active = getActivePeriod(currentState);
     if (!active || active.endDate >= targetDate) {
       return { changed: false, closedPeriodKeys: [], activePeriodKey: active?.periodKey ?? null };
     }
+    const hasStartupPersistenceWarning = startupNotice?.type === 'persistence_warning';
     return commitMutation(
       (draft) => {
         const syncRes = advanceExpiredPeriodDraft(draft, targetDate);
@@ -582,7 +708,24 @@ export function createStore({
           activePeriodKey: syncRes.activePeriod?.periodKey ?? null,
         };
       },
-      { saveRecovery: true, todayOverride: targetDate }
+      {
+        saveRecovery: true,
+        todayOverride: targetDate,
+        onPersistenceError: hasStartupPersistenceWarning
+          ? (err) => {
+              startupNotice = {
+                type: 'persistence_warning',
+                message: `Loaded stored data, but daily cap snapshot and period rollover persistence failed (${err?.message || 'storage write error'}). Original stored data remains intact.`,
+              };
+              notify({ reason: 'persistence_warning' });
+              return {
+                changed: false,
+                closedPeriodKeys: [],
+                activePeriodKey: active?.periodKey ?? null,
+              };
+            }
+          : null,
+      }
     );
   }
 
@@ -1247,6 +1390,9 @@ export function createStore({
   }
 
   function exportBackup() {
+    if (migrationPersistenceBlocked) {
+      return exportBackupJSON(currentState);
+    }
     commitMutation((draft) => {
       draft.lastBackupAt = new Date().toISOString();
     });
@@ -1309,6 +1455,8 @@ export function createStore({
       currentState = nextState;
       lastPersistedRaw = savedRaw;
       quarantinedRawAtInit = null;
+      quarantinedPayloadFallback = null;
+      migrationPersistenceBlocked = false;
       startupNotice = null;
       if (clearQuickSpendTap) {
         lastQuickSpendTap = null;
@@ -2112,10 +2260,23 @@ export function createStore({
       return startupNotice;
     },
     getQuarantinedPayload() {
-      return adapter.loadQuarantinedPayload();
+      return quarantinedPayloadFallback
+        ? structuredClone(quarantinedPayloadFallback)
+        : adapter.loadQuarantinedPayload();
     },
     getRecoverySnapshot() {
-      return adapter.loadRecoverySnapshot();
+      const snapshot = adapter.loadRecoverySnapshot();
+      if (!snapshot) return null;
+      try {
+        const { state: migrated } = migrateState(snapshot.state);
+        validateStateInvariants(migrated);
+        return {
+          capturedAt: snapshot.capturedAt,
+          state: migrated,
+        };
+      } catch {
+        return null;
+      }
     },
     subscribe(listener) {
       listeners.add(listener);

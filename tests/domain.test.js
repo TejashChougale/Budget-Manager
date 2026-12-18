@@ -12121,6 +12121,702 @@ test('stage2 transfer duplicate UI matrix: prefills and submits all six internal
   }
 });
 
+// --- Stage 3: Storage, Migration & Recovery Reliability ---
+
+test('stage3 migration persistence: backup or primary save failure preserves original stored data, blocks mutations until resolved, and allows recovery', async () => {
+  const today = '2026-12-05';
+  const v1Payload = {
+    schemaVersion: 1,
+    appVersion: '0.1.0',
+    lastModifiedAt: '2026-11-27T10:00:00.000Z',
+    lastBackupAt: null,
+    onboardingCompleted: true,
+    settings: {
+      cycleStartDay: 1,
+      pendingCycleStartDay: null,
+      rolloverMode: 'carry_forward',
+      carryoverCapPaise: null,
+      monthlySavingsTargetPaise: 0,
+      includeOpeningSpendableInBudget: true,
+      protectedReservePaise: 0,
+      defaultSpendBucket: 'upi',
+      showPaiseInSummary: false,
+    },
+    allowancePlan: { expectedMonthlyPaise: 500000, expectedDay: 1, defaultBucket: 'upi' },
+    fixedExpenseRules: [],
+    fixedExpenseInstances: { '2026-11-01': [] },
+    periods: {
+      '2026-11-01': {
+        periodKey: '2026-11-01',
+        startDate: '2026-11-01',
+        endDate: '2026-11-30',
+        cycleStartDaySnapshot: 1,
+        status: 'active',
+        rolloverApplied: false,
+        rolloverSweptPaise: 0,
+        closedAt: null,
+      },
+    },
+    ledger: [
+      {
+        id: 'open_v1_stage3',
+        type: 'adjustment',
+        bucket: 'upi',
+        direction: 'credit',
+        reason: 'opening_balance',
+        amountPaise: 250000,
+        effectiveDate: '2026-11-27',
+        periodKey: '2026-11-01',
+        note: 'Opening UPI',
+        createdAt: '2026-11-27T10:00:00.000Z',
+        updatedAt: '2026-11-27T10:00:00.000Z',
+      },
+    ],
+  };
+  const origRawV1 = JSON.stringify(v1Payload);
+
+  function createQuotaControlledStorage(flags) {
+    const mem = createMemoryStorage();
+    return {
+      get length() { return mem.length; },
+      clear() { mem.clear(); },
+      getItem(k) { return mem.getItem(k); },
+      key(i) { return mem.key(i); },
+      removeItem(k) { mem.removeItem(k); },
+      setItem(k, v) {
+        if (flags.failBackup && k.startsWith(STORAGE_KEYS.MIGRATION_BACKUP_PREFIX)) {
+          throw new Error('QuotaExceededError: migration backup failed');
+        }
+        if (flags.failPrimary && k === STORAGE_KEYS.PRIMARY) {
+          throw new Error('QuotaExceededError: primary state write failed');
+        }
+        if (flags.failQuarantine && k === STORAGE_KEYS.QUARANTINE) {
+          throw new Error('QuotaExceededError: quarantine write failed');
+        }
+        mem.setItem(k, v);
+      },
+    };
+  }
+
+  // 1a. Migration backup failure preserves original v1 PRIMARY untouched, does NOT quarantine, allows UI boot & backup export, and blocks mutations
+  const flags1 = { failBackup: true, failPrimary: false, failQuarantine: true };
+  const sBackupFail = createQuotaControlledStorage(flags1);
+  sBackupFail.setItem(STORAGE_KEYS.PRIMARY, origRawV1);
+  const store1 = createStore({ storage: sBackupFail, getToday: () => today });
+  const init1 = store1.init();
+
+  assertEqual(init1.status, 'loaded_persistence_warning');
+  assertEqual(init1.notice?.type, 'migration_persistence_failed');
+  assertEqual(store1.getQuarantinedPayload(), null, 'Valid v1 data must never be quarantined when migration backup fails');
+  assertEqual(sBackupFail.getItem(STORAGE_KEYS.QUARANTINE), null);
+  assertEqual(sBackupFail.getItem(STORAGE_KEYS.PRIMARY), origRawV1, 'Original v1 PRIMARY data must remain untouched');
+  assertEqual(store1.getState().schemaVersion, SCHEMA_VERSION);
+  assertEqual(store1.getBalances().upi, 250000);
+
+  // Mounting UI with expired period while backup fail is active stays functional cleanly & renders warning notice
+  if (typeof document !== 'undefined') {
+    const { cleanup } = mountUiTestHarness(store1);
+    try {
+      assert(document.querySelector('.notice-banner')?.textContent.includes('Original stored data is preserved'));
+      assertEqual(sBackupFail.getItem(STORAGE_KEYS.PRIMARY), origRawV1);
+    } finally {
+      cleanup();
+    }
+  }
+
+  // Even if storage space later becomes writable BEFORE reload/resolution, normal mutations stay locked so original v1 data is never overwritten!
+  flags1.failBackup = false;
+  assertThrows(() => store1.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 5000, effectiveDate: today }));
+  assertThrows(() => store1.editEntry('open_v1_stage3', { note: 'Tampered' }));
+  assertThrows(() => store1.updateSettings({ defaultSpendBucket: 'cash' }));
+  assertThrows(() => store1.addFixedRule({ title: 'Rent', defaultAmountPaise: 10000, category: 'rent_hostel', preferredBucket: 'upi', dueDay: 5 }));
+  assertThrows(() => store1.addRecurringRule({ title: 'Wifi', kind: 'expense', frequency: 'monthly', startDate: '2026-12-01', amountPaise: 10000, bucket: 'upi', category: 'subscriptions' }));
+  assertEqual(store1.syncPeriodsToDate(today).changed, false, 'Background period sync must no-op cleanly without overwriting');
+  assertEqual(sBackupFail.getItem(STORAGE_KEYS.PRIMARY), origRawV1, 'Blocked mutations must leave original v1 data intact');
+
+  // Read-only JSON export rescues valid migrated data without mutating PRIMARY
+  const rescuedJson = store1.exportBackup();
+  assertEqual(JSON.parse(rescuedJson).schemaVersion, SCHEMA_VERSION);
+  assertEqual(sBackupFail.getItem(STORAGE_KEYS.PRIMARY), origRawV1);
+
+  // Resolving via reloadFromStorage() once writable completes migration & unlocks normal mutations
+  const reloadRes = store1.reloadFromStorage();
+  assertEqual(reloadRes.status, 'loaded');
+  assertEqual(store1.getStartupNotice(), null);
+  assertEqual(JSON.parse(sBackupFail.getItem(STORAGE_KEYS.PRIMARY)).schemaVersion, SCHEMA_VERSION);
+  store1.syncPeriodsToDate(today);
+  const newTx = store1.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 5000, effectiveDate: today, note: 'Unlocked save' });
+  assertEqual(newTx.entry.amountPaise, 5000);
+
+  // 1b. Migration backup succeeds, then migrated savePrimaryState throws -> original v1 PRIMARY STILL preserved, mutations locked until restore/reset/reload
+  const flags2 = { failBackup: false, failPrimary: false, failQuarantine: false };
+  const sPrimFail = createQuotaControlledStorage(flags2);
+  sPrimFail.setItem(STORAGE_KEYS.PRIMARY, origRawV1);
+  flags2.failPrimary = true;
+  const store2 = createStore({ storage: sPrimFail, getToday: () => today });
+  const init2 = store2.init();
+
+  assertEqual(init2.status, 'loaded_persistence_warning');
+  assertEqual(init2.notice?.type, 'migration_persistence_failed');
+  assertEqual(sPrimFail.getItem(STORAGE_KEYS.PRIMARY), origRawV1, 'Primary save failure after backup must preserve original v1 payload');
+  assertEqual(store2.getQuarantinedPayload(), null);
+
+  flags2.failPrimary = false;
+  assertThrows(() => store2.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 1000, effectiveDate: today }));
+  assertEqual(sPrimFail.getItem(STORAGE_KEYS.PRIMARY), origRawV1);
+
+  // Explicit restoreCompleteBackup resolves persistence lock cleanly
+  await store2.restoreCompleteBackup(rescuedJson);
+  assertEqual(store2.getStartupNotice(), null);
+  assertEqual(JSON.parse(sPrimFail.getItem(STORAGE_KEYS.PRIMARY)).schemaVersion, SCHEMA_VERSION);
+  store2.syncPeriodsToDate(today);
+  store2.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 2500, effectiveDate: today, note: 'Post-restore works' });
+
+  // 1c. Same-version v5 sealedOnInit primary save failure -> does NOT quarantine valid v5 state
+  const v5Seed = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-01' });
+  v5Seed.init();
+  v5Seed.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 50000 });
+  const v5MissingTodayCap = v5Seed.getState();
+  v5MissingTodayCap.dailyCapSnapshots = {};
+  const v5Raw = JSON.stringify(v5MissingTodayCap);
+
+  const flags3 = { failBackup: false, failPrimary: false, failQuarantine: false };
+  const sCapFail = createQuotaControlledStorage(flags3);
+  sCapFail.setItem(STORAGE_KEYS.PRIMARY, v5Raw);
+  flags3.failPrimary = true;
+  const store3 = createStore({ storage: sCapFail, getToday: () => today });
+  const init3 = store3.init();
+  assertEqual(init3.status, 'loaded_persistence_warning');
+  assertEqual(init3.notice?.type, 'persistence_warning');
+  assertEqual(store3.getQuarantinedPayload(), null);
+  assertEqual(sCapFail.getItem(STORAGE_KEYS.PRIMARY), v5Raw);
+
+  // 1d. Failed sealedOnInit write with EXPIRED active period must NOT crash startup (syncPeriodsToDate / mountApp)
+  const v5ExpiredSeed = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-25' });
+  v5ExpiredSeed.init();
+  v5ExpiredSeed.completeOnboarding({ onboardingDate: '2026-11-01', cycleStartDay: 1, openingUpiPaise: 90000 });
+  const v5ExpiredState = v5ExpiredSeed.getState();
+  v5ExpiredState.dailyCapSnapshots = {};
+  const v5ExpiredRaw = JSON.stringify(v5ExpiredState);
+
+  const flags3b = { failBackup: false, failPrimary: false, failQuarantine: false };
+  const sExpiredCapFail = createQuotaControlledStorage(flags3b);
+  sExpiredCapFail.setItem(STORAGE_KEYS.PRIMARY, v5ExpiredRaw);
+  flags3b.failPrimary = true;
+  const store3b = createStore({ storage: sExpiredCapFail, getToday: () => today });
+  const init3b = store3b.init();
+  assertEqual(init3b.status, 'loaded_persistence_warning');
+  assertEqual(init3b.notice?.type, 'persistence_warning');
+  const startupSyncRes = store3b.syncPeriodsToDate(today);
+  assertEqual(startupSyncRes.changed, false);
+  assertEqual(startupSyncRes.activePeriodKey, '2026-11-01');
+  assertEqual(store3b.getStartupNotice()?.type, 'persistence_warning');
+  assertEqual(sExpiredCapFail.getItem(STORAGE_KEYS.PRIMARY), v5ExpiredRaw);
+
+  if (typeof document !== 'undefined') {
+    const { cleanup } = mountUiTestHarness(store3b);
+    try {
+      const bannerText = document.querySelector('.notice-banner')?.textContent || '';
+      assert(bannerText.includes('Original stored data remains intact'), 'Expired sealedOnInit UI boot must show persistence warning banner cleanly');
+      assertEqual(sExpiredCapFail.getItem(STORAGE_KEYS.PRIMARY), v5ExpiredRaw);
+    } finally {
+      cleanup();
+    }
+  }
+
+  // Once storage becomes writable, explicit syncPeriodsToDate recovers & clears warning
+  flags3b.failPrimary = false;
+  const recoveredSync = store3b.syncPeriodsToDate(today);
+  assertEqual(recoveredSync.changed, true);
+  assertEqual(recoveredSync.activePeriodKey, '2026-12-01');
+  assertEqual(store3b.getStartupNotice(), null);
+});
+
+test('stage3 quarantine resilience: init survives quarantine storage write failure, keeps actual payload downloadable, and hides stale quarantine', async () => {
+  const today = '2026-12-05';
+  const backing = createMemoryStorage();
+  let failQuarantine = true;
+  const storage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    getItem(k) { return backing.getItem(k); },
+    key(i) { return backing.key(i); },
+    removeItem(k) { backing.removeItem(k); },
+    setItem(k, v) {
+      if (failQuarantine && k === STORAGE_KEYS.QUARANTINE) {
+        throw new Error('QuotaExceededError: cannot write quarantine');
+      }
+      backing.setItem(k, v);
+    },
+  };
+
+  // Pre-seed stale older quarantine entry + corrupt new PRIMARY
+  backing.setItem(
+    STORAGE_KEYS.QUARANTINE,
+    JSON.stringify({ quarantinedAt: '2026-01-01T00:00:00.000Z', reason: 'stale', rawPayload: '{stale-old}' })
+  );
+  backing.setItem(STORAGE_KEYS.PRIMARY, '{new-corrupt-json');
+
+  const storeCorrupt = createStore({ storage, getToday: () => today });
+  const resCorrupt = storeCorrupt.init();
+  assertEqual(resCorrupt.status, 'quarantined');
+  assertEqual(resCorrupt.notice?.type, 'corrupt_quarantined');
+  assertEqual(storeCorrupt.getQuarantinedPayload()?.rawPayload, '{new-corrupt-json', 'Must expose actual corrupt payload rather than stale quarantine');
+
+  if (typeof document !== 'undefined') {
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const origClick = HTMLAnchorElement.prototype.click;
+    let capturedBlob = null;
+    URL.createObjectURL = (blob) => {
+      capturedBlob = blob;
+      return 'blob:stage3-quarantine';
+    };
+    URL.revokeObjectURL = () => {};
+    HTMLAnchorElement.prototype.click = () => {};
+
+    const { cleanup } = mountUiTestHarness(storeCorrupt);
+    try {
+      const dlBtn = Array.from(document.querySelectorAll('.notice-banner button')).find((b) =>
+        b.textContent.includes('Download Quarantined Data')
+      );
+      assert(Boolean(dlBtn), 'App must boot cleanly and show Download Quarantined Data even when quarantine persistence fails');
+      dlBtn.click();
+      assert(Boolean(capturedBlob));
+      assertEqual(await capturedBlob.text(), '{new-corrupt-json', 'Download must export actual current corrupt payload');
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+      HTMLAnchorElement.prototype.click = origClick;
+      cleanup();
+    }
+  }
+
+  // Invalid schema state with failing quarantine write also degrades non-fatally and clears fallback upon restore
+  const invalidPayload = JSON.stringify({ schemaVersion: 999, broken: true });
+  backing.setItem(STORAGE_KEYS.PRIMARY, invalidPayload);
+  const storeInvalid = createStore({ storage, getToday: () => today });
+  const resInvalid = storeInvalid.init();
+  assertEqual(resInvalid.status, 'quarantined');
+  assertEqual(resInvalid.notice?.type, 'invalid_quarantined');
+  assertEqual(storeInvalid.getQuarantinedPayload()?.rawPayload, invalidPayload);
+
+  const validSource = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  validSource.init();
+  validSource.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 40000 });
+  backing.removeItem(STORAGE_KEYS.QUARANTINE);
+  await storeInvalid.restoreCompleteBackup(validSource.exportBackup());
+  assertEqual(storeInvalid.getQuarantinedPayload(), null, 'Replacing corrupt data clears in-memory quarantine fallback');
+  assertEqual(storeInvalid.getStartupNotice(), null);
+
+  // Recovering via completeOnboarding() when quarantine write failed & stale QUARANTINE exists must clear banner & fallback cleanly
+  const staleQuarantineJson = JSON.stringify({
+    quarantinedAt: '2026-01-01T00:00:00.000Z',
+    reason: 'stale',
+    rawPayload: '{stale-old}',
+  });
+  let failPrimaryDuringOnboard = false;
+  const onboardStorage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    getItem(k) { return backing.getItem(k); },
+    key(i) { return backing.key(i); },
+    removeItem(k) { backing.removeItem(k); },
+    setItem(k, v) {
+      if (k === STORAGE_KEYS.QUARANTINE) {
+        throw new Error('QuotaExceededError: cannot write quarantine');
+      }
+      if (failPrimaryDuringOnboard && k === STORAGE_KEYS.PRIMARY) {
+        throw new Error('QuotaExceededError: cannot write primary');
+      }
+      backing.setItem(k, v);
+    },
+  };
+  backing.setItem(STORAGE_KEYS.QUARANTINE, staleQuarantineJson);
+  backing.setItem(STORAGE_KEYS.PRIMARY, '{new-corrupt-from-onboarding-recovery}');
+
+  const storeOnboard = createStore({ storage: onboardStorage, getToday: () => today });
+  if (typeof document !== 'undefined') {
+    const { cleanup } = mountUiTestHarness(storeOnboard);
+    try {
+      assertEqual(storeOnboard.getStartupNotice()?.type, 'corrupt_quarantined');
+      assertEqual(storeOnboard.getQuarantinedPayload()?.rawPayload, '{new-corrupt-from-onboarding-recovery}');
+
+      // Failed onboarding primary write preserves quarantine banner & fallback
+      failPrimaryDuringOnboard = true;
+      assertThrows(() =>
+        storeOnboard.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 30000 })
+      );
+      assertEqual(storeOnboard.getQuarantinedPayload()?.rawPayload, '{new-corrupt-from-onboarding-recovery}');
+      assert(Boolean(document.querySelector('.notice-banner')));
+
+      // Successful onboarding clears startupNotice & banner so stale QUARANTINE is never exposed
+      failPrimaryDuringOnboard = false;
+      storeOnboard.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 30000 });
+      assertEqual(storeOnboard.getState().onboardingCompleted, true);
+      assertEqual(storeOnboard.getStartupNotice(), null);
+      assertEqual(document.querySelector('.notice-banner'), null, 'Completed onboarding must clear quarantine notice banner');
+    } finally {
+      cleanup();
+    }
+  } else {
+    storeOnboard.init();
+    storeOnboard.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 30000 });
+    assertEqual(storeOnboard.getStartupNotice(), null);
+  }
+});
+
+test('stage3 recovery snapshot safety: corrupted or invalid RECOVERY payloads fail safely to null without throwing', () => {
+  const storage = createMemoryStorage();
+  const adapter = createStorageAdapter(storage);
+  const store = createStore({ storage, getToday: () => '2026-12-05' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 50000 });
+
+  for (const badRaw of [
+    '{corrupt json',
+    'null',
+    '123',
+    '[]',
+    '"str"',
+    '{}',
+    JSON.stringify({ capturedAt: '2026-12-05T00:00:00.000Z', state: 'not-an-object' }),
+    JSON.stringify({ capturedAt: 123, state: {} }),
+    JSON.stringify({ capturedAt: '', state: {} }),
+    JSON.stringify({ capturedAt: '   ', state: {} }),
+    JSON.stringify({ capturedAt: 'not-a-timestamp', state: {} }),
+    JSON.stringify({ capturedAt: `${'2026-12-05T00:00:00.000Z'.padEnd(65, '0')}`, state: {} }),
+  ]) {
+    storage.setItem(STORAGE_KEYS.RECOVERY, badRaw);
+    assertEqual(adapter.loadRecoverySnapshot(), null, `loadRecoverySnapshot must return null cleanly for ${badRaw}`);
+    assertEqual(store.getRecoverySnapshot(), null, `store.getRecoverySnapshot must return null cleanly for ${badRaw}`);
+  }
+
+  // Throwing backend.getItem() during recovery snapshot read must fail safely to null
+  const throwingStorage = {
+    get length() { return storage.length; },
+    clear() { storage.clear(); },
+    key(i) { return storage.key(i); },
+    removeItem(k) { storage.removeItem(k); },
+    setItem(k, v) { storage.setItem(k, v); },
+    getItem(k) {
+      if (k === STORAGE_KEYS.RECOVERY) {
+        throw new Error('SecurityError: blocked recovery read');
+      }
+      return storage.getItem(k);
+    },
+  };
+  const throwingAdapter = createStorageAdapter(throwingStorage);
+  const throwingStore = createStore({ storage: throwingStorage, getToday: () => '2026-12-05' });
+  assertEqual(throwingAdapter.loadRecoverySnapshot(), null);
+  assertEqual(throwingStore.getRecoverySnapshot(), null);
+
+  // Structurally valid JSON envelope containing invalid schemaVersion or broken invariant state must also fail safely in store.getRecoverySnapshot()
+  storage.setItem(
+    STORAGE_KEYS.RECOVERY,
+    JSON.stringify({ capturedAt: '2026-12-05T00:00:00.000Z', state: { schemaVersion: 99, onboardingCompleted: false } })
+  );
+  assert(Boolean(adapter.loadRecoverySnapshot()), 'Envelope passes adapter check');
+  assertEqual(store.getRecoverySnapshot(), null, 'store.getRecoverySnapshot must reject invalid recovery AppState safely');
+
+  const brokenState = store.getState();
+  brokenState.ledger.push({
+    id: 'bad_wdr',
+    type: 'transfer',
+    transferKind: 'withdraw_savings',
+    fromBucket: 'savings',
+    toBucket: 'upi',
+    amountPaise: 50000,
+    effectiveDate: '2026-12-05',
+    periodKey: '2026-12-01',
+    note: 'Negative savings violation',
+    createdAt: '2026-12-05T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+  });
+  storage.setItem(
+    STORAGE_KEYS.RECOVERY,
+    JSON.stringify({ capturedAt: '2026-12-05T00:00:00.000Z', state: brokenState })
+  );
+  assertEqual(store.getRecoverySnapshot(), null, 'store.getRecoverySnapshot must reject invariant-breaking recovery state safely');
+
+  // Valid recovery snapshot still loads cleanly (both current v5 and older schema v1) without modifying stored RECOVERY data
+  const validSnapshotState = store.getState();
+  storage.setItem(
+    STORAGE_KEYS.RECOVERY,
+    JSON.stringify({ capturedAt: '2026-12-05T10:00:00.000Z', state: validSnapshotState })
+  );
+  const recovered = store.getRecoverySnapshot();
+  assertEqual(recovered?.capturedAt, '2026-12-05T10:00:00.000Z');
+  assertEqual(recovered?.state?.schemaVersion, SCHEMA_VERSION);
+  assertEqual(recovered?.state?.ledger?.length, validSnapshotState.ledger.length);
+
+  const olderV1RecoveryState = {
+    schemaVersion: 1,
+    appVersion: '0.1.0',
+    lastModifiedAt: '2026-11-27T10:00:00.000Z',
+    lastBackupAt: null,
+    onboardingCompleted: true,
+    settings: {
+      cycleStartDay: 1,
+      pendingCycleStartDay: null,
+      rolloverMode: 'carry_forward',
+      carryoverCapPaise: null,
+      monthlySavingsTargetPaise: 0,
+      includeOpeningSpendableInBudget: true,
+      protectedReservePaise: 0,
+      defaultSpendBucket: 'upi',
+      showPaiseInSummary: false,
+    },
+    allowancePlan: { expectedMonthlyPaise: 500000, expectedDay: 1, defaultBucket: 'upi' },
+    fixedExpenseRules: [],
+    fixedExpenseInstances: { '2026-11-01': [] },
+    periods: {
+      '2026-11-01': {
+        periodKey: '2026-11-01',
+        startDate: '2026-11-01',
+        endDate: '2026-11-30',
+        cycleStartDaySnapshot: 1,
+        status: 'active',
+        rolloverApplied: false,
+        rolloverSweptPaise: 0,
+        closedAt: null,
+      },
+    },
+    ledger: [
+      {
+        id: 'open_v1_recovery',
+        type: 'adjustment',
+        bucket: 'cash',
+        direction: 'credit',
+        reason: 'opening_balance',
+        amountPaise: 75000,
+        effectiveDate: '2026-11-27',
+        periodKey: '2026-11-01',
+        note: 'Opening Cash',
+        createdAt: '2026-11-27T10:00:00.000Z',
+        updatedAt: '2026-11-27T10:00:00.000Z',
+      },
+    ],
+  };
+  const olderV1RecoveryRaw = JSON.stringify({
+    capturedAt: '2026-11-27T10:00:00.000Z',
+    state: olderV1RecoveryState,
+  });
+  let recoveryWriteCount = 0;
+  const spyRecoveryStorage = {
+    get length() { return storage.length; },
+    clear() { storage.clear(); },
+    getItem(k) { return storage.getItem(k); },
+    key(i) { return storage.key(i); },
+    removeItem(k) {
+      if (k === STORAGE_KEYS.RECOVERY) recoveryWriteCount += 1;
+      storage.removeItem(k);
+    },
+    setItem(k, v) {
+      if (k === STORAGE_KEYS.RECOVERY) recoveryWriteCount += 1;
+      storage.setItem(k, v);
+    },
+  };
+  storage.setItem(STORAGE_KEYS.RECOVERY, olderV1RecoveryRaw);
+  recoveryWriteCount = 0;
+  const spyAdapter = createStorageAdapter(spyRecoveryStorage);
+  const spyStore = createStore({ storage: spyRecoveryStorage, getToday: () => '2026-12-05' });
+  const rawEnvelope = spyAdapter.loadRecoverySnapshot();
+  assertEqual(rawEnvelope?.state?.schemaVersion, 1);
+  const migratedRecovery = spyStore.getRecoverySnapshot();
+  assertEqual(migratedRecovery?.capturedAt, '2026-11-27T10:00:00.000Z');
+  assertEqual(migratedRecovery?.state?.schemaVersion, SCHEMA_VERSION);
+  assertEqual(migratedRecovery?.state?.onboardingCompleted, true);
+  assertEqual(migratedRecovery?.state?.ledger?.length, 1);
+  assertEqual(recoveryWriteCount, 0, 'Reading older recovery snapshot must not write or modify stored recovery data');
+  assertEqual(storage.getItem(STORAGE_KEYS.RECOVERY), olderV1RecoveryRaw);
+});
+
+test('stage3 external storage migration: syncs external legacy state with backup preservation, blocks persistence failures, and locks unmigrated overwrites', async () => {
+  const today = '2026-12-05';
+  const v1WithDueRecurringCompatible = {
+    schemaVersion: 4,
+    appVersion: '0.2.0',
+    lastModifiedAt: '2026-12-01T10:00:00.000Z',
+    lastBackupAt: null,
+    onboardingCompleted: true,
+    onboardingDate: '2026-12-01',
+    lastCompletedRolloverPeriodKey: null,
+    dismissedRolloverSummaryKey: null,
+    settings: {
+      cycleStartDay: 1,
+      pendingCycleStartDay: null,
+      rolloverMode: 'carry_forward',
+      carryoverCapPaise: null,
+      monthlySavingsTargetPaise: 0,
+      includeOpeningSpendableInBudget: true,
+      protectedReservePaise: 0,
+      defaultSpendBucket: 'upi',
+      showPaiseInSummary: false,
+    },
+    allowancePlan: { expectedMonthlyPaise: 500000, expectedDay: 1, defaultBucket: 'upi' },
+    quickSpendShortcuts: [],
+    dailyCapSnapshots: { '2026-12-01': 10000, '2026-12-02': 10000, '2026-12-03': 10000, '2026-12-04': 10000 },
+    savingsGoals: [],
+    fixedExpenseRules: [],
+    fixedExpenseInstances: { '2026-12-01': [] },
+    recurringRules: [
+      {
+        id: 'rec_ext_v4',
+        title: 'Internet',
+        kind: 'expense',
+        frequency: 'monthly',
+        startDate: '2026-12-05',
+        nextDueDate: '2026-12-05',
+        anchorDay: 5,
+        amountPaise: 50000,
+        bucket: 'upi',
+        category: 'subscriptions',
+        source: null,
+        status: 'active',
+        createdAt: '2026-12-01T10:00:00.000Z',
+        updatedAt: '2026-12-01T10:00:00.000Z',
+      },
+    ],
+    splitRecords: [],
+    periods: {
+      '2026-12-01': {
+        periodKey: '2026-12-01',
+        startDate: '2026-12-01',
+        endDate: '2026-12-31',
+        cycleStartDaySnapshot: 1,
+        status: 'active',
+        rolloverApplied: false,
+        rolloverSweptPaise: 0,
+        closedAt: null,
+        summary: null,
+      },
+    },
+    ledger: [
+      {
+        id: 'open_ext_v4',
+        type: 'adjustment',
+        bucket: 'upi',
+        direction: 'credit',
+        reason: 'opening_balance',
+        amountPaise: 300000,
+        effectiveDate: '2026-12-01',
+        periodKey: '2026-12-01',
+        note: 'Opening UPI',
+        createdAt: '2026-12-01T10:00:00.000Z',
+        updatedAt: '2026-12-01T10:00:00.000Z',
+      },
+    ],
+  };
+  const externalV4Raw = JSON.stringify(v1WithDueRecurringCompatible);
+  const mockLocks = {
+    request: async (name, cb) => cb({ name, mode: 'exclusive' }),
+  };
+
+  function makeStorage(flags) {
+    const backing = createMemoryStorage();
+    return {
+      backing,
+      storage: {
+        get length() { return backing.length; },
+        clear() { backing.clear(); },
+        getItem(k) { return backing.getItem(k); },
+        key(i) { return backing.key(i); },
+        removeItem(k) { backing.removeItem(k); },
+        setItem(k, v) {
+          if (flags.failBackup && k.startsWith(STORAGE_KEYS.MIGRATION_BACKUP_PREFIX)) {
+            throw new Error('QuotaExceededError: backup write failed');
+          }
+          if (flags.failPrimary && k === STORAGE_KEYS.PRIMARY) {
+            throw new Error('QuotaExceededError: primary write failed');
+          }
+          backing.setItem(k, v);
+        },
+      },
+    };
+  }
+
+  // Case A: External legacy v4 written to storage while Tab A runs v5 -> next mutation migrates, saves backup, and commits safely
+  const flagsA = { failBackup: false, failPrimary: false };
+  const { backing: backA, storage: storA } = makeStorage(flagsA);
+  const storeA = createStore({ storage: storA, getToday: () => today, locks: mockLocks });
+  storeA.init();
+  storeA.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 10000 });
+
+  backA.setItem(STORAGE_KEYS.PRIMARY, externalV4Raw);
+  const txRes = storeA.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 20000,
+    effectiveDate: today,
+    note: 'After external v4 sync',
+  });
+  assertEqual(txRes.entry.amountPaise, 20000);
+  const backupKeysA = Array.from({ length: backA.length }, (_, i) => backA.key(i)).filter((k) =>
+    k?.startsWith(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}4_`)
+  );
+  assertEqual(backupKeysA.length, 1, 'External v4 sync must save pre-migration backup');
+  assertEqual(backA.getItem(backupKeysA[0]), externalV4Raw);
+  assertEqual(JSON.parse(backA.getItem(STORAGE_KEYS.PRIMARY)).schemaVersion, SCHEMA_VERSION);
+
+  // Case B: External legacy v4 arrives when migration backup fails -> mutation & recurring confirm block and preserve original external v4 payload
+  const flagsB = { failBackup: false, failPrimary: false };
+  const { backing: backB, storage: storB } = makeStorage(flagsB);
+  const storeB = createStore({ storage: storB, getToday: () => today, locks: mockLocks });
+  storeB.init();
+  storeB.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 10000 });
+
+  flagsB.failBackup = true;
+  backB.setItem(STORAGE_KEYS.PRIMARY, externalV4Raw);
+
+  assertThrows(() =>
+    storeB.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 15000,
+      effectiveDate: today,
+    })
+  );
+  assertEqual(backB.getItem(STORAGE_KEYS.PRIMARY), externalV4Raw, 'Blocked external migration must preserve external v4 PRIMARY untouched');
+  assertEqual(storeB.getStartupNotice()?.type, 'migration_persistence_failed');
+
+  // Even after backup becomes writable, further mutations (including recurring confirm under lock) stay locked until resolved
+  flagsB.failBackup = false;
+  await assertRejects(() => storeB.confirmRecurringOccurrence('rec_ext_v4', '2026-12-05'));
+  assertThrows(() => storeB.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 5000, effectiveDate: today }));
+  assertEqual(backB.getItem(STORAGE_KEYS.PRIMARY), externalV4Raw);
+
+  // Resolving via reloadFromStorage() once writable saves backup, completes migration, and unlocks recurring confirm
+  const reloadResB = storeB.reloadFromStorage();
+  assertEqual(reloadResB.status, 'loaded');
+  assertEqual(storeB.getStartupNotice(), null);
+  const backupKeysB = Array.from({ length: backB.length }, (_, i) => backB.key(i)).filter((k) =>
+    k?.startsWith(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}4_`)
+  );
+  assertEqual(backupKeysB.length, 1);
+  assertEqual(backB.getItem(backupKeysB[0]), externalV4Raw);
+  const confirmed = await storeB.confirmRecurringOccurrence('rec_ext_v4', '2026-12-05');
+  assertEqual(confirmed.entry.amountPaise, 50000);
+
+  // Case C: First entry via Web-Locked confirmRecurringOccurrence() when external v4 arrives & migrated primary save fails
+  const flagsC = { failBackup: false, failPrimary: false };
+  const { backing: backC, storage: storC } = makeStorage(flagsC);
+  const storeC = createStore({ storage: storC, getToday: () => today, locks: mockLocks });
+  storeC.init();
+  storeC.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 10000 });
+
+  flagsC.failPrimary = true;
+  backC.setItem(STORAGE_KEYS.PRIMARY, externalV4Raw);
+  await assertRejects(() => storeC.confirmRecurringOccurrence('rec_ext_v4', '2026-12-05'));
+  assertEqual(backC.getItem(STORAGE_KEYS.PRIMARY), externalV4Raw, 'Direct recurring confirm must preserve external v4 PRIMARY when primary migration save fails');
+  assertEqual(storeC.getStartupNotice()?.type, 'migration_persistence_failed');
+  flagsC.failPrimary = false;
+  assertThrows(() => storeC.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 5000, effectiveDate: today }));
+  assertEqual(backC.getItem(STORAGE_KEYS.PRIMARY), externalV4Raw);
+});
+
 export async function runFoundationTests() {
   const results = [];
   let passed = 0;

@@ -1,4 +1,4 @@
-import { STORAGE_KEYS } from '../domain/constants.js';
+import { MAX_ISO_DATE_LENGTH, STORAGE_KEYS } from '../domain/constants.js';
 
 /**
  * Creates a lightweight in-memory Storage implementation for non-browser tests.
@@ -26,6 +26,19 @@ export function createMemoryStorage() {
       map.set(String(key), String(value));
     },
   };
+}
+
+function isPlainRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidIsoTimestamp(value) {
+  return (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    value.length <= MAX_ISO_DATE_LENGTH &&
+    !Number.isNaN(Date.parse(value))
+  );
 }
 
 /**
@@ -81,13 +94,26 @@ export function createStorageAdapter(backend = globalThis.localStorage) {
     },
 
     /**
-     * Reads the recovery snapshot if one exists.
-     * @returns {{ capturedAt: string, state: unknown } | null}
+     * Reads the recovery snapshot if one exists and is structurally valid.
+     * Returns null safely on corrupted JSON or malformed snapshot shapes.
+     * @returns {{ capturedAt: string, state: object } | null}
      */
     loadRecoverySnapshot() {
-      const raw = backend.getItem(STORAGE_KEYS.RECOVERY);
-      if (raw === null) return null;
-      return JSON.parse(raw);
+      try {
+        const raw = backend.getItem(STORAGE_KEYS.RECOVERY);
+        if (raw === null) return null;
+        const parsed = JSON.parse(raw);
+        if (
+          !isPlainRecord(parsed) ||
+          !isValidIsoTimestamp(parsed.capturedAt) ||
+          !isPlainRecord(parsed.state)
+        ) {
+          return null;
+        }
+        return parsed;
+      } catch {
+        return null;
+      }
     },
 
     /**
