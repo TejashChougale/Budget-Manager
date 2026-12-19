@@ -161,46 +161,65 @@ export function renderOnboardingView(store) {
     el(
       'div',
       { className: 'onboarding-hero' },
-      el('span', { className: 'pill pill--accent' }, 'Offline-First Student Ledger'),
+      el('span', { className: 'pill pill--accent' }, 'Offline-First Personal Ledger'),
       el('h1', { className: 'onboarding-title' }, 'Welcome to Budget Manager'),
       el(
         'p',
         { className: 'onboarding-subtitle' },
-        'Set your monthly pocket-money allowance, starting wallet balances, and cycle day. Opening balances stay separate from regular income.'
+        'Set your monthly budget baseline, starting wallet balances, and cycle day. Opening balances stay cleanly separated from period income.'
       )
     ),
     errorBox,
     el(
       'div',
-      { className: 'form-grid' },
+      { className: 'onboarding-section' },
+      el('h2', { className: 'onboarding-section__title' }, '1. Monthly Allowance & Cycle'),
       el(
         'div',
-        { className: 'field' },
-        el('label', { for: 'ob-allowance' }, 'Monthly Allowance (₹)'),
-        allowanceInput,
-        el('span', { className: 'field-hint' }, 'Your expected pocket money per cycle.')
-      ),
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { for: 'ob-cycle-day' }, 'Starting Period Cycle Day'),
-        cycleSelect,
-        periodPreviewEl
-      ),
-      el('div', { className: 'field' }, el('label', { for: 'ob-cash' }, 'Opening Cash Balance (₹)'), cashInput),
-      el('div', { className: 'field' }, el('label', { for: 'ob-upi' }, 'Opening UPI Balance (₹)'), upiInput),
-      el('div', { className: 'field' }, el('label', { for: 'ob-savings' }, 'Opening Savings Balance (₹, optional)'), savingsInput),
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { for: 'ob-savings-target' }, 'Monthly Savings Target (₹, optional)'),
-        savingsTargetInput,
-        el('span', { className: 'field-hint' }, 'Reserved from Safe-to-Spend until transferred to Savings.')
+        { className: 'form-grid' },
+        el(
+          'div',
+          { className: 'field' },
+          el('label', { for: 'ob-allowance' }, 'Monthly Allowance (₹)'),
+          allowanceInput,
+          el('span', { className: 'field-hint' }, 'Your expected pocket money or income per cycle.')
+        ),
+        el(
+          'div',
+          { className: 'field' },
+          el('label', { for: 'ob-cycle-day' }, 'Starting Period Cycle Day'),
+          cycleSelect,
+          periodPreviewEl
+        )
       )
     ),
-    el('div', { className: 'field' }, el('label', { for: 'ob-reserve-mode' }, 'Opening Cash & UPI Budget Rule'), reserveSelect),
-    customReserveWrap,
-    el('div', { className: 'field' }, el('label', { for: 'ob-rollover-mode' }, 'Month-End Rollover Rule'), rolloverSelect),
+    el(
+      'div',
+      { className: 'onboarding-section' },
+      el('h2', { className: 'onboarding-section__title' }, '2. Starting Wallet Balances'),
+      el(
+        'div',
+        { className: 'form-grid' },
+        el('div', { className: 'field' }, el('label', { for: 'ob-cash' }, 'Opening Cash Balance (₹)'), cashInput),
+        el('div', { className: 'field' }, el('label', { for: 'ob-upi' }, 'Opening UPI Balance (₹)'), upiInput),
+        el('div', { className: 'field' }, el('label', { for: 'ob-savings' }, 'Opening Savings Balance (₹, optional)'), savingsInput),
+        el(
+          'div',
+          { className: 'field' },
+          el('label', { for: 'ob-savings-target' }, 'Monthly Savings Target (₹, optional)'),
+          savingsTargetInput,
+          el('span', { className: 'field-hint' }, 'Reserved from Safe-to-Spend until transferred to Savings.')
+        )
+      )
+    ),
+    el(
+      'div',
+      { className: 'onboarding-section' },
+      el('h2', { className: 'onboarding-section__title' }, '3. Reserve & Rollover Rules'),
+      el('div', { className: 'field' }, el('label', { for: 'ob-reserve-mode' }, 'Opening Cash & UPI Budget Rule'), reserveSelect),
+      customReserveWrap,
+      el('div', { className: 'field' }, el('label', { for: 'ob-rollover-mode' }, 'Month-End Rollover Rule'), rolloverSelect)
+    ),
     el(
       'div',
       { className: 'form-actions' },
@@ -208,5 +227,5 @@ export function renderOnboardingView(store) {
     )
   );
 
-  return el('section', { className: 'onboarding-wrap' }, form);
+  return el('section', { className: 'onboarding-wrap bm-page-enter' }, form);
 }

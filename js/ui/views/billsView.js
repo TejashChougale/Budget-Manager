@@ -1,7 +1,8 @@
 import { EXPENSE_CATEGORIES, MAX_CYCLE_START_DAY, MIN_CYCLE_START_DAY } from '../../domain/constants.js';
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
 import { selectSplitSummary } from '../../domain/splits.js';
-import { selectFixedBillsViewModel } from '../../state/selectors.js';
+import { selectDashboardViewModel, selectFixedBillsViewModel } from '../../state/selectors.js';
+import { applyRouteEntrance } from '../animate.js';
 import { el, showToast } from '../dom.js';
 import {
   BUCKET_LABELS,
@@ -22,22 +23,129 @@ const FIXED_CATEGORY_OPTIONS = [
 ];
 
 /**
- * Renders the Fixed Monthly Bills & Split/Lent Friends view.
+ * Renders Budget Overview, Fixed Monthly Bills & Split/Lent Friends view.
  * @param {object} store
+ * @param {{ onNavigate?: (route: string) => void, animateEntrance?: boolean }} [options]
  */
-export function renderBillsView(store) {
-  const state = store.getState();
+export function renderBillsView(store, { onNavigate, animateEntrance = false } = {}) {
   const today = store.getToday();
-  const billsVm = selectFixedBillsViewModel(state);
-  const splitsVm = selectSplitSummary(state);
 
   let payingInstanceId = null;
   let settlingSplitId = null;
   let showAddRuleForm = false;
 
-  const root = el('div', { className: 'bills-stack' });
+  const root = el('div', { className: `bills-stack${animateEntrance ? ' bm-page-enter' : ''}` });
+  const budgetContainer = el('section', { className: 'glass-card budget-overview-card' });
   const billsContainer = el('section', { className: 'glass-card settings-card' });
   const splitsContainer = el('section', { className: 'glass-card settings-card' });
+
+  function renderBudgetOverviewCard() {
+    budgetContainer.textContent = '';
+    const latestState = store.getState();
+    const dVm = selectDashboardViewModel(latestState, today);
+    const showPaise = latestState.settings.showPaiseInSummary;
+    const fmt = (p) => formatPaiseINR(p, { showPaise });
+
+    const baseline = dVm.allowanceBaselinePaise;
+    const spent = dVm.totalSpentThisMonthPaise;
+    const committed = spent + dVm.fixedBills.unpaidTotalPaise;
+    const utilPct = baseline > 0 ? Math.min(100, Math.round((spent * 100) / baseline)) : spent > 0 ? 100 : 0;
+    const isOverBudget = dVm.remainingAllowancePaise < 0 || dVm.safeToSpend.deficitPaise > 0;
+    const barClass =
+      isOverBudget
+        ? 'budget-bar__fill budget-bar__fill--danger'
+        : utilPct >= 85
+          ? 'budget-bar__fill budget-bar__fill--warning'
+          : 'budget-bar__fill';
+
+    const rolloverText =
+      latestState.settings.rolloverMode === 'sweep_to_savings'
+        ? 'Auto-sweep leftover to Savings'
+        : latestState.settings.rolloverMode === 'cap_carryover'
+          ? `Carryover capped at ${fmt(latestState.settings.carryoverCapPaise ?? 0)}`
+          : 'Carry forward';
+
+    budgetContainer.append(
+      ...[
+        el(
+          'div',
+          { className: 'card-head card-head--compact' },
+          el(
+            'div',
+            { className: 'card-title-wrap' },
+            createIcon('target', 17),
+            el('h2', { className: 'card-title' }, 'Budget & Reserve Overview')
+          ),
+          onNavigate
+            ? el(
+                'button',
+                { type: 'button', className: 'link-btn', onClick: () => onNavigate('settings') },
+                'Edit Budget Rules'
+              )
+            : null
+        ),
+        isOverBudget
+          ? el(
+              'div',
+              { className: 'confirm-box confirm-box--danger', role: 'status' },
+              el(
+                'p',
+                {},
+                dVm.safeToSpend.deficitPaise > 0
+                  ? `Budget reserve shortfall of ${fmt(dVm.safeToSpend.deficitPaise)}. Review unpaid bills, savings target, or protected reserve.`
+                  : `Period spending exceeds allowance baseline by ${fmt(Math.abs(dVm.remainingAllowancePaise))}.`
+              )
+            )
+          : null,
+        el(
+          'div',
+          { className: 'budget-bar' },
+          el(
+            'div',
+            { className: 'category-bar__meta tabular' },
+            el('span', { className: 'category-bar__name' }, `Allowance Used (${utilPct}%)`),
+            el('span', { className: 'category-bar__val' }, `${fmt(spent)} / ${fmt(baseline)}`)
+          ),
+          el(
+            'div',
+            {
+              className: 'budget-bar__track',
+              role: 'progressbar',
+              'aria-valuenow': String(utilPct),
+              'aria-valuemin': '0',
+              'aria-valuemax': '100',
+            },
+            el('div', { className: barClass, style: `width: ${utilPct}%` })
+          )
+        ),
+        el(
+          'div',
+          { className: 'summary-metrics' },
+          el(
+            'div',
+            { className: 'metric-box' },
+            el('span', { className: 'metric-box__label' }, 'Remaining Allowance'),
+            el('strong', { className: `metric-box__val tabular ${dVm.remainingAllowancePaise < 0 ? 'text-danger' : ''}` }, fmt(dVm.remainingAllowancePaise)),
+            el('span', { className: 'metric-box__sub' }, dVm.activePeriod ? `Ends ${formatCivilDateHuman(dVm.activePeriod.endDate)}` : 'Current cycle')
+          ),
+          el(
+            'div',
+            { className: 'metric-box' },
+            el('span', { className: 'metric-box__label' }, 'Bills Reserved'),
+            el('strong', { className: 'metric-box__val tabular' }, fmt(dVm.fixedBills.unpaidTotalPaise)),
+            el('span', { className: 'metric-box__sub' }, `${dVm.fixedBills.unpaidCount} unpaid · Committed ${fmt(committed)}`)
+          ),
+          el(
+            'div',
+            { className: 'metric-box' },
+            el('span', { className: 'metric-box__label' }, 'Reserve & Target'),
+            el('strong', { className: 'metric-box__val tabular' }, fmt(dVm.protectedReservePaise + dVm.savingsTargetPaise)),
+            el('span', { className: 'metric-box__sub' }, rolloverText)
+          )
+        ),
+      ].filter(Boolean)
+    );
+  }
 
   function renderBillsCard() {
     billsContainer.textContent = '';
@@ -154,6 +262,7 @@ export function renderBillsView(store) {
         el(
           'div',
           { className: 'empty-state' },
+          el('div', { className: 'empty-state__icon' }, createIcon('bills', 20)),
           el('p', {}, 'No fixed monthly bills yet. Add mobile recharge, bus/metro pass, mess fees, or subscriptions.')
         )
       );
@@ -177,9 +286,7 @@ export function renderBillsView(store) {
           ? 'pill pill--accent'
           : derived.status === 'partial'
             ? 'pill pill--warning'
-            : derived.status === 'skipped'
-              ? 'pill pill--neutral'
-              : 'pill pill--neutral';
+            : 'pill pill--neutral';
 
       const actions = el('div', { className: 'tx-actions' });
       if (derived.status === 'pending' || derived.status === 'partial' || derived.status === 'skipped') {
@@ -242,7 +349,7 @@ export function renderBillsView(store) {
         el(
           'div',
           { className: 'tx-row' },
-          el('span', { className: 'tx-icon tx-icon--neutral' }, createIcon('bills', 16)),
+          el('span', { className: `tx-icon ${derived.status === 'paid' ? 'tx-icon--positive' : 'tx-icon--neutral'}` }, createIcon('bills', 16)),
           el(
             'div',
             { className: 'tx-row__main' },
@@ -373,6 +480,7 @@ export function renderBillsView(store) {
         el(
           'div',
           { className: 'empty-state' },
+          el('div', { className: 'empty-state__icon' }, createIcon('split', 20)),
           el(
             'p',
             {},
@@ -398,7 +506,7 @@ export function renderBillsView(store) {
         el(
           'div',
           { className: 'tx-row' },
-          el('span', { className: 'tx-icon tx-icon--neutral' }, createIcon('split', 16)),
+          el('span', { className: `tx-icon ${isSettled ? 'tx-icon--positive' : 'tx-icon--neutral'}` }, createIcon('split', 16)),
           el(
             'div',
             { className: 'tx-row__main' },
@@ -526,8 +634,10 @@ export function renderBillsView(store) {
     splitsContainer.appendChild(listEl);
   }
 
+  renderBudgetOverviewCard();
   renderBillsCard();
   renderSplitsCard();
-  root.append(billsContainer, splitsContainer);
+  root.append(budgetContainer, billsContainer, splitsContainer);
+  applyRouteEntrance(root, { animateEntrance });
   return root;
 }

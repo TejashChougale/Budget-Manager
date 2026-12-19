@@ -1,9 +1,12 @@
 import { STORAGE_KEYS } from './domain/constants.js';
+import { getActivePeriod } from './domain/periods.js';
 import { createDefaultHistoryFilters } from './state/selectors.js';
 import { createStore } from './state/store.js';
 import { el, showToast } from './ui/dom.js';
+import { formatCivilDateHuman } from './ui/formatters.js';
 import { createIcon } from './ui/icons.js';
 import { openEntryModal } from './ui/modals/entryModal.js';
+import { renderAnalyticsView } from './ui/views/analyticsView.js';
 import { renderBillsView } from './ui/views/billsView.js';
 import { renderDashboardView } from './ui/views/dashboardView.js';
 import { renderHistoryView } from './ui/views/historyView.js';
@@ -256,11 +259,30 @@ export function mountApp({
   const ownsThemeController = !providedThemeController;
   const themeController = providedThemeController ?? createThemeController();
 
+  const SIDEBAR_COLLAPSED_KEY = 'budget_manager_sidebar_collapsed_v1';
+  const ROUTE_TITLES = {
+    dashboard: 'Dashboard',
+    analytics: 'Analytics & Insights',
+    bills: 'Bills & Splits',
+    history: 'Transactions',
+    settings: 'Settings',
+  };
+
   let activeRoute = 'dashboard';
   let deferredInstallPrompt = null;
   let summaryPeriodKey = null;
   let selectedQuickBucket = null;
   let activeViewCleanup = null;
+  let shouldAnimateRoute = true;
+  let newlyAddedEntryId = null;
+  let isDrawerOpen = false;
+  let isSidebarCollapsed = false;
+  try {
+    isSidebarCollapsed = window.localStorage?.getItem(SIDEBAR_COLLAPSED_KEY) === '1';
+  } catch {
+    isSidebarCollapsed = false;
+  }
+  let prevLedgerIds = new Set((store.getState().ledger ?? []).map((e) => e.id));
   let prevDefaultSpendBucket = store.getState().settings.defaultSpendBucket;
   let prevOnboardingCompleted = store.getState().onboardingCompleted;
   const historyFilters = createDefaultHistoryFilters();
@@ -274,9 +296,113 @@ export function mountApp({
   };
   let swUpdater = null;
 
+  const appShellEl = document.getElementById('app');
   const mainEl = document.getElementById('app-main');
   const topNavEl = document.getElementById('top-nav');
+  const sideNavEl = document.getElementById('side-nav');
   const bottomNavEl = document.getElementById('bottom-nav');
+  const sidebarToggleBtn = document.getElementById('sidebar-toggle-btn');
+  const sidebarNewTxBtn = document.getElementById('sidebar-new-tx-btn');
+  const sidebarFooterEl = document.getElementById('sidebar-footer');
+  const sidebarBackdropEl = document.getElementById('sidebar-backdrop');
+  const headerTitleEl = document.getElementById('header-page-title');
+  const headerPeriodEl = document.getElementById('header-period-chip');
+  const headerQuickAddBtn = document.getElementById('header-quick-add-btn');
+
+  function isTabletViewport() {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(min-width: 768px) and (max-width: 1023px)').matches
+    );
+  }
+
+  function syncSidebarState() {
+    if (appShellEl) {
+      appShellEl.classList.toggle('app-shell--sidebar-collapsed', isSidebarCollapsed);
+      appShellEl.classList.toggle('app-shell--drawer-open', isDrawerOpen);
+    }
+    if (sidebarBackdropEl) {
+      sidebarBackdropEl.setAttribute('aria-hidden', isDrawerOpen ? 'false' : 'true');
+    }
+    if (sidebarToggleBtn) {
+      const expanded = isTabletViewport() ? isDrawerOpen : !isSidebarCollapsed;
+      sidebarToggleBtn.setAttribute('aria-expanded', String(expanded));
+      sidebarToggleBtn.setAttribute(
+        'aria-label',
+        expanded ? 'Collapse navigation sidebar' : 'Expand navigation sidebar'
+      );
+      sidebarToggleBtn.title = expanded ? 'Collapse navigation' : 'Expand navigation';
+      sidebarToggleBtn.textContent = '';
+      sidebarToggleBtn.appendChild(createIcon(expanded ? 'chevronLeft' : 'chevronRight', 16));
+    }
+  }
+
+  function onSidebarToggleClick() {
+    if (isTabletViewport()) {
+      isDrawerOpen = !isDrawerOpen;
+    } else {
+      isSidebarCollapsed = !isSidebarCollapsed;
+      try {
+        window.localStorage?.setItem(SIDEBAR_COLLAPSED_KEY, isSidebarCollapsed ? '1' : '0');
+      } catch {
+        // Ignore storage write restriction for layout preference
+      }
+    }
+    syncSidebarState();
+  }
+
+  function onSidebarBackdropClick() {
+    if (!isDrawerOpen) return;
+    isDrawerOpen = false;
+    syncSidebarState();
+  }
+
+  function onSidebarNewTxClick() {
+    isDrawerOpen = false;
+    syncSidebarState();
+    handleOpenEntryModal({ mode: 'expense', sourceButton: sidebarNewTxBtn });
+  }
+
+  function onHeaderQuickAddClick() {
+    handleOpenEntryModal({ mode: 'expense', sourceButton: headerQuickAddBtn });
+  }
+
+  function onShellKeyDown(event) {
+    if (event.key === 'Escape' && isDrawerOpen) {
+      isDrawerOpen = false;
+      syncSidebarState();
+      sidebarToggleBtn?.focus();
+    }
+  }
+
+  function onShellResize() {
+    if (!isTabletViewport() && isDrawerOpen) {
+      isDrawerOpen = false;
+    }
+    syncSidebarState();
+  }
+
+  if (sidebarNewTxBtn) {
+    sidebarNewTxBtn.textContent = '';
+    sidebarNewTxBtn.append(
+      createIcon('plus', 16),
+      el('span', { className: 'sidebar-cta__label' }, 'New Entry')
+    );
+    sidebarNewTxBtn.addEventListener('click', onSidebarNewTxClick);
+  }
+  if (headerQuickAddBtn) {
+    headerQuickAddBtn.textContent = '';
+    headerQuickAddBtn.append(createIcon('plus', 15), el('span', {}, 'New Entry'));
+    headerQuickAddBtn.addEventListener('click', onHeaderQuickAddClick);
+  }
+  sidebarToggleBtn?.addEventListener('click', onSidebarToggleClick);
+  sidebarBackdropEl?.addEventListener('click', onSidebarBackdropClick);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', onShellKeyDown);
+    window.addEventListener('resize', onShellResize);
+  }
+  syncSidebarState();
 
   function ensureHeaderActionsMount() {
     let mountEl = document.getElementById('theme-toggle-mount');
@@ -336,9 +462,14 @@ export function mountApp({
   }
 
   function navigate(route) {
+    if (activeRoute !== route) {
+      shouldAnimateRoute = true;
+    }
     activeRoute = route;
+    isDrawerOpen = false;
     settingsUiState.restoreError = null;
     settingsUiState.resetError = null;
+    syncSidebarState();
     render();
   }
 
@@ -358,23 +489,64 @@ export function mountApp({
     render();
   }
 
-  function renderNav(isOnboarded) {
+  function renderNav(state) {
+    const isOnboarded = Boolean(state.onboardingCompleted);
     if (topNavEl) topNavEl.textContent = '';
+    if (sideNavEl) sideNavEl.textContent = '';
     if (bottomNavEl) bottomNavEl.textContent = '';
+    if (sidebarFooterEl) sidebarFooterEl.textContent = '';
+
+    if (appShellEl) {
+      appShellEl.classList.toggle('app-shell--no-onboarding', !isOnboarded);
+      if (!isOnboarded) {
+        isDrawerOpen = false;
+        appShellEl.classList.remove('app-shell--drawer-open');
+      }
+    }
+
     if (!isOnboarded) {
       if (bottomNavEl) bottomNavEl.hidden = true;
+      if (sidebarNewTxBtn) sidebarNewTxBtn.hidden = true;
+      if (headerQuickAddBtn) headerQuickAddBtn.hidden = true;
+      if (headerPeriodEl) headerPeriodEl.hidden = true;
+      if (headerTitleEl) headerTitleEl.textContent = 'Welcome Setup';
       return;
     }
+
     if (bottomNavEl) bottomNavEl.hidden = false;
+    if (sidebarNewTxBtn) sidebarNewTxBtn.hidden = false;
+    if (headerQuickAddBtn) headerQuickAddBtn.hidden = false;
+
+    if (headerTitleEl) {
+      headerTitleEl.textContent = ROUTE_TITLES[activeRoute] ?? 'Dashboard';
+    }
+
+    const activePeriod = getActivePeriod(state);
+    if (activePeriod) {
+      const periodText = `${formatCivilDateHuman(activePeriod.startDate)} – ${formatCivilDateHuman(activePeriod.endDate)}`;
+      if (headerPeriodEl) {
+        headerPeriodEl.hidden = false;
+        headerPeriodEl.textContent = periodText;
+      }
+      if (sidebarFooterEl) {
+        sidebarFooterEl.append(
+          el('span', { className: 'sidebar-footer__label' }, 'Active Cycle'),
+          el('span', { className: 'sidebar-footer__period' }, periodText)
+        );
+      }
+    } else if (headerPeriodEl) {
+      headerPeriodEl.hidden = true;
+    }
 
     const items = [
-      ['dashboard', 'Dashboard', 'dashboard'],
-      ['bills', 'Bills & Splits', 'bills'],
-      ['history', 'History', 'history'],
-      ['settings', 'Settings', 'settings'],
+      ['dashboard', 'Dashboard', 'dashboard', 'Home'],
+      ['analytics', 'Analytics', 'analytics', 'Analytics'],
+      ['bills', 'Bills & Splits', 'bills', 'Bills'],
+      ['history', 'History', 'history', 'History'],
+      ['settings', 'Settings', 'settings', 'Settings'],
     ];
 
-    for (const [route, label, icon] of items) {
+    for (const [route, label, icon, mobileLabel] of items) {
       const active = activeRoute === route;
       if (topNavEl) {
         topNavEl.appendChild(
@@ -391,6 +563,22 @@ export function mountApp({
           )
         );
       }
+      if (sideNavEl) {
+        sideNavEl.appendChild(
+          el(
+            'button',
+            {
+              type: 'button',
+              className: `side-nav__item ${active ? 'side-nav__item--active' : ''}`,
+              'aria-current': active ? 'page' : undefined,
+              title: label,
+              onClick: () => navigate(route),
+            },
+            createIcon(icon, 18),
+            el('span', { className: 'side-nav__label' }, label)
+          )
+        );
+      }
       if (bottomNavEl) {
         bottomNavEl.appendChild(
           el(
@@ -399,10 +587,11 @@ export function mountApp({
               type: 'button',
               className: `bottom-nav__item ${active ? 'bottom-nav__item--active' : ''}`,
               'aria-current': active ? 'page' : undefined,
+              'aria-label': label,
               onClick: () => navigate(route),
             },
             createIcon(icon, 20),
-            el('span', {}, label)
+            el('span', {}, mobileLabel)
           )
         );
       }
@@ -510,9 +699,14 @@ export function mountApp({
     prevOnboardingCompleted = state.onboardingCompleted;
     prevDefaultSpendBucket = state.settings.defaultSpendBucket;
 
+    const animateEntrance = shouldAnimateRoute;
+    const highlightEntryId = newlyAddedEntryId;
+    shouldAnimateRoute = false;
+    newlyAddedEntryId = null;
+
     activeViewCleanup?.();
     activeViewCleanup = null;
-    renderNav(state.onboardingCompleted);
+    renderNav(state);
     mainEl.textContent = '';
 
     const updateBanner = renderUpdateBanner();
@@ -529,8 +723,23 @@ export function mountApp({
       return;
     }
 
+    if (activeRoute === 'analytics') {
+      mainEl.appendChild(
+        renderAnalyticsView(store, {
+          summaryPeriodKey,
+          onSelectSummaryPeriod: (key) => {
+            summaryPeriodKey = key || null;
+            render();
+          },
+          onNavigate: navigate,
+          animateEntrance,
+        })
+      );
+      return;
+    }
+
     if (activeRoute === 'bills') {
-      mainEl.appendChild(renderBillsView(store));
+      mainEl.appendChild(renderBillsView(store, { onNavigate: navigate, animateEntrance }));
       return;
     }
 
@@ -539,6 +748,8 @@ export function mountApp({
         renderHistoryView(store, {
           onOpenEntryModal: handleOpenEntryModal,
           filterState: historyFilters,
+          animateEntrance,
+          newlyAddedEntryId: highlightEntryId,
         })
       );
       return;
@@ -559,6 +770,7 @@ export function mountApp({
               render();
             }
           },
+          animateEntrance,
         })
       );
       return;
@@ -583,6 +795,8 @@ export function mountApp({
             render();
           }
         },
+        animateEntrance,
+        newlyAddedEntryId: highlightEntryId,
       })
     );
   }
@@ -597,19 +811,30 @@ export function mountApp({
     window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
   }
 
-  const unsubStore = store.subscribe((_nextState, meta) => {
+  const unsubStore = store.subscribe((nextState, meta) => {
+    const nextLedgerIds = new Set((nextState.ledger ?? []).map((e) => e.id));
     if (meta?.reason === 'backup_restore' || meta?.reason === 'reset' || meta?.reason === 'reload') {
       Object.assign(historyFilters, createDefaultHistoryFilters());
       selectedQuickBucket = null;
       summaryPeriodKey = null;
+      newlyAddedEntryId = null;
+      shouldAnimateRoute = true;
       recurringUiState.errorMessage = null;
       settingsUiState.restoreError = null;
       settingsUiState.resetError = null;
     } else {
+      if (!prevOnboardingCompleted && nextState.onboardingCompleted) {
+        shouldAnimateRoute = true;
+        newlyAddedEntryId = null;
+      } else {
+        const added = (nextState.ledger ?? []).filter((e) => !prevLedgerIds.has(e.id));
+        newlyAddedEntryId = added.length === 1 || added.length === 2 ? added[added.length - 1].id : null;
+      }
       recurringUiState.errorMessage = null;
       settingsUiState.restoreError = null;
       settingsUiState.resetError = null;
     }
+    prevLedgerIds = nextLedgerIds;
     render();
   });
   function syncUpdateBannerOnly() {
@@ -649,8 +874,14 @@ export function mountApp({
     activeViewCleanup = null;
     unsubTheme?.();
     unsubStore?.();
+    sidebarToggleBtn?.removeEventListener('click', onSidebarToggleClick);
+    sidebarBackdropEl?.removeEventListener('click', onSidebarBackdropClick);
+    sidebarNewTxBtn?.removeEventListener('click', onSidebarNewTxClick);
+    headerQuickAddBtn?.removeEventListener('click', onHeaderQuickAddClick);
     if (typeof window !== 'undefined') {
       window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+      window.removeEventListener('keydown', onShellKeyDown);
+      window.removeEventListener('resize', onShellResize);
     }
     if (ownsThemeController) {
       themeController.destroy();

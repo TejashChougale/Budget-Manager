@@ -1,4 +1,4 @@
-const CACHE_NAME = 'budget-manager-shell-v11';
+const CACHE_NAME = 'budget-manager-shell-v12';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -28,6 +28,8 @@ const APP_SHELL_ASSETS = [
   './js/storage/pdfReport.js',
   './js/state/store.js',
   './js/state/selectors.js',
+  './js/ui/animate.js',
+  './js/ui/charts.js',
   './js/ui/dom.js',
   './js/ui/formatters.js',
   './js/ui/icons.js',
@@ -35,6 +37,7 @@ const APP_SHELL_ASSETS = [
   './js/ui/modals/entryModal.js',
   './js/ui/views/onboardingView.js',
   './js/ui/views/dashboardView.js',
+  './js/ui/views/analyticsView.js',
   './js/ui/views/billsView.js',
   './js/ui/views/historyView.js',
   './js/ui/views/settingsView.js',

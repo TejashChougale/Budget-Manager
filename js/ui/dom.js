@@ -47,6 +47,9 @@ export function showToast(message, tone = 'info') {
   if (!region) return;
   const toast = el('div', { className: `toast toast--${tone}`, role: 'status' }, message);
   region.appendChild(toast);
+  window.setTimeout(() => {
+    toast.classList.add('toast--leaving');
+  }, 3940);
   window.setTimeout(() => toast.remove(), 4200);
 }
 

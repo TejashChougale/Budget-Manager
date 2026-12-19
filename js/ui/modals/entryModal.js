@@ -6,6 +6,7 @@ import { formatPaiseINR, parseINRToPaise, toSafePaiseNumber } from '../../domain
 import { advancePeriodsWithRollover, getActivePeriod } from '../../domain/periods.js';
 import { deriveSplitRecordState } from '../../domain/splits.js';
 import { buildDuplicateEntryDraft, isEntryDuplicable } from '../../domain/validation.js';
+import { playNonBlockingModalExit } from '../animate.js';
 import { el, showToast } from '../dom.js';
 import {
   BUCKET_LABELS,
@@ -20,6 +21,14 @@ const ADJUSTMENT_REASON_LABELS = Object.freeze({
   reconciliation: 'Reconciliation',
   correction: 'Correction',
 });
+
+const CREATE_MODES = new Set(['expense', 'income', 'transfer']);
+
+function resolveInitialCreateMode(mode, entryType) {
+  if (CREATE_MODES.has(mode)) return mode;
+  if (mode === 'create' && CREATE_MODES.has(entryType)) return entryType;
+  return 'expense';
+}
 
 let activeModalCleanup = null;
 
@@ -93,9 +102,24 @@ function findFallbackMainTarget(originContext) {
  * Enforces all store & domain validations cleanly.
  *
  * @param {object} store
- * @param {{ mode?: 'income' | 'expense' | 'transfer', editingEntry?: object | null, duplicatingEntry?: object | null }} opts
+ * @param {{
+ *   mode?: 'income' | 'expense' | 'transfer' | 'create',
+ *   entryType?: 'income' | 'expense' | 'transfer' | null,
+ *   editingEntry?: object | null,
+ *   duplicatingEntry?: object | null,
+ *   sourceButton?: HTMLElement | null
+ * }} opts
  */
-export function openEntryModal(store, { mode = 'expense', editingEntry = null, duplicatingEntry = null } = {}) {
+export function openEntryModal(
+  store,
+  {
+    mode = 'expense',
+    entryType = null,
+    editingEntry = null,
+    duplicatingEntry = null,
+    sourceButton = null,
+  } = {}
+) {
   const modalRoot = document.getElementById('modal-root');
   if (!modalRoot) return;
 
@@ -116,12 +140,18 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null, d
       ? document.activeElement
       : null;
 
-  const originRowEl = rawActiveEl?.closest?.('.tx-row--history');
+  const explicitSourceEl =
+    sourceButton && sourceButton.isConnected && !sourceButton.closest('[hidden]')
+      ? sourceButton
+      : null;
+  const triggerElement = explicitSourceEl ?? rawActiveEl;
+
+  const originRowEl = triggerElement?.closest?.('.tx-row--history');
   const originContext = {
-    element: rawActiveEl,
+    element: triggerElement,
     entryId: editingEntry?.id ?? duplicatingEntry?.id ?? originRowEl?.dataset?.entryId ?? null,
     historyAction:
-      rawActiveEl?.dataset?.historyAction ??
+      triggerElement?.dataset?.historyAction ??
       (editingEntry ? 'edit' : duplicatingEntry ? 'duplicate' : null),
   };
 
@@ -260,7 +290,7 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null, d
             prefillEntry.type === 'adjustment'
           ? prefillEntry.type
           : 'expense'
-    : mode;
+    : resolveInitialCreateMode(mode, entryType);
 
   let pendingNegativeConfirm = false;
 
@@ -670,6 +700,10 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null, d
       activeBeforeClear === document.documentElement;
 
     document.removeEventListener('keydown', onKeyDown);
+    const shouldAnimateExit = Boolean(dialog.isConnected);
+    if (shouldAnimateExit) {
+      playNonBlockingModalExit(dialog);
+    }
     modalRoot.textContent = '';
 
     if (restoreFocus && (focusWasInsideModal || focusDroppedToRoot)) {
@@ -835,22 +869,26 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null, d
       };
     }
 
-    const fromBucket = transferFromSelect.value;
-    const toBucket = transferToSelect.value;
-    const transferKind = resolveTransferKind(fromBucket, toBucket);
-    if (!transferKind) {
-      throw new Error('Source and destination wallets must be different.');
+    if (activeMode === 'transfer') {
+      const fromBucket = transferFromSelect.value;
+      const toBucket = transferToSelect.value;
+      const transferKind = resolveTransferKind(fromBucket, toBucket);
+      if (!transferKind) {
+        throw new Error('Source and destination wallets must be different.');
+      }
+      return {
+        type: 'transfer',
+        transferKind,
+        fromBucket,
+        toBucket,
+        amountPaise,
+        effectiveDate,
+        ...periodField,
+        note,
+      };
     }
-    return {
-      type: 'transfer',
-      transferKind,
-      fromBucket,
-      toBucket,
-      amountPaise,
-      effectiveDate,
-      ...periodField,
-      note,
-    };
+
+    throw new Error('Unsupported transaction mode.');
   }
 
   function getEffectiveBalancesForPreview(candidateEntry) {
@@ -1010,6 +1048,12 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null, d
             ? 'Edit Balance Adjustment'
             : 'Edit Transaction';
 
+  const modalEyebrow = isDuplicate
+    ? 'Duplicate Entry'
+    : isEdit
+      ? 'Edit Entry'
+      : 'Add Entry';
+
   const modalCardEl = el(
     'div',
     {
@@ -1021,7 +1065,12 @@ export function openEntryModal(store, { mode = 'expense', editingEntry = null, d
     el(
       'div',
       { className: 'modal-header' },
-      el('h2', { id: 'entry-modal-title', className: 'card-title' }, modalTitleText),
+      el(
+        'div',
+        { className: 'modal-header__meta' },
+        el('span', { className: 'eyebrow' }, modalEyebrow),
+        el('h2', { id: 'entry-modal-title', className: 'card-title' }, modalTitleText)
+      ),
       el(
         'button',
         { type: 'button', className: 'icon-btn', 'aria-label': 'Close modal', onClick: () => closeModal({ restoreFocus: true }) },

@@ -1,8 +1,11 @@
 import { buildMonthlyReportData } from '../../domain/analytics.js';
 import { MAX_GOAL_NAME_LENGTH, QUICK_EXPENSE_SHORTCUTS } from '../../domain/constants.js';
+import { diffDays } from '../../domain/dates.js';
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
 import { selectDashboardViewModel } from '../../state/selectors.js';
 import { generateMonthlyReportPdf } from '../../storage/pdfReport.js';
+import { animateCountUpPaise, applyRouteEntrance } from '../animate.js';
+import { createIncomeExpenseBarChart, createSpendingRing } from '../charts.js';
 import { downloadBlob, el, showToast } from '../dom.js';
 import {
   BUCKET_LABELS,
@@ -22,12 +25,31 @@ const PACE_TEXT = Object.freeze({
   red: 'Over limit · Slow down today',
 });
 
+function getTimeGreeting() {
+  try {
+    const h = new Date().getHours();
+    if (h < 12) return 'Good morning';
+    if (h < 17) return 'Good afternoon';
+    return 'Good evening';
+  } catch {
+    return 'Welcome back';
+  }
+}
+
 /**
- * Renders the student-focused Dashboard view strictly from ledger-derived selectors.
+ * Renders the Dashboard view strictly from ledger-derived selectors.
  * @param {object} store
  * @param {{
  *   onOpenEntryModal: (opts: object) => void,
- *   onNavigate: (route: string) => void
+ *   onNavigate: (route: string) => void,
+ *   summaryPeriodKey?: string | null,
+ *   onSelectSummaryPeriod?: (key: string) => void,
+ *   selectedQuickBucket?: string | null,
+ *   onSelectQuickBucket?: (bucket: string) => void,
+ *   recurringUiState?: { busyKeys: Map<string, string>, errorMessage: string | null } | null,
+ *   onRecurringUiChange?: () => void,
+ *   animateEntrance?: boolean,
+ *   newlyAddedEntryId?: string | null
  * }} actions
  */
 export function renderDashboardView(
@@ -41,6 +63,8 @@ export function renderDashboardView(
     onSelectQuickBucket,
     recurringUiState = null,
     onRecurringUiChange = null,
+    animateEntrance = false,
+    newlyAddedEntryId = null,
   } = {}
 ) {
   const state = store.getState();
@@ -50,9 +74,11 @@ export function renderDashboardView(
   const fmt = (p) => formatPaiseINR(p, { showPaise });
   const fmtExact = (p) => formatPaiseINR(p, { showPaise: true });
 
-  const container = el('div', { className: 'dashboard-grid' });
+  const container = el('div', {
+    className: `dashboard-grid${animateEntrance ? ' bm-page-enter' : ''}`,
+  });
 
-  // Previous-Period Rollover Summary banner (shown after an automatic rollover)
+  // Previous-Period Rollover Summary banner
   if (vm.previousPeriodSummary) {
     const sum = vm.previousPeriodSummary;
     const rolloverNote =
@@ -60,57 +86,115 @@ export function renderDashboardView(
         ? `Moved ${fmtExact(sum.sweptToSavingsPaise)} leftover to Savings.`
         : `Carried ${fmtExact(sum.carriedForwardPaise)} leftover forward.`;
 
-    const summaryBanner = el(
-      'div',
-      { className: 'glass-card notice-banner notice-banner--info', role: 'status' },
-      createIcon('check', 18),
+    container.appendChild(
       el(
         'div',
-        { className: 'notice-banner__body notice-banner__body--row' },
+        { className: 'glass-card notice-banner notice-banner--info', role: 'status' },
+        createIcon('check', 18),
         el(
           'div',
-          {},
+          { className: 'notice-banner__body notice-banner__body--row' },
           el(
-            'strong',
+            'div',
             {},
-            `Previous Period Summary (${formatCivilDateHuman(sum.startDate)} – ${formatCivilDateHuman(sum.endDate)})`
+            el(
+              'strong',
+              {},
+              `Previous Period Summary (${formatCivilDateHuman(sum.startDate)} – ${formatCivilDateHuman(sum.endDate)})`
+            ),
+            el(
+              'p',
+              {},
+              `Spent ${fmt(sum.variableExpensePaise + sum.fixedExpensePaise)} · ${rolloverNote}${sum.carriedUnpaidBillsPaise > 0 ? ` · ${fmt(sum.carriedUnpaidBillsPaise)} unpaid bills carried` : ''}`
+            )
           ),
           el(
-            'p',
-            {},
-            `Spent ${fmt(sum.variableExpensePaise + sum.fixedExpensePaise)} · ${rolloverNote}${sum.carriedUnpaidBillsPaise > 0 ? ` · ${fmt(sum.carriedUnpaidBillsPaise)} unpaid bills carried` : ''}`
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--xs btn--ghost',
+              onClick: () => store.dismissRolloverSummary(sum.periodKey),
+            },
+            'Dismiss'
           )
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn--xs btn--ghost',
-            onClick: () => store.dismissRolloverSummary(sum.periodKey),
-          },
-          'Dismiss'
         )
       )
     );
-    container.appendChild(summaryBanner);
   }
 
-  // Negative balance warnings (non-blocking)
+  // Negative balance warnings
   if (vm.warnings.length > 0) {
-    const warnCard = el(
-      'div',
-      { className: 'glass-card notice-banner notice-banner--warning', role: 'status' },
-      createIcon('alert', 18),
+    container.appendChild(
       el(
         'div',
-        { className: 'notice-banner__body' },
-        ...vm.warnings.map((w) => el('p', {}, `${w.message} (${fmtExact(w.balancePaise)})`))
+        { className: 'glass-card notice-banner notice-banner--warning', role: 'status' },
+        createIcon('alert', 18),
+        el(
+          'div',
+          { className: 'notice-banner__body' },
+          ...vm.warnings.map((w) => el('p', {}, `${w.message} (${fmtExact(w.balancePaise)})`))
+        )
       )
     );
-    container.appendChild(warnCard);
   }
 
-  // Hero Safe-to-Spend Today + Daily Pace Indicator
+  // Welcome / Greeting & Active Cycle Progress Strip (spans full width cleanly above columns)
+  if (vm.activePeriod) {
+    const totalPeriodDays = Math.max(1, diffDays(vm.activePeriod.startDate, vm.activePeriod.endDate) + 1);
+    const elapsedDays = Math.max(
+      1,
+      Math.min(totalPeriodDays, diffDays(vm.activePeriod.startDate, today) + 1)
+    );
+    const cyclePct = Math.round((elapsedDays / totalPeriodDays) * 100);
+
+    container.appendChild(
+      el(
+        'header',
+        { className: 'dashboard-welcome' },
+        el(
+          'div',
+          { className: 'dashboard-welcome__left' },
+          el('h1', { className: 'dashboard-welcome__title' }, `${getTimeGreeting()} · ${formatCivilDateHuman(today)}`),
+          el(
+            'p',
+            { className: 'dashboard-welcome__sub' },
+            `Cycle ${formatCivilDateHuman(vm.activePeriod.startDate)} – ${formatCivilDateHuman(vm.activePeriod.endDate)} · Income ${fmt(vm.totalIncomeThisMonthPaise)} · Expenses ${fmt(vm.totalSpentThisMonthPaise)}`
+          )
+        ),
+        el(
+          'div',
+          { className: 'dashboard-welcome__right' },
+          el(
+            'div',
+            { className: 'cycle-progress' },
+            el(
+              'div',
+              { className: 'cycle-progress__label tabular' },
+              el('span', {}, `Day ${elapsedDays} of ${totalPeriodDays}`),
+              el('span', {}, `${cyclePct}%`)
+            ),
+            el(
+              'div',
+              { className: 'cycle-progress__track' },
+              el('div', { className: 'cycle-progress__fill', style: `width: ${cyclePct}%` })
+            )
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn--secondary btn--sm',
+              onClick: () => onNavigate?.('analytics'),
+            },
+            createIcon('analytics', 15),
+            'Analytics'
+          )
+        )
+      )
+    );
+  }
+
+  // Hero Safe-to-Spend Today + Progressive Spending Ring + Daily Pace Indicator
   const s2s = vm.safeToSpend;
   let heroMeta = `${s2s.daysRemaining} ${s2s.daysRemaining === 1 ? 'day' : 'days'} left in period · Daily cap ${fmt(s2s.dailyCapTodayPaise)}`;
   let statusBadge = null;
@@ -135,6 +219,28 @@ export function renderDashboardView(
     ? `${formatCivilDateHuman(vm.activePeriod.startDate)} – ${formatCivilDateHuman(vm.activePeriod.endDate)}`
     : '';
 
+  const heroAmountEl = el('div', { className: 'hero-card__amount tabular' });
+  animateCountUpPaise(heroAmountEl, s2s.safeToSpendTodayPaise, fmt, { shouldAnimate: animateEntrance });
+
+  const todayCapUsedPct =
+    s2s.deficitPaise > 0
+      ? 100
+      : s2s.dailyCapTodayPaise > 0
+        ? Math.min(100, Math.round((s2s.spentTodayPaise * 100) / s2s.dailyCapTodayPaise))
+        : s2s.spentTodayPaise > 0
+          ? 100
+          : 0;
+  const ringTone =
+    s2s.paceStatus === 'red' ? 'danger' : s2s.paceStatus === 'yellow' ? 'warning' : 'normal';
+
+  const spendingRingEl = createSpendingRing({
+    percent: todayCapUsedPct,
+    sublabel: s2s.deficitPaise > 0 ? 'Limit' : 'Daily',
+    tone: ringTone,
+    ariaLabel: `Today's daily spending usage: ${todayCapUsedPct}%`,
+    animate: animateEntrance,
+  });
+
   const heroCard = el(
     'section',
     { className: 'glass-card hero-card' },
@@ -146,12 +252,26 @@ export function renderDashboardView(
     ),
     el(
       'div',
-      { className: 'hero-card__value-row' },
-      el('div', { className: 'hero-card__amount tabular' }, fmt(s2s.safeToSpendTodayPaise)),
-      statusBadge
+      { className: 'hero-card__body' },
+      el(
+        'div',
+        { className: 'hero-card__primary' },
+        el(
+          'div',
+          { className: 'hero-card__value-row' },
+          heroAmountEl,
+          statusBadge
+        ),
+        el('div', { className: 'hero-card__pace' }, pacePill),
+        el('p', { className: 'hero-card__meta' }, heroMeta)
+      ),
+      el(
+        'div',
+        { className: 'hero-card__ring-wrap' },
+        spendingRingEl,
+        el('span', { className: 'field-hint tabular' }, `${fmt(s2s.spentTodayPaise)} / ${fmt(s2s.dailyCapTodayPaise)}`)
+      )
     ),
-    el('div', { className: 'hero-card__pace' }, pacePill),
-    el('p', { className: 'hero-card__meta' }, heroMeta),
     el(
       'div',
       { className: 'hero-card__divider' },
@@ -160,6 +280,12 @@ export function renderDashboardView(
         { className: 'stat-inline' },
         el('span', { className: 'stat-inline__label' }, 'Total Available (Cash + UPI)'),
         el('strong', { className: 'tabular' }, fmtExact(vm.balances.spendableBalance))
+      ),
+      el(
+        'div',
+        { className: 'stat-inline' },
+        el('span', { className: 'stat-inline__label' }, 'Income This Period'),
+        el('strong', { className: 'tabular text-positive' }, fmt(vm.totalIncomeThisMonthPaise))
       ),
       s2s.unpaidFixedPaise > 0
         ? el(
@@ -187,6 +313,7 @@ export function renderDashboardView(
           className: 'streak-badge',
           title: 'Consecutive completed days up to yesterday with net eligible spending within that day’s safe daily limit.',
         },
+        createIcon('flame', 13),
         el('strong', { className: 'tabular' }, `${vm.streaks.withinBudgetStreak}d`),
         ' Within-Budget'
       ),
@@ -196,6 +323,7 @@ export function renderDashboardView(
           className: 'streak-badge',
           title: 'Consecutive completed days up to yesterday with ₹0 net eligible spending (excludes transfers & savings).',
         },
+        createIcon('check', 13),
         el('strong', { className: 'tabular' }, `${vm.streaks.noSpendStreak}d`),
         ' No-Spend'
       ),
@@ -203,7 +331,7 @@ export function renderDashboardView(
     )
   );
 
-  // Student Quick-Add Expense Bar (1-2 taps on mobile)
+  // Quick-Add Expense Bar
   let quickCategory = QUICK_EXPENSE_SHORTCUTS[0].category;
   let quickBucket = selectedQuickBucket || state.settings.defaultSpendBucket;
   const quickErr = el('div', { className: 'form-error', role: 'alert', hidden: true });
@@ -408,30 +536,40 @@ export function renderDashboardView(
   );
 
   // Wallet Cards
+  const cashValEl = el('div', { className: `wallet-card__amount tabular ${vm.balances.cash < 0 ? 'text-danger' : ''}` });
+  animateCountUpPaise(cashValEl, vm.balances.cash, fmtExact, { shouldAnimate: animateEntrance });
+  const upiValEl = el('div', { className: `wallet-card__amount tabular ${vm.balances.upi < 0 ? 'text-danger' : ''}` });
+  animateCountUpPaise(upiValEl, vm.balances.upi, fmtExact, { shouldAnimate: animateEntrance });
+  const savingsValEl = el('div', { className: 'wallet-card__amount tabular' });
+  animateCountUpPaise(savingsValEl, vm.balances.savings, fmtExact, { shouldAnimate: animateEntrance });
+
   const walletsRow = el(
     'section',
     { className: 'wallets-grid', 'aria-label': 'Wallet balances' },
     el(
       'div',
-      { className: 'glass-card wallet-card wallet-card--cash' },
+      { className: 'glass-card glass-card--interactive wallet-card wallet-card--cash' },
       el('div', { className: 'wallet-card__head' }, el('span', { className: 'wallet-badge wallet-badge--cash' }, createIcon('cash', 16), 'Cash')),
-      el('div', { className: `wallet-card__amount tabular ${vm.balances.cash < 0 ? 'text-danger' : ''}` }, fmtExact(vm.balances.cash))
+      cashValEl,
+      el('span', { className: 'wallet-card__hint' }, 'Physical spendable')
     ),
     el(
       'div',
-      { className: 'glass-card wallet-card wallet-card--upi' },
+      { className: 'glass-card glass-card--interactive wallet-card wallet-card--upi' },
       el('div', { className: 'wallet-card__head' }, el('span', { className: 'wallet-badge wallet-badge--upi' }, createIcon('upi', 16), 'UPI')),
-      el('div', { className: `wallet-card__amount tabular ${vm.balances.upi < 0 ? 'text-danger' : ''}` }, fmtExact(vm.balances.upi))
+      upiValEl,
+      el('span', { className: 'wallet-card__hint' }, 'Bank & digital')
     ),
     el(
       'div',
-      { className: 'glass-card wallet-card wallet-card--savings' },
+      { className: 'glass-card glass-card--interactive wallet-card wallet-card--savings' },
       el('div', { className: 'wallet-card__head' }, el('span', { className: 'wallet-badge wallet-badge--savings' }, createIcon('savings', 16), 'Savings')),
-      el('div', { className: 'wallet-card__amount tabular' }, fmtExact(vm.balances.savings))
+      savingsValEl,
+      el('span', { className: 'wallet-card__hint' }, 'Reserve & goals')
     )
   );
 
-  // Compact Pending Paybacks Card
+  // Pending Paybacks Card
   const openSplits = vm.splitSummary.items.filter((i) => i.derived.outstandingPaise > 0);
   const paybacksCard = el(
     'section',
@@ -463,11 +601,11 @@ export function renderDashboardView(
         )
   );
 
-  // Compact Savings Goals Card (Wishlist / Goal Pots inside existing Savings wallet)
+  // Savings Goals Card
   const goalsCard = el('section', { className: 'glass-card summary-card' });
   let showAddGoalForm = false;
   let showLeftoverConfirm = false;
-  let activeGoalAction = null; // { goalId, mode: 'add' | 'withdraw' | 'edit' | 'delete' }
+  let activeGoalAction = null;
 
   function renderGoalsCard() {
     goalsCard.textContent = '';
@@ -632,7 +770,7 @@ export function renderDashboardView(
 
     const goalsList = el('div', { className: 'goal-list' });
     for (const { goal, progress } of gVm.items) {
-      const fill = el('div', { className: 'category-bar__fill' });
+      const fill = el('div', { className: 'category-bar__fill goal-progress__fill' });
       fill.style.width = `${progress.percent}%`;
 
       const row = el(
@@ -834,7 +972,7 @@ export function renderDashboardView(
   }
   renderGoalsCard();
 
-  // Smart Monthly Summary Card (Top Category, Cash vs UPI %, Highest Weekday)
+  // Smart Monthly Summary Card
   const ms = vm.monthlySummary;
   let summaryPeriodControl = el('span', { className: 'period-chip' }, periodRangeText);
   if (vm.availablePeriods.length > 1 && onSelectSummaryPeriod) {
@@ -898,6 +1036,10 @@ export function renderDashboardView(
     cashBar.style.width = `${ms.cashPercent}%`;
     const upiBar = el('div', { className: 'split-bar__upi' });
     upiBar.style.width = `${ms.upiPercent}%`;
+    const topSharePct =
+      ms.totalSpentPaise > 0 && ms.topCategory
+        ? Math.round((ms.topCategory.amountPaise * 100) / ms.totalSpentPaise)
+        : 0;
 
     monthlySummaryCard.append(
       el(
@@ -908,7 +1050,7 @@ export function renderDashboardView(
           { className: 'metric-box' },
           el('span', { className: 'metric-box__label' }, 'Top Category'),
           el('strong', { className: 'metric-box__val' }, CATEGORY_LABELS[ms.topCategory.category] || ms.topCategory.category),
-          el('span', { className: 'metric-box__sub tabular' }, fmt(ms.topCategory.amountPaise))
+          el('span', { className: 'metric-box__sub tabular' }, `${fmt(ms.topCategory.amountPaise)} (${topSharePct}%)`)
         ),
         el(
           'div',
@@ -942,11 +1084,23 @@ export function renderDashboardView(
           )
         ),
         el('div', { className: 'split-bar', role: 'img', 'aria-label': `Cash ${ms.cashPercent} percent, UPI ${ms.upiPercent} percent` }, cashBar, upiBar)
-      )
+      ),
+      ms.topCategory
+        ? el(
+            'div',
+            { className: 'insight-callout' },
+            createIcon('info', 15),
+            el(
+              'span',
+              {},
+              `${CATEGORY_LABELS[ms.topCategory.category] || ms.topCategory.category} leads at ${topSharePct}% of spend${ms.highestWeekday ? `, with ${ms.highestWeekday.weekdayName} as peak day.` : '.'}`
+            )
+          )
+        : null
     );
   }
 
-  // Monthly Overview Card
+  // Monthly Overview Card (with Cash-Flow Chart)
   const allowanceDisplay =
     vm.expectedAllowancePaise > 0
       ? fmt(vm.expectedAllowancePaise)
@@ -956,6 +1110,19 @@ export function renderDashboardView(
     vm.expectedAllowancePaise > 0
       ? `Received ${fmt(vm.receivedAllowancePaise)}${vm.extraIncomePaise > 0 ? ` · Extra ${fmt(vm.extraIncomePaise)}` : ''}`
       : `Logged this period${vm.extraIncomePaise > 0 ? ` · Extra ${fmt(vm.extraIncomePaise)}` : ''}`;
+
+  const cashFlowChart = createIncomeExpenseBarChart({
+    periods: [
+      {
+        label: vm.activePeriod ? formatCivilDateHuman(vm.activePeriod.startDate) : 'Current Period',
+        incomePaise: vm.totalIncomeThisMonthPaise,
+        expensePaise: vm.totalSpentThisMonthPaise,
+        savedPaise: vm.netSavedThisPeriodPaise,
+      },
+    ],
+    fmt,
+    emptyText: 'Cash-flow bars appear once income or expenses are logged this period.',
+  });
 
   const overviewCard = el(
     'section',
@@ -1006,10 +1173,21 @@ export function renderDashboardView(
             )
           : el('span', { className: 'metric-box__sub' }, 'Allowance minus spent')
       )
+    ),
+    el(
+      'div',
+      { className: 'chart-section' },
+      el(
+        'div',
+        { className: 'chart-section__head' },
+        el('h3', { className: 'chart-section__title' }, 'Period Cash Flow'),
+        el('button', { type: 'button', className: 'link-btn link-btn--xs', onClick: () => onNavigate?.('analytics') }, 'Full Analytics')
+      ),
+      cashFlowChart
     )
   );
 
-  // Category-Wise Spending Progress Bars
+  // Category Breakdown Card
   const catCard = el(
     'section',
     { className: 'glass-card' },
@@ -1061,10 +1239,11 @@ export function renderDashboardView(
   } else {
     for (const { entry, permissions } of vm.recentTransactions) {
       const info = describeLedgerEntry(entry, { showPaise: true });
+      const isNew = Boolean(newlyAddedEntryId && entry.id === newlyAddedEntryId);
       const row = el(
         'div',
         {
-          className: `tx-row ${permissions.editable ? 'tx-row--interactive' : ''}`,
+          className: `tx-row ${permissions.editable ? 'tx-row--interactive' : ''}${isNew ? ' tx-row--entering' : ''}`,
           role: permissions.editable ? 'button' : undefined,
           tabIndex: permissions.editable ? 0 : undefined,
           onClick: permissions.editable ? () => onOpenEntryModal({ editingEntry: entry }) : undefined,
@@ -1106,7 +1285,7 @@ export function renderDashboardView(
     recentList
   );
 
-  // Recurring Transactions Card (Due, Overdue & Upcoming — explicit Web-Lock protected Confirm/Skip)
+  // Recurring Transactions Card (first card in right column)
   const localRecurringUi = recurringUiState ?? { busyKeys: new Map(), errorMessage: null };
   const recurringCard = el('section', {
     className: 'glass-card recurring-card',
@@ -1433,5 +1612,6 @@ export function renderDashboardView(
     recentCard
   );
   container.append(leftCol, rightCol);
+  applyRouteEntrance(container, { animateEntrance });
   return container;
 }

@@ -3,8 +3,8 @@ import { STORAGE_KEYS } from '../domain/constants.js';
 export const THEME_PREFERENCES = Object.freeze(['light', 'dark', 'system']);
 
 export const THEME_META_COLORS = Object.freeze({
-  light: '#f6f5f1',
-  dark: '#111315',
+  light: '#f4f7f5',
+  dark: '#111c18',
 });
 
 /**

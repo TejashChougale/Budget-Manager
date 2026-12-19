@@ -91,6 +91,12 @@ import { formatPaisePDF, generateMonthlyReportPdf } from '../js/storage/pdfRepor
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
 import { mountApp, registerServiceWorker } from '../js/app.js';
 import { STORAGE_KEYS } from '../js/domain/constants.js';
+import {
+  animateCountUpPaise,
+  applyRouteEntrance,
+  playNonBlockingModalExit,
+  prefersReducedMotion,
+} from '../js/ui/animate.js';
 import { openEntryModal } from '../js/ui/modals/entryModal.js';
 import {
   THEME_META_COLORS,
@@ -100,8 +106,12 @@ import {
   readStoredThemePreference,
   resolveEffectiveTheme,
 } from '../js/ui/theme.js';
+import { renderAnalyticsView } from '../js/ui/views/analyticsView.js';
+import { renderBillsView } from '../js/ui/views/billsView.js';
 import { renderDashboardView } from '../js/ui/views/dashboardView.js';
 import { renderHistoryView } from '../js/ui/views/historyView.js';
+import { renderOnboardingView } from '../js/ui/views/onboardingView.js';
+import { renderSettingsView } from '../js/ui/views/settingsView.js';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message || 'Assertion failed');
@@ -6122,7 +6132,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v11 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v12 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6134,6 +6144,7 @@ test('serviceWorker script: v11 install asset caching, selective activate cleanu
     ['budget-manager-shell-v8', new Map([['./old-v8', 'v8-data']])],
     ['budget-manager-shell-v9', new Map([['./index.html', 'v9-index'], ['./js/state/store.js', 'v9-store']])],
     ['budget-manager-shell-v10', new Map([['./index.html', 'v10-index'], ['./js/app.js', 'v10-app']])],
+    ['budget-manager-shell-v11', new Map([['./index.html', 'v11-index'], ['./css/components.css', 'v11-css']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6209,13 +6220,13 @@ test('serviceWorker script: v11 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v11 (NOT v10)
+  // 1. Install caches complete shell under budget-manager-shell-v12 (NOT v11)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v11'), 'Install must open budget-manager-shell-v11 cache');
+  assert(backingCaches.has('budget-manager-shell-v12'), 'Install must open budget-manager-shell-v12 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6224,15 +6235,18 @@ test('serviceWorker script: v11 install asset caching, selective activate cleanu
     './js/state/store.js',
     './js/domain/recurring.js',
     './js/ui/theme.js',
+    './js/ui/animate.js',
+    './js/ui/charts.js',
+    './js/ui/views/analyticsView.js',
     './js/ui/views/settingsView.js',
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v11 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v12 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
-  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v11 and unrelated caches untouched
+  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v12 and unrelated caches untouched
   let activatePromise = null;
   for (const fn of listeners.get('activate') || []) {
     fn({ waitUntil(p) { activatePromise = p; } });
@@ -6241,7 +6255,8 @@ test('serviceWorker script: v11 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v8'), false, 'Obsolete v8 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v9'), false, 'Obsolete v9 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v10'), false, 'Obsolete v10 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v11'), true, 'Active v11 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v11'), false, 'Obsolete v11 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v12'), true, 'Active v12 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6255,7 +6270,7 @@ test('serviceWorker script: v11 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v11');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v12');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -9655,15 +9670,15 @@ test('theme Phase 2: Light and Dark computed tokens and responsive shell layout 
     await waitFrame();
     const lightRootStyle = iframeWin.getComputedStyle(iframeDoc.documentElement);
     const lightCardStyle = iframeWin.getComputedStyle(iframeDoc.getElementById('settings-appearance-card'));
-    assertEqual(lightRootStyle.getPropertyValue('--color-bg').trim(), '#f6f5f1');
+    assertEqual(lightRootStyle.getPropertyValue('--color-bg').trim(), '#f4f7f5');
     assertEqual(lightRootStyle.getPropertyValue('--color-surface').trim(), '#ffffff');
-    assertEqual(lightRootStyle.getPropertyValue('--color-primary').trim(), '#1b4d3e');
-    assertEqual(lightRootStyle.getPropertyValue('--color-secondary-accent').trim(), '#2c5282');
+    assertEqual(lightRootStyle.getPropertyValue('--color-primary').trim(), '#087f5b');
+    assertEqual(lightRootStyle.getPropertyValue('--color-secondary-accent').trim(), '#1d5d7a');
     assertEqual(lightCardStyle.backgroundColor, 'rgb(255, 255, 255)');
     assertEqual(
       iframeWin.getComputedStyle(iframeDoc.body).color,
-      'rgb(20, 28, 36)',
-      'Light mode primary text should use deep charcoal-navy #141c24'
+      'rgb(25, 43, 36)',
+      'Light mode primary text should use deep botanical slate #192b24'
     );
 
     for (const mobileW of [320, 360, 375]) {
@@ -9711,9 +9726,9 @@ test('theme Phase 2: Light and Dark computed tokens and responsive shell layout 
     await waitFrame();
     const darkRootStyle = iframeWin.getComputedStyle(iframeDoc.documentElement);
     const darkCardStyle = iframeWin.getComputedStyle(iframeDoc.getElementById('settings-appearance-card'));
-    assertEqual(darkRootStyle.getPropertyValue('--color-bg').trim(), '#111315');
-    assertEqual(darkRootStyle.getPropertyValue('--color-surface').trim(), '#181b1e');
-    assertEqual(darkRootStyle.getPropertyValue('--color-primary-text').trim(), '#7bc0a6');
+    assertEqual(darkRootStyle.getPropertyValue('--color-bg').trim(), '#111c18');
+    assertEqual(darkRootStyle.getPropertyValue('--color-surface').trim(), '#1d2b25');
+    assertEqual(darkRootStyle.getPropertyValue('--color-primary-text').trim(), '#68c99c');
     assertEqual(darkRootStyle.getPropertyValue('--color-secondary-accent').trim(), '#7fa6d1');
     const darkHoverHex = darkRootStyle.getPropertyValue('--color-primary-hover').trim();
     const darkContrastHex = darkRootStyle.getPropertyValue('--color-primary-contrast').trim();
@@ -9735,11 +9750,11 @@ test('theme Phase 2: Light and Dark computed tokens and responsive shell layout 
       darkHoverContrast >= 4.5,
       `Dark primary hover contrast with contrast text must be >= 4.5:1 (got ${darkHoverContrast.toFixed(2)}:1 for ${darkHoverHex})`
     );
-    assertEqual(darkCardStyle.backgroundColor, 'rgb(24, 27, 30)');
+    assertEqual(darkCardStyle.backgroundColor, 'rgb(29, 43, 37)');
     assertEqual(
       iframeWin.getComputedStyle(iframeDoc.body).color,
-      'rgb(240, 242, 244)',
-      'Dark mode primary text should use soft white #f0f2f4'
+      'rgb(237, 245, 239)',
+      'Dark mode primary text should use crisp mint-white #edf5ef'
     );
     assert(
       iframeDoc.documentElement.scrollWidth <= iframeDoc.documentElement.clientWidth,
@@ -12815,6 +12830,1533 @@ test('stage3 external storage migration: syncs external legacy state with backup
   flagsC.failPrimary = false;
   assertThrows(() => storeC.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 5000, effectiveDate: today }));
   assertEqual(backC.getItem(STORAGE_KEYS.PRIMARY), externalV4Raw);
+});
+
+test('final ui: analytics view renders KPIs, SVG charts, streaks, savings progress, period switch, and empty fallback', () => {
+  if (typeof document === 'undefined') return;
+
+  // 1. Empty / un-onboarded state
+  const emptyStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+  emptyStore.init();
+  const emptyView = renderAnalyticsView(emptyStore, { animateEntrance: true });
+  assert(emptyView.textContent.includes('No analytics data yet'), 'Empty analytics should show empty state');
+
+  // 2. Active state with income, categorized expenses, savings goal, and streaks
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 400000,
+    openingSavingsPaise: 50000,
+    allowanceExpectedMonthlyPaise: 600000,
+    dailyBudgetTargetPaise: 25000,
+    monthlySavingsTargetPaise: 100000,
+  });
+  store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 300000,
+    effectiveDate: '2026-12-02',
+    note: 'December allowance',
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 18000,
+    effectiveDate: '2026-12-03',
+    note: 'Lunch thali',
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 12000,
+    effectiveDate: '2026-12-05',
+    note: 'Metro card',
+  });
+  store.addSavingsGoal({ name: 'Laptop Upgrade', targetPaise: 200000 });
+
+  let switchedPeriod = null;
+  let navigatedTo = null;
+  const view = renderAnalyticsView(store, {
+    onSelectSummaryPeriod: (k) => {
+      switchedPeriod = k;
+    },
+    onNavigate: (r) => {
+      navigatedTo = r;
+    },
+    animateEntrance: true,
+  });
+
+  assert(view.classList.contains('bm-page-enter'), 'Analytics root uses entrance animation class when requested');
+  assert(view.querySelectorAll('.analytics-kpis .metric-box').length === 4, 'Analytics renders 4 KPI metric cards');
+  assert(view.querySelectorAll('svg').length >= 2, 'Analytics renders SVG charts');
+  assert(view.querySelectorAll('.chart-donut-svg circle[stroke-dasharray]').length >= 2, 'Category donut renders active category segments');
+  assert(view.querySelectorAll('.chart-donut-row').length >= 2, 'Category donut legend renders category rows');
+
+  const selectEl = view.querySelector('#analytics-period-select');
+  assert(selectEl !== null, 'Period selector must exist in analytics header');
+  selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+  assertEqual(switchedPeriod, selectEl.value, 'Changing analytics period selector triggers callback');
+
+  const ledgerBtn = Array.from(view.querySelectorAll('button')).find((b) => b.textContent === 'Ledger');
+  assert(ledgerBtn !== null, 'Analytics header must provide Ledger quick link');
+  ledgerBtn.click();
+  assertEqual(navigatedTo, 'history');
+});
+
+test('final ui: bills view renders Budget & Reserve Overview card, overspend warning, and Settings action', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 50000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 100000,
+  });
+
+  let navTarget = null;
+  const normalView = renderBillsView(store, {
+    onNavigate: (r) => {
+      navTarget = r;
+    },
+    animateEntrance: true,
+  });
+  const overview = normalView.querySelector('.budget-overview-card');
+  assert(overview !== null, 'Bills view must render top Budget & Reserve Overview card');
+  assert(overview.textContent.includes('Budget & Reserve Overview'));
+  assert(!overview.textContent.includes('null'), 'Budget & Reserve Overview must not render literal null text');
+  assertEqual(overview.querySelector('.confirm-box--danger'), null, 'Normal spend should not show overspend alert');
+
+  const editRulesBtn = Array.from(overview.querySelectorAll('button')).find((b) =>
+    b.textContent.includes('Edit Budget Rules')
+  );
+  assert(editRulesBtn !== null, 'Overview card must expose Edit Budget Rules action');
+  editRulesBtn.click();
+  assertEqual(navTarget, 'settings');
+
+  // Spend past baseline to verify danger bar & warning callout
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 120000,
+    effectiveDate: '2026-12-06',
+    note: 'Headphones',
+  });
+  const overView = renderBillsView(store, { animateEntrance: false });
+  assert(overView.querySelector('.budget-overview-card .confirm-box--danger') !== null, 'Overspent cycle shows warning');
+  assert(overView.querySelector('.budget-overview-card .budget-bar__fill--danger') !== null, 'Overspent cycle uses danger fill bar');
+});
+
+test('final ui shell: 5-route navigation with full sidebar/header/bottom-nav controls and clean destroy()', () => {
+  if (typeof document === 'undefined') return;
+
+  const savedBody = Array.from(document.body.childNodes);
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <div id="app" class="app-shell app-shell--sidebar">
+      <aside id="app-sidebar" class="app-sidebar">
+        <div class="sidebar-top">
+          <div class="sidebar-brand"><div class="sidebar-brand__text"><span class="sidebar-brand__name">Budget Manager</span></div></div>
+          <button id="sidebar-toggle-btn" type="button"></button>
+        </div>
+        <button id="sidebar-new-tx-btn" type="button"></button>
+        <nav id="side-nav"></nav>
+        <div id="sidebar-footer"></div>
+      </aside>
+      <div id="sidebar-backdrop"></div>
+      <div class="app-workspace">
+        <header class="app-header">
+          <div class="app-header__inner">
+            <div class="app-header__brand"><span class="app-header__title">Budget Manager</span></div>
+            <div class="app-header__context">
+              <span id="header-page-title"></span>
+              <span id="header-period-chip" hidden></span>
+            </div>
+            <div id="header-actions" class="app-header__actions">
+              <nav id="top-nav"></nav>
+              <button id="header-quick-add-btn" type="button"></button>
+              <div id="theme-toggle-mount"></div>
+            </div>
+          </div>
+        </header>
+        <main id="app-main"></main>
+      </div>
+      <nav id="bottom-nav" hidden></nav>
+      <div id="modal-root"></div>
+      <div id="modal-closing-layer"></div>
+      <div id="toast-region"></div>
+    </div>
+  `;
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  const savedSidebarCollapse = (() => {
+    try {
+      return window.localStorage.getItem('budget_manager_sidebar_collapsed_v1');
+    } catch {
+      return null;
+    }
+  })();
+
+  let app = null;
+  try {
+    try {
+      window.localStorage.removeItem('budget_manager_sidebar_collapsed_v1');
+    } catch {
+      // Ignore storage error
+    }
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+    app = mountApp({ store });
+
+    const shell = document.getElementById('app');
+    assert(shell.classList.contains('app-shell--no-onboarding'), 'Onboarding hides active sidebar shell');
+    assertEqual(document.getElementById('bottom-nav').hidden, true);
+    assertEqual(document.getElementById('header-page-title').textContent, 'Welcome Setup');
+
+    document.getElementById('ob-allowance').value = '5,000';
+    document.getElementById('ob-upi').value = '2,000';
+    document.querySelector('#app-main form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    assertEqual(shell.classList.contains('app-shell--no-onboarding'), false);
+    assertEqual(document.getElementById('side-nav').children.length, 5, 'Sidebar shows all 5 routes');
+    assertEqual(document.getElementById('top-nav').children.length, 5, 'Top nav shows all 5 routes');
+    assertEqual(document.getElementById('bottom-nav').children.length, 5, 'Bottom nav shows all 5 routes');
+    assertEqual(document.getElementById('header-period-chip').hidden, false, 'Active period chip is visible after onboarding');
+    assert(document.getElementById('sidebar-footer').textContent.includes('Active Cycle'));
+
+    const clickSide = (label) => {
+      const btn = Array.from(document.querySelectorAll('#side-nav button')).find((b) => b.textContent.includes(label));
+      assert(btn !== null, `Sidebar button "${label}" must exist`);
+      btn.click();
+    };
+    clickSide('Analytics');
+    assertEqual(document.getElementById('header-page-title').textContent, 'Analytics & Insights');
+    assert(document.getElementById('app-main').textContent.includes('Analytics'));
+
+    clickSide('Bills & Splits');
+    assertEqual(document.getElementById('header-page-title').textContent, 'Bills & Splits');
+    assert(document.getElementById('app-main').textContent.includes('Budget & Reserve Overview'));
+
+    clickSide('History');
+    assertEqual(document.getElementById('header-page-title').textContent, 'Transactions');
+
+    clickSide('Settings');
+    assertEqual(document.getElementById('header-page-title').textContent, 'Settings');
+
+    // Toggle sidebar collapse button -> toggles .app-shell--sidebar-collapsed on desktop media
+    const toggleBtn = document.getElementById('sidebar-toggle-btn');
+    const wasCollapsed = shell.classList.contains('app-shell--sidebar-collapsed');
+    toggleBtn.click();
+    assertEqual(shell.classList.contains('app-shell--sidebar-collapsed'), !wasCollapsed);
+
+    // Quick add opens modal and Cancel synchronously empties #modal-root
+    document.getElementById('header-quick-add-btn').click();
+    assert(document.getElementById('modal-root').children.length > 0, 'Header quick-add opens transaction modal');
+    const cancelModalBtn = Array.from(document.querySelectorAll('#modal-root button')).find((b) => b.textContent === 'Cancel');
+    cancelModalBtn.click();
+    assertEqual(document.getElementById('modal-root').children.length, 0, 'Cancel clears #modal-root synchronously');
+
+    // Destroy idempotently
+    app.destroy();
+    app.destroy();
+  } finally {
+    app?.destroy();
+    try {
+      if (savedSidebarCollapse === null) {
+        window.localStorage.removeItem('budget_manager_sidebar_collapsed_v1');
+      } else {
+        window.localStorage.setItem('budget_manager_sidebar_collapsed_v1', savedSidebarCollapse);
+      }
+    } catch {
+      // Ignore cleanup error
+    }
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('final ui responsive iframe: Light & Dark full sidebar shell zero-overflow and SVG geometry across 320px..1920px', async () => {
+  if (typeof document === 'undefined' || !document.body) return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 85000,
+    openingUpiPaise: 320000,
+    openingSavingsPaise: 150000,
+    allowanceExpectedMonthlyPaise: 800000,
+    dailyBudgetTargetPaise: 30000,
+    monthlySavingsTargetPaise: 100000,
+  });
+  store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 500000,
+    effectiveDate: '2026-12-02',
+    note: 'December allowance',
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 24500,
+    effectiveDate: '2026-12-05',
+    note: 'Hostel mess and coffee',
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 9000,
+    effectiveDate: '2026-12-08',
+    note: 'Bus & auto',
+  });
+  store.addFixedRule({
+    title: 'Hostel Wi-Fi',
+    defaultAmountPaise: 49900,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 5,
+  });
+  store.addSavingsGoal({ name: 'Emergency Reserve', targetPaise: 300000 });
+
+  const iframe = document.createElement('iframe');
+  iframe.style.cssText = 'position:fixed;left:-10000px;top:0;width:1366px;height:900px;border:0;visibility:hidden;';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument;
+    const iframeWin = iframe.contentWindow;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en" data-theme="light"><head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/layout.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div id="app" class="app-shell app-shell--sidebar">
+        <aside id="app-sidebar" class="app-sidebar">
+          <div class="sidebar-top">
+            <div class="sidebar-brand">
+              <span class="brand-mark" aria-hidden="true">₹</span>
+              <div class="sidebar-brand__text">
+                <span class="sidebar-brand__name">Budget Manager</span>
+                <span class="sidebar-brand__sub">Personal Ledger</span>
+              </div>
+            </div>
+            <button id="sidebar-toggle-btn" type="button" class="sidebar-collapse-btn" aria-expanded="true">+</button>
+          </div>
+          <button id="sidebar-new-tx-btn" type="button" class="btn btn--primary btn--sm sidebar-cta"><span class="sidebar-cta__label">New Entry</span></button>
+          <nav id="side-nav" class="side-nav">
+            <button type="button" class="side-nav__item side-nav__item--active"><span class="side-nav__label">Dashboard</span></button>
+            <button type="button" class="side-nav__item"><span class="side-nav__label">Analytics</span></button>
+            <button type="button" class="side-nav__item"><span class="side-nav__label">Bills &amp; Splits</span></button>
+            <button type="button" class="side-nav__item"><span class="side-nav__label">History</span></button>
+            <button type="button" class="side-nav__item"><span class="side-nav__label">Settings</span></button>
+          </nav>
+          <div id="sidebar-footer" class="sidebar-footer"><span class="sidebar-footer__label">Active Cycle</span><span class="sidebar-footer__period">01 Dec – 31 Dec</span></div>
+        </aside>
+        <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+        <div class="app-workspace">
+          <header class="app-header">
+            <div class="app-header__inner">
+              <div class="app-header__brand"><span class="brand-dot"></span><span class="app-header__title">Budget Manager</span></div>
+              <div class="app-header__context">
+                <span id="header-page-title" class="app-header__page-title">Dashboard</span>
+                <span id="header-period-chip" class="period-chip">01 Dec – 31 Dec</span>
+              </div>
+              <div id="header-actions" class="app-header__actions">
+                <nav id="top-nav" class="top-nav"></nav>
+                <button id="header-quick-add-btn" type="button" class="btn btn--primary btn--sm header-quick-add-btn">New Entry</button>
+                <div id="theme-toggle-mount"><button id="theme-toggle-btn" type="button" class="theme-toggle-btn">Dark</button></div>
+              </div>
+            </div>
+          </header>
+          <main id="app-main" class="app-main"></main>
+        </div>
+        <nav id="bottom-nav" class="bottom-nav">
+          <button type="button" class="bottom-nav__item bottom-nav__item--active"><span>Home</span></button>
+          <button type="button" class="bottom-nav__item"><span>Analytics</span></button>
+          <button type="button" class="bottom-nav__item"><span>Bills</span></button>
+          <button type="button" class="bottom-nav__item"><span>History</span></button>
+          <button type="button" class="bottom-nav__item"><span>Settings</span></button>
+        </nav>
+      </div>
+    </body></html>`);
+    iframeDoc.close();
+
+    const styleLinks = Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.all(
+      styleLinks.map((link) =>
+        link.sheet
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+              link.addEventListener('load', resolve, { once: true });
+              link.addEventListener('error', resolve, { once: true });
+            })
+      )
+    );
+    for (const link of styleLinks) {
+      assert(Boolean(link.sheet), `Expected shell stylesheet to load: ${link.getAttribute('href')}`);
+    }
+
+    const waitFrame = () =>
+      new Promise((resolve) => iframeWin.requestAnimationFrame(() => iframeWin.requestAnimationFrame(resolve)));
+
+    const viewsToInspect = [
+      ['dashboard', () => renderDashboardView(store, { onOpenEntryModal: () => {}, onNavigate: () => {} })],
+      ['analytics', () => renderAnalyticsView(store, { onNavigate: () => {} })],
+      ['bills', () => renderBillsView(store, { onNavigate: () => {} })],
+      ['history', () => renderHistoryView(store, { onOpenEntryModal: () => {} })],
+      ['settings', () => renderSettingsView(store)],
+      ['onboarding', () => renderOnboardingView(createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' }))],
+    ];
+
+    const appMain = iframeDoc.getElementById('app-main');
+    const shell = iframeDoc.getElementById('app');
+    const sidebar = iframeDoc.getElementById('app-sidebar');
+
+    for (const [viewName, buildView] of viewsToInspect) {
+      appMain.textContent = '';
+      appMain.appendChild(iframeDoc.adoptNode(buildView()));
+      shell.classList.toggle('app-shell--no-onboarding', viewName === 'onboarding');
+
+      for (const themeName of ['light', 'dark']) {
+        iframeDoc.documentElement.dataset.theme = themeName;
+        for (const vpWidth of [320, 360, 375, 390, 430, 768, 1024, 1280, 1366, 1440, 1920]) {
+          iframe.style.width = `${vpWidth}px`;
+          await waitFrame();
+          const layoutWidth = iframeDoc.documentElement.clientWidth;
+          assert(
+            iframeDoc.documentElement.scrollWidth <= layoutWidth,
+            `Full shell view "${viewName}" (${themeName}) overflowed at ${vpWidth}px: ${iframeDoc.documentElement.scrollWidth} > ${layoutWidth}`
+          );
+
+          if (viewName !== 'onboarding' && vpWidth <= 430) {
+            const bottomItems = Array.from(iframeDoc.querySelectorAll('#bottom-nav .bottom-nav__item'));
+            assertEqual(bottomItems.length, 5);
+            for (const btn of bottomItems) {
+              const r = btn.getBoundingClientRect();
+              assert(r.height >= 44, `${viewName} mobile ${vpWidth}px bottom-nav height ${r.height} < 44`);
+              assert(r.right <= layoutWidth + 0.5, `${viewName} mobile ${vpWidth}px bottom-nav overflows right`);
+            }
+          }
+        }
+      }
+    }
+
+    // Verify adaptive tablet rail (768px) -> overlay drawer open, and desktop sidebar (1366px) -> collapse toggle
+    shell.classList.remove('app-shell--no-onboarding');
+    appMain.textContent = '';
+    appMain.appendChild(iframeDoc.adoptNode(renderAnalyticsView(store)));
+    iframeDoc.documentElement.dataset.theme = 'light';
+
+    const waitSettled = (ms = 320) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    iframe.style.width = '768px';
+    await waitFrame();
+    assertEqual(iframeWin.getComputedStyle(sidebar).width, '76px', '768px tablet sidebar must default to 76px compact rail');
+    shell.classList.add('app-shell--drawer-open');
+    await waitSettled(250);
+    assert(parseFloat(iframeWin.getComputedStyle(sidebar).width) >= 240, '768px opened tablet drawer must expand sidebar');
+    shell.classList.remove('app-shell--drawer-open');
+
+    iframe.style.width = '1366px';
+    await waitSettled();
+    assertEqual(iframeWin.getComputedStyle(sidebar).width, '250px', '1366px desktop sidebar must default to 250px');
+    shell.classList.add('app-shell--sidebar-collapsed');
+    await waitSettled();
+    assertEqual(iframeWin.getComputedStyle(sidebar).width, '76px', '1366px collapsed sidebar must shrink to 76px');
+    shell.classList.remove('app-shell--sidebar-collapsed');
+    await waitSettled();
+
+    // Verify analytics SVG chart geometry renders with positive visible box inside desktop layout
+    const chartSvgs = Array.from(appMain.querySelectorAll('.chart-svg, .chart-donut-svg'));
+    assert(chartSvgs.length >= 2, 'Analytics view must render chart SVGs in iframe');
+    for (const svgEl of chartSvgs) {
+      const svgRect = svgEl.getBoundingClientRect();
+      assert(svgRect.width > 40 && svgRect.height > 40, `Analytics SVG chart must render non-zero dimensions (got ${svgRect.width}x${svgRect.height})`);
+    }
+  } finally {
+    iframe.remove();
+  }
+});
+
+test('final ui quality: analytics multi-period switching, streak insights, and goal progress across supported views', () => {
+  if (typeof document === 'undefined') return;
+
+  let today = '2026-11-10';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-10',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 400000,
+    openingSavingsPaise: 100000,
+    expectedMonthlyAllowancePaise: 500000,
+    dailyBudgetTargetPaise: 30000,
+    savingsTargetPaise: 100000,
+  });
+
+  // Period 1 (November 2026): ₹5,000 allowance, ₹600 expenses, ₹500 saved, and ₹500 allocated to goal
+  store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 500000,
+    effectiveDate: '2026-11-10',
+    note: 'Nov monthly allowance',
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 45000,
+    effectiveDate: '2026-11-10',
+    note: 'Nov canteen',
+  });
+  today = '2026-11-12';
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 15000,
+    effectiveDate: '2026-11-12',
+    note: 'Nov metro pass',
+  });
+  today = '2026-11-14';
+  store.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 50000,
+    effectiveDate: '2026-11-14',
+    note: 'Transfer to savings',
+  });
+  const laptopGoal = store.addSavingsGoal({
+    name: 'Laptop Upgrade',
+    targetPaise: 200000,
+    targetDate: '2027-03-01',
+  });
+  store.contributeToGoal({ goalId: laptopGoal.id, amountPaise: 50000, source: 'savings' });
+
+  // Advance into Period 2 (December 2026) and log different activity
+  today = '2026-12-05';
+  store.syncPeriodsToDate(today);
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 80000,
+    effectiveDate: '2026-12-05',
+    note: 'Dec desk lamp',
+  });
+
+  const sortedPeriods = getSortedPeriods(store.getState());
+  assertEqual(sortedPeriods.length, 2, 'Store must contain two distinct billing periods');
+  const novPeriodKey = sortedPeriods[0].periodKey;
+  const decPeriodKey = sortedPeriods[1].periodKey;
+
+  let activeSelectedPeriod = decPeriodKey;
+  const renderWithPeriod = (periodKey) =>
+    renderAnalyticsView(store, {
+      summaryPeriodKey: periodKey,
+      onSelectSummaryPeriod: (nextKey) => {
+        activeSelectedPeriod = nextKey;
+      },
+      animateEntrance: false,
+    });
+
+  // 1. Inspect active December period in Analytics
+  const decView = renderWithPeriod(activeSelectedPeriod);
+  const periodSelect = decView.querySelector('#analytics-period-select');
+  assert(periodSelect !== null && periodSelect.options.length === 2, 'Period selector must expose both Nov and Dec periods');
+  assertEqual(periodSelect.value, decPeriodKey);
+  assert(decView.querySelector('h1.page-title').textContent.includes('December 2026'));
+
+  const readKpiValue = (viewEl, label) => {
+    const box = Array.from(viewEl.querySelectorAll('.analytics-kpis .metric-box')).find(
+      (b) => b.querySelector('.metric-box__label')?.textContent === label
+    );
+    return {
+      val: box?.querySelector('.metric-box__val')?.textContent || '',
+      sub: box?.querySelector('.metric-box__sub')?.textContent || '',
+    };
+  };
+
+  assertEqual(readKpiValue(decView, 'Total Income').val, '₹0');
+  assertEqual(readKpiValue(decView, 'Total Expenses').val, '₹800');
+  assertEqual(readKpiValue(decView, 'Savings Balance').val, '₹1,500.00');
+  assert(readKpiValue(decView, 'Savings Balance').sub.includes('1 goal · ₹1,000 unallocated'));
+
+  // Verify streak values in Period Insights match domain computeStreaks()
+  const expectedStreaks = computeStreaks(store.getState(), today);
+  const withinWord = expectedStreaks.withinBudgetStreak === 1 ? 'day' : 'days';
+  const noSpendWord = expectedStreaks.noSpendStreak === 1 ? 'day' : 'days';
+  const expectedStreakText = `Budget streaks: ${expectedStreaks.withinBudgetStreak} ${withinWord} within daily budget · ${expectedStreaks.noSpendStreak} no-spend ${noSpendWord}.`;
+  assert(
+    decView.querySelector('.insight-list').textContent.includes(expectedStreakText),
+    `Analytics insights must display computed streaks (${expectedStreakText})`
+  );
+
+  const findAnalyticsCard = (viewEl, title) =>
+    Array.from(viewEl.querySelectorAll('.analytics-grid > .glass-card')).find(
+      (c) => c.querySelector('.card-title')?.textContent === title
+    );
+
+  // Verify multi-period comparison bars (2 periods) and Dec daily spending bar (1 active spend day)
+  assertEqual(
+    findAnalyticsCard(decView, 'Income, Expenses & Savings Across Periods')?.querySelectorAll('.chart-bar-group').length,
+    2,
+    'Comparison chart must show 2 period groups'
+  );
+  assertEqual(
+    findAnalyticsCard(decView, 'Daily Spending Trend')?.querySelectorAll('.chart-bar-group').length,
+    1,
+    'Dec daily chart must show 1 spending day'
+  );
+
+  // 2. Switch period selector to closed November period and verify updated KPIs, daily chart, & heading
+  periodSelect.value = novPeriodKey;
+  periodSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  assertEqual(activeSelectedPeriod, novPeriodKey, 'Selecting Nov period updates summaryPeriodKey');
+
+  const novView = renderWithPeriod(activeSelectedPeriod);
+  assert(novView.querySelector('h1.page-title').textContent.includes('November 2026'));
+  assertEqual(readKpiValue(novView, 'Total Income').val, '₹5,000');
+  assertEqual(readKpiValue(novView, 'Total Expenses').val, '₹600');
+  assert(readKpiValue(novView, 'Budget Remaining').sub.includes('Saved ₹500'));
+  assertEqual(novView.querySelectorAll('.chart-donut-row').length, 2, 'Nov view lists both Food & Mess and Travel categories');
+  assertEqual(
+    findAnalyticsCard(novView, 'Daily Spending Trend')?.querySelectorAll('.chart-bar-group').length,
+    2,
+    'Nov daily chart must show both Nov spending days'
+  );
+
+  // 3. Note: analyticsView reports aggregate savings goal count & unallocated reserve; Dashboard renders per-goal name, balance & progressbar
+  const dashView = renderDashboardView(store, {
+    onOpenEntryModal: () => {},
+    onNavigate: () => {},
+  });
+  const dashText = dashView.textContent;
+  assert(dashText.includes('Laptop Upgrade'), 'Dashboard savings goals must show goal name');
+  assert(dashText.includes('₹500 of ₹2,000'), 'Dashboard savings goals must show saved vs target balance');
+  assert(dashText.includes('₹1,500 left'), 'Dashboard savings goals must show remaining amount');
+  const goalRow = Array.from(dashView.querySelectorAll('.goal-item')).find((r) =>
+    r.textContent.includes('Laptop Upgrade')
+  );
+  const goalProgressBar = goalRow?.querySelector('[role="progressbar"]');
+  assert(goalProgressBar !== null, 'Goal row must expose progressbar ARIA role');
+  assertEqual(goalProgressBar.getAttribute('aria-valuenow'), '25');
+  assertEqual(goalProgressBar.getAttribute('aria-valuemin'), '0');
+  assertEqual(goalProgressBar.getAttribute('aria-valuemax'), '100');
+});
+
+test('final ui quality: app.destroy() detaches listeners and stops post-destroy keyboard, button, and store reactions', () => {
+  if (typeof document === 'undefined') return;
+
+  const savedBody = Array.from(document.body.childNodes);
+  const savedMatchMedia = window.matchMedia;
+  const savedOrigWinAdd = window.addEventListener.bind(window);
+  const savedOrigWinRemove = window.removeEventListener.bind(window);
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <div id="app" class="app-shell app-shell--sidebar">
+      <aside id="app-sidebar" class="app-sidebar">
+        <div class="sidebar-top">
+          <div class="sidebar-brand"><div class="sidebar-brand__text"><span class="sidebar-brand__name">Budget Manager</span></div></div>
+          <button id="sidebar-toggle-btn" type="button"></button>
+        </div>
+        <button id="sidebar-new-tx-btn" type="button"></button>
+        <nav id="side-nav"></nav>
+        <div id="sidebar-footer"></div>
+      </aside>
+      <div id="sidebar-backdrop"></div>
+      <div class="app-workspace">
+        <header class="app-header">
+          <div class="app-header__inner">
+            <div class="app-header__brand"><span class="app-header__title">Budget Manager</span></div>
+            <div class="app-header__context">
+              <span id="header-page-title"></span>
+              <span id="header-period-chip" hidden></span>
+            </div>
+            <div id="header-actions" class="app-header__actions">
+              <nav id="top-nav"></nav>
+              <button id="header-quick-add-btn" type="button"></button>
+              <div id="theme-toggle-mount"></div>
+            </div>
+          </div>
+        </header>
+        <main id="app-main"></main>
+      </div>
+      <nav id="bottom-nav" hidden></nav>
+      <div id="modal-root"></div>
+      <div id="modal-closing-layer"></div>
+      <div id="toast-region"></div>
+    </div>
+  `;
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  let app = null;
+  const trackedWindowListeners = new Map();
+  const trackedElemListeners = new Map();
+
+  const wrapElemEvents = (elNode, label) => {
+    if (!elNode) return;
+    const origAdd = elNode.addEventListener.bind(elNode);
+    const origRemove = elNode.removeEventListener.bind(elNode);
+    const entries = new Set();
+    trackedElemListeners.set(label, entries);
+    elNode.addEventListener = (type, fn, opts) => {
+      entries.add(`${type}`);
+      return origAdd(type, fn, opts);
+    };
+    elNode.removeEventListener = (type, fn, opts) => {
+      entries.delete(`${type}`);
+      return origRemove(type, fn, opts);
+    };
+  };
+
+  window.addEventListener = (type, fn, opts) => {
+    if (!trackedWindowListeners.has(type)) trackedWindowListeners.set(type, new Set());
+    trackedWindowListeners.get(type).add(fn);
+    return savedOrigWinAdd(type, fn, opts);
+  };
+  window.removeEventListener = (type, fn, opts) => {
+    trackedWindowListeners.get(type)?.delete(fn);
+    return savedOrigWinRemove(type, fn, opts);
+  };
+
+  try {
+    // Force tablet media query during mount so Escape keydown closes drawer actively before destroy
+    window.matchMedia = (q) => ({
+      matches: q === '(min-width: 768px) and (max-width: 1023px)',
+      media: q,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+
+    const toggleBtn = document.getElementById('sidebar-toggle-btn');
+    const backdropEl = document.getElementById('sidebar-backdrop');
+    const sideNewTxBtn = document.getElementById('sidebar-new-tx-btn');
+    const headerQuickAddBtn = document.getElementById('header-quick-add-btn');
+    wrapElemEvents(toggleBtn, 'sidebar-toggle');
+    wrapElemEvents(backdropEl, 'sidebar-backdrop');
+    wrapElemEvents(sideNewTxBtn, 'sidebar-new-tx');
+    wrapElemEvents(headerQuickAddBtn, 'header-quick-add');
+
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 150000,
+    });
+
+    app = mountApp({ store });
+    const shell = document.getElementById('app');
+
+    // Confirm listeners are active before destroy
+    for (const type of ['keydown', 'resize', 'beforeinstallprompt', 'storage']) {
+      assert(
+        (trackedWindowListeners.get(type)?.size || 0) >= 1,
+        `mountApp must attach window ${type} listener`
+      );
+    }
+    toggleBtn.click();
+    assertEqual(shell.classList.contains('app-shell--drawer-open'), true, 'Drawer opens before destroy');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assertEqual(shell.classList.contains('app-shell--drawer-open'), false, 'Escape closes drawer before destroy');
+
+    // Destroy idempotently
+    app.destroy();
+    app.destroy();
+
+    for (const type of ['keydown', 'resize', 'beforeinstallprompt', 'storage']) {
+      assertEqual(
+        trackedWindowListeners.get(type)?.size || 0,
+        0,
+        `app.destroy() must remove every window ${type} listener`
+      );
+    }
+    for (const [label, remaining] of trackedElemListeners.entries()) {
+      assertEqual(remaining.size, 0, `app.destroy() must remove listeners from ${label}`);
+    }
+
+    // Post-destroy interactions must have zero effect
+    shell.classList.add('app-shell--drawer-open');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assertEqual(
+      shell.classList.contains('app-shell--drawer-open'),
+      true,
+      'Escape must not alter shell after app.destroy()'
+    );
+
+    const beforeToggleClass = shell.className;
+    toggleBtn.click();
+    assertEqual(shell.className, beforeToggleClass, 'Sidebar toggle click must be inert after app.destroy()');
+
+    headerQuickAddBtn.click();
+    sideNewTxBtn.click();
+    assertEqual(document.getElementById('modal-root').children.length, 0, 'Modal buttons must not open modal after destroy()');
+
+    const mainSnapshot = document.getElementById('app-main').innerHTML;
+    store.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 12000,
+      effectiveDate: '2026-12-10',
+      note: 'Post destroy tx',
+    });
+    assertEqual(
+      document.getElementById('app-main').innerHTML,
+      mainSnapshot,
+      'Store updates must not re-render #app-main after app.destroy()'
+    );
+
+    const themeBefore = document.getElementById('theme-toggle-btn').getAttribute('aria-pressed');
+    app.themeController.toggleLightDark();
+    assertEqual(
+      document.getElementById('theme-toggle-btn').getAttribute('aria-pressed'),
+      themeBefore,
+      'Theme controller notifications must not mutate #theme-toggle-btn after app.destroy()'
+    );
+  } finally {
+    app?.destroy();
+    window.addEventListener = savedOrigWinAdd;
+    window.removeEventListener = savedOrigWinRemove;
+    window.matchMedia = savedMatchMedia;
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('final ui quality: sidebar collapse localStorage persistence, reload restoration, and tablet drawer backdrop/Escape', () => {
+  if (typeof document === 'undefined') return;
+
+  const SIDEBAR_KEY = 'budget_manager_sidebar_collapsed_v1';
+  const savedBody = Array.from(document.body.childNodes);
+  const savedMatchMedia = window.matchMedia;
+  const savedCollapsed = (() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_KEY);
+    } catch {
+      return null;
+    }
+  })();
+
+  const buildShellDom = () => {
+    const host = document.createElement('div');
+    host.innerHTML = `
+      <div id="app" class="app-shell app-shell--sidebar">
+        <aside id="app-sidebar" class="app-sidebar">
+          <div class="sidebar-top">
+            <div class="sidebar-brand"><div class="sidebar-brand__text"><span class="sidebar-brand__name">Budget Manager</span></div></div>
+            <button id="sidebar-toggle-btn" type="button"></button>
+          </div>
+          <button id="sidebar-new-tx-btn" type="button"></button>
+          <nav id="side-nav"></nav>
+          <div id="sidebar-footer"></div>
+        </aside>
+        <div id="sidebar-backdrop"></div>
+        <div class="app-workspace">
+          <header class="app-header">
+            <div class="app-header__inner">
+              <div class="app-header__brand"><span class="app-header__title">Budget Manager</span></div>
+              <div class="app-header__context">
+                <span id="header-page-title"></span>
+                <span id="header-period-chip" hidden></span>
+              </div>
+              <div id="header-actions" class="app-header__actions">
+                <nav id="top-nav"></nav>
+                <button id="header-quick-add-btn" type="button"></button>
+                <div id="theme-toggle-mount"></div>
+              </div>
+            </div>
+          </header>
+          <main id="app-main"></main>
+        </div>
+        <nav id="bottom-nav" hidden></nav>
+        <div id="modal-root"></div>
+        <div id="modal-closing-layer"></div>
+        <div id="toast-region"></div>
+      </div>
+    `;
+    document.body.textContent = '';
+    document.body.appendChild(host);
+  };
+
+  let tabletMatches = false;
+  let app = null;
+  try {
+    window.matchMedia = (q) => ({
+      matches: q === '(min-width: 768px) and (max-width: 1023px)' ? tabletMatches : false,
+      media: q,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    try {
+      window.localStorage.removeItem(SIDEBAR_KEY);
+    } catch {
+      // Ignore storage error
+    }
+
+    const storage = createMemoryStorage();
+    const s1 = createStore({ storage, getToday: () => '2026-12-10' });
+    s1.init();
+    s1.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 100000 });
+
+    // 1. Desktop collapse persists '1' to localStorage
+    buildShellDom();
+    app = mountApp({ store: s1 });
+    assertEqual(document.getElementById('app').classList.contains('app-shell--sidebar-collapsed'), false);
+    assertEqual(document.getElementById('sidebar-toggle-btn').getAttribute('aria-expanded'), 'true');
+
+    document.getElementById('sidebar-toggle-btn').click();
+    assertEqual(document.getElementById('app').classList.contains('app-shell--sidebar-collapsed'), true);
+    assertEqual(document.getElementById('sidebar-toggle-btn').getAttribute('aria-expanded'), 'false');
+    assertEqual(window.localStorage.getItem(SIDEBAR_KEY), '1', 'Desktop collapse must persist "1"');
+    app.destroy();
+
+    // 2. Fresh mount restores collapsed state from localStorage, then uncollapses cleanly to '0'
+    buildShellDom();
+    const s2 = createStore({ storage, getToday: () => '2026-12-10' });
+    app = mountApp({ store: s2 });
+    assertEqual(
+      document.getElementById('app').classList.contains('app-shell--sidebar-collapsed'),
+      true,
+      'Fresh mount must restore collapsed sidebar from localStorage'
+    );
+    assertEqual(document.getElementById('sidebar-toggle-btn').getAttribute('aria-expanded'), 'false');
+
+    document.getElementById('sidebar-toggle-btn').click();
+    assertEqual(document.getElementById('app').classList.contains('app-shell--sidebar-collapsed'), false);
+    assertEqual(window.localStorage.getItem(SIDEBAR_KEY), '0', 'Desktop expand must persist "0"');
+    app.destroy();
+
+    buildShellDom();
+    const s3 = createStore({ storage, getToday: () => '2026-12-10' });
+    app = mountApp({ store: s3 });
+    assertEqual(
+      document.getElementById('app').classList.contains('app-shell--sidebar-collapsed'),
+      false,
+      'Fresh mount must restore expanded state when persisted as "0"'
+    );
+
+    // 3. Tablet drawer open, backdrop close, Escape close + focus restoration, and desktop resize cleanup
+    tabletMatches = true;
+    const shell = document.getElementById('app');
+    const toggleBtn = document.getElementById('sidebar-toggle-btn');
+    const backdrop = document.getElementById('sidebar-backdrop');
+    window.dispatchEvent(new Event('resize'));
+    assertEqual(toggleBtn.getAttribute('aria-expanded'), 'false', 'Closed tablet drawer exposes aria-expanded=false');
+    assertEqual(backdrop.getAttribute('aria-hidden'), 'true');
+
+    toggleBtn.click();
+    assertEqual(shell.classList.contains('app-shell--drawer-open'), true);
+    assertEqual(toggleBtn.getAttribute('aria-expanded'), 'true');
+    assertEqual(backdrop.getAttribute('aria-hidden'), 'false');
+
+    backdrop.click();
+    assertEqual(shell.classList.contains('app-shell--drawer-open'), false, 'Backdrop click closes tablet drawer');
+    assertEqual(backdrop.getAttribute('aria-hidden'), 'true');
+    assertEqual(toggleBtn.getAttribute('aria-expanded'), 'false');
+
+    // Escape closes drawer and returns focus to toggleBtn
+    toggleBtn.click();
+    const sideAnalyticsBtn = Array.from(document.querySelectorAll('#side-nav button')).find((b) =>
+      b.textContent.includes('Analytics')
+    );
+    sideAnalyticsBtn.focus();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assertEqual(shell.classList.contains('app-shell--drawer-open'), false, 'Escape key closes tablet drawer');
+    assertEqual(document.activeElement, toggleBtn, 'Escape drawer close must return focus to sidebar toggle button');
+
+    // Navigating via sidebar closes drawer automatically; desktop resize clears open drawer
+    toggleBtn.click();
+    assertEqual(shell.classList.contains('app-shell--drawer-open'), true);
+    Array.from(document.querySelectorAll('#side-nav button')).find((b) => b.textContent.includes('Bills'))?.click();
+    assertEqual(shell.classList.contains('app-shell--drawer-open'), false, 'Sidebar route selection closes tablet drawer');
+
+    toggleBtn.click();
+    tabletMatches = false;
+    window.dispatchEvent(new Event('resize'));
+    assertEqual(shell.classList.contains('app-shell--drawer-open'), false, 'Resizing to desktop closes open tablet drawer');
+  } finally {
+    app?.destroy();
+    window.matchMedia = savedMatchMedia;
+    try {
+      if (savedCollapsed === null) {
+        window.localStorage.removeItem(SIDEBAR_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_KEY, savedCollapsed);
+      }
+    } catch {
+      // Ignore cleanup error
+    }
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('final ui quality: animate helpers, route stagger gating, modal ghost exit, and reduced-motion safeguards', async () => {
+  if (typeof document === 'undefined') return;
+
+  const savedMatchMedia = window.matchMedia;
+  const savedTestMode = globalThis.__BUDGET_MANAGER_TEST_MODE__;
+  const savedGlobalRaf = globalThis.requestAnimationFrame;
+  const savedWinRaf = window.requestAnimationFrame;
+  const savedWinSetTimeout = window.setTimeout;
+  const savedBody = Array.from(document.body.childNodes);
+
+  let reducedMotion = false;
+  let throwOnMatchMedia = false;
+
+  try {
+    window.matchMedia = (q) => {
+      if (throwOnMatchMedia) throw new Error('matchMedia unavailable');
+      return {
+        matches: q === '(prefers-reduced-motion: reduce)' ? reducedMotion : false,
+        media: q,
+        addEventListener() {},
+        removeEventListener() {},
+      };
+    };
+
+    // 1. prefersReducedMotion() helper & exception safety
+    reducedMotion = false;
+    assertEqual(prefersReducedMotion(), false);
+    reducedMotion = true;
+    assertEqual(prefersReducedMotion(), true);
+    throwOnMatchMedia = true;
+    assertEqual(prefersReducedMotion(), false, 'prefersReducedMotion must default false when matchMedia throws');
+    throwOnMatchMedia = false;
+
+    // 2. applyRouteEntrance() stagger indexing (capped at 6) and reduced-motion suppression
+    const container = document.createElement('div');
+    for (let i = 0; i < 9; i++) {
+      const card = document.createElement('section');
+      card.className = 'glass-card';
+      container.appendChild(card);
+    }
+    reducedMotion = false;
+    applyRouteEntrance(container, { animateEntrance: false });
+    assertEqual(container.classList.contains('is-route-entering'), false);
+
+    applyRouteEntrance(container, { animateEntrance: true });
+    assertEqual(container.classList.contains('is-route-entering'), true);
+    assertEqual(container.children[0].style.getPropertyValue('--stagger-index'), '0');
+    assertEqual(container.children[5].style.getPropertyValue('--stagger-index'), '5');
+    assertEqual(container.children[6].style.getPropertyValue('--stagger-index'), '6');
+    assertEqual(container.children[8].style.getPropertyValue('--stagger-index'), '6', 'Stagger index caps at 6');
+
+    const reducedContainer = document.createElement('div');
+    reducedContainer.innerHTML = '<section class="glass-card"></section>';
+    reducedMotion = true;
+    applyRouteEntrance(reducedContainer, { animateEntrance: true });
+    assertEqual(reducedContainer.classList.contains('is-route-entering'), false, 'Reduced motion suppresses .is-route-entering');
+    assertEqual(reducedContainer.firstElementChild.style.getPropertyValue('--stagger-index'), '');
+
+    // 3. animateCountUpPaise() test-mode synchronous safeguard, reduced-motion bypass, and non-test rAF progression
+    const host = document.createElement('div');
+    host.innerHTML = `
+      <header class="app-header"><div class="app-header__inner"><nav id="top-nav"></nav></div></header>
+      <main id="app-main"></main>
+      <nav id="bottom-nav"></nav>
+      <div id="modal-root"></div>
+      <div id="modal-closing-layer"></div>
+      <div id="toast-region"></div>
+    `;
+    document.body.textContent = '';
+    document.body.appendChild(host);
+
+    const fmt = (p) => `₹${(p / 100).toFixed(0)}`;
+    const rafQueue = [];
+    const mockRaf = (cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    globalThis.requestAnimationFrame = mockRaf;
+    window.requestAnimationFrame = mockRaf;
+
+    // Default test-mode safeguard -> synchronous output with 0 rAF frames queued
+    const nodeTestMode = document.createElement('strong');
+    document.getElementById('app-main').appendChild(nodeTestMode);
+    reducedMotion = false;
+    animateCountUpPaise(nodeTestMode, 50000, fmt, { shouldAnimate: true });
+    assertEqual(nodeTestMode.textContent, '₹500');
+    assertEqual(nodeTestMode.getAttribute('aria-label'), '₹500');
+    assertEqual(rafQueue.length, 0, 'Test mode must skip rAF count-up scheduling');
+
+    // Non-test mode with reduced motion -> still 0 rAF frames queued
+    globalThis.__BUDGET_MANAGER_TEST_MODE__ = false;
+    reducedMotion = true;
+    animateCountUpPaise(nodeTestMode, 50000, fmt, { shouldAnimate: true });
+    assertEqual(nodeTestMode.textContent, '₹500');
+    assertEqual(rafQueue.length, 0, 'Reduced motion must skip rAF count-up scheduling');
+
+    // Non-test mode with motion allowed -> sets exact value synchronously AND runs eased rAF progression
+    reducedMotion = false;
+    animateCountUpPaise(nodeTestMode, 100000, fmt, { shouldAnimate: true, durationMs: 200 });
+    assertEqual(nodeTestMode.textContent, '₹1000', 'Initial synchronous value matches final target');
+    assertEqual(nodeTestMode.getAttribute('aria-label'), '₹1000');
+    assertEqual(rafQueue.length, 1, 'Non-test live count-up schedules initial rAF');
+    rafQueue.shift()(10);
+    assertEqual(rafQueue.length, 1);
+    rafQueue.shift()(10);
+    assertEqual(nodeTestMode.textContent, '₹780', 'Frame t=0 starts from 78% eased baseline');
+    rafQueue.shift()(250);
+    assertEqual(nodeTestMode.textContent, '₹1000', 'Final frame reaches exact target');
+    assertEqual(rafQueue.length, 0, 'Loop terminates cleanly after completion');
+
+    // 4. playNonBlockingModalExit() test-mode skip, reduced-motion skip, and ghost clone + cleanup timer
+    const closingLayer = document.getElementById('modal-closing-layer');
+    const modalRoot = document.getElementById('modal-root');
+    const fakeDialog = document.createElement('div');
+    fakeDialog.className = 'modal-backdrop';
+    fakeDialog.innerHTML = '<div class="modal-card"><input id="entry-amount" type="text"></div>';
+    modalRoot.appendChild(fakeDialog);
+
+    globalThis.__BUDGET_MANAGER_TEST_MODE__ = true;
+    reducedMotion = false;
+    playNonBlockingModalExit(fakeDialog);
+    assertEqual(closingLayer.children.length, 0, 'Test mode must skip modal exit ghost');
+
+    globalThis.__BUDGET_MANAGER_TEST_MODE__ = false;
+    reducedMotion = true;
+    playNonBlockingModalExit(fakeDialog);
+    assertEqual(closingLayer.children.length, 0, 'Reduced motion must skip modal exit ghost');
+
+    const capturedTimeouts = [];
+    window.setTimeout = (fn, delay) => {
+      capturedTimeouts.push({ fn, delay });
+      return capturedTimeouts.length;
+    };
+    reducedMotion = false;
+    playNonBlockingModalExit(fakeDialog);
+    modalRoot.textContent = '';
+
+    assertEqual(closingLayer.children.length, 1, 'Live mode modal exit places ghost in #modal-closing-layer');
+    const ghost = closingLayer.firstElementChild;
+    assert(ghost.classList.contains('modal-backdrop--closing'));
+    assertEqual(ghost.getAttribute('aria-hidden'), 'true');
+    assert(ghost.querySelector('.modal-card').classList.contains('modal-card--closing'));
+    assertEqual(ghost.querySelectorAll('[id]').length, 0, 'Ghost clone must strip element IDs');
+    assertEqual(capturedTimeouts.length, 1);
+    assertEqual(capturedTimeouts[0].delay, 180);
+    capturedTimeouts[0].fn();
+    assertEqual(closingLayer.children.length, 0, 'Exit ghost is removed cleanly after 180ms timer');
+
+    // Restore test mode before testing mountApp route animation & new entry row highlight
+    globalThis.__BUDGET_MANAGER_TEST_MODE__ = savedTestMode;
+    globalThis.requestAnimationFrame = savedGlobalRaf;
+    window.requestAnimationFrame = savedWinRaf;
+    window.setTimeout = savedWinSetTimeout;
+    reducedMotion = false;
+
+    const appStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+    appStore.init();
+    appStore.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 200000 });
+    const app = mountApp({ store: appStore });
+
+    assertEqual(
+      Boolean(document.querySelector('#app-main .dashboard-grid.is-route-entering')),
+      true,
+      'Initial route mount applies .is-route-entering'
+    );
+    app.navigate('history');
+    assertEqual(
+      Boolean(document.querySelector('#app-main .history-layout.is-route-entering')),
+      true,
+      'Route navigation applies .is-route-entering'
+    );
+    // Logging one new entry on same route omits route entrance & highlights the new entry row
+    const logged = appStore.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 15000,
+      effectiveDate: '2026-12-10',
+      note: 'Highlighted lunch',
+    });
+    assertEqual(
+      Boolean(document.querySelector('#app-main .history-layout.is-route-entering')),
+      false,
+      'Same-route mutation re-render must not replay .is-route-entering'
+    );
+    const highlightedRow = document.querySelector(`.tx-row--history[data-entry-id="${CSS.escape(logged.entry.id)}"]`);
+    assert(highlightedRow?.classList.contains('tx-row--entering'), 'Newly added entry receives .tx-row--entering');
+    app.destroy();
+
+    // 5. Verify CSS @media (prefers-reduced-motion: reduce) covers animations AND transitions globally
+    const iframe = document.createElement('iframe');
+    iframe.style.cssText = 'position:fixed;left:-10000px;top:0;width:800px;height:600px;border:0;visibility:hidden;';
+    document.body.appendChild(iframe);
+    try {
+      const iframeDoc = iframe.contentDocument;
+      iframeDoc.open();
+      iframeDoc.write(`<!DOCTYPE html><html><head>
+        <link rel="stylesheet" href="../css/tokens.css">
+        <link rel="stylesheet" href="../css/base.css">
+        <link rel="stylesheet" href="../css/components.css">
+      </head><body></body></html>`);
+      iframeDoc.close();
+      const baseLink = iframeDoc.querySelector('link[href*="base.css"]');
+      await new Promise((resolve) => {
+        if (baseLink.sheet) resolve();
+        else baseLink.addEventListener('load', resolve, { once: true });
+      });
+      const baseRules = Array.from(baseLink.sheet.cssRules);
+      const rmRule = baseRules.find((r) => r.conditionText?.includes('prefers-reduced-motion: reduce)'));
+      assert(Boolean(rmRule), 'base.css must declare @media (prefers-reduced-motion: reduce)');
+      const innerRules = Array.from(rmRule.cssRules);
+      const universalDisable = innerRules.find(
+        (r) =>
+          r.selectorText?.includes('*') &&
+          r.style?.getPropertyValue('animation-duration').trim() === '0.01ms' &&
+          r.style?.getPropertyPriority('animation-duration') === 'important' &&
+          r.style?.getPropertyValue('transition-duration').trim() === '0.01ms' &&
+          r.style?.getPropertyPriority('transition-duration') === 'important' &&
+          r.style?.getPropertyValue('animation-iteration-count').trim() === '1'
+      );
+      assert(
+        Boolean(universalDisable),
+        'Reduced-motion media query must force 0.01ms animations/transitions across cards, charts, modals, and sidebar'
+      );
+    } finally {
+      iframe.remove();
+    }
+  } finally {
+    globalThis.__BUDGET_MANAGER_TEST_MODE__ = savedTestMode;
+    globalThis.requestAnimationFrame = savedGlobalRaf;
+    window.requestAnimationFrame = savedWinRaf;
+    window.setTimeout = savedWinSetTimeout;
+    window.matchMedia = savedMatchMedia;
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('final ui quality: bills view progressbar ARIA attributes, threshold states, and utilization metrics', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+    openingSavingsPaise: 0,
+    expectedMonthlyAllowancePaise: 100000,
+  });
+
+  // 1. Zero utilization -> aria-valuenow="0", default fill
+  const viewZero = renderBillsView(store, { animateEntrance: false });
+  const barZero = viewZero.querySelector('.budget-overview-card [role="progressbar"]');
+  assert(barZero !== null, 'Bills overview must render role="progressbar"');
+  assertEqual(barZero.getAttribute('aria-valuemin'), '0');
+  assertEqual(barZero.getAttribute('aria-valuemax'), '100');
+  assertEqual(barZero.getAttribute('aria-valuenow'), '0');
+  assert(viewZero.querySelector('.budget-overview-card').textContent.includes('Allowance Used (0%)'));
+  const fillZero = barZero.querySelector('.budget-bar__fill');
+  assertEqual(fillZero.classList.contains('budget-bar__fill--warning'), false);
+  assertEqual(fillZero.classList.contains('budget-bar__fill--danger'), false);
+
+  // 2. Warning threshold (₹900 of ₹1,000 = 90% >= 85%)
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 90000,
+    effectiveDate: '2026-12-05',
+    note: 'Mess fees',
+  });
+  const viewWarn = renderBillsView(store, { animateEntrance: false });
+  const barWarn = viewWarn.querySelector('.budget-overview-card [role="progressbar"]');
+  assertEqual(barWarn.getAttribute('aria-valuenow'), '90');
+  assert(barWarn.querySelector('.budget-bar__fill--warning') !== null, '90% utilization must apply warning fill class');
+  assertEqual(viewWarn.querySelector('.budget-overview-card .confirm-box--danger'), null);
+
+  // 3. Over-budget + unpaid bill reserve shortfall (₹1,300 spent vs ₹1,000 baseline -> clamped aria-valuenow="100")
+  store.addFixedRule({
+    title: 'Hostel Wi-Fi',
+    defaultAmountPaise: 20000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 15,
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 40000,
+    effectiveDate: '2026-12-08',
+    note: 'Desk gear',
+  });
+  const viewOver = renderBillsView(store, { animateEntrance: false });
+  const barOver = viewOver.querySelector('.budget-overview-card [role="progressbar"]');
+  assertEqual(barOver.getAttribute('aria-valuenow'), '100', 'Utilization progressbar clamps aria-valuenow at 100');
+  assert(barOver.querySelector('.budget-bar__fill--danger') !== null, 'Overspent state applies danger fill class');
+  const overText = viewOver.querySelector('.budget-overview-card').textContent;
+  assert(overText.includes('Allowance Used (100%)'));
+  assert(overText.includes('1 unpaid'));
+  assert(overText.includes('₹200'));
+  assert(viewOver.querySelector('.budget-overview-card [role="status"].confirm-box--danger') !== null);
+});
+
+test('quick-add regression: header & sidebar + New Entry open Expense tab with visible fields and save type expense', () => {
+  if (typeof document === 'undefined') return;
+
+  const savedBody = Array.from(document.body.childNodes);
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <div id="app" class="app-shell app-shell--sidebar">
+      <aside id="app-sidebar" class="app-sidebar">
+        <div class="sidebar-top">
+          <div class="sidebar-brand"><div class="sidebar-brand__text"><span class="sidebar-brand__name">Budget Manager</span></div></div>
+          <button id="sidebar-toggle-btn" type="button"></button>
+        </div>
+        <button id="sidebar-new-tx-btn" type="button"></button>
+        <nav id="side-nav"></nav>
+        <div id="sidebar-footer"></div>
+      </aside>
+      <div id="sidebar-backdrop"></div>
+      <div class="app-workspace">
+        <header class="app-header">
+          <div class="app-header__inner">
+            <div class="app-header__brand"><span class="app-header__title">Budget Manager</span></div>
+            <div class="app-header__context">
+              <span id="header-page-title"></span>
+              <span id="header-period-chip" hidden></span>
+            </div>
+            <div id="header-actions" class="app-header__actions">
+              <nav id="top-nav"></nav>
+              <button id="header-quick-add-btn" type="button"></button>
+              <div id="theme-toggle-mount"></div>
+            </div>
+          </div>
+        </header>
+        <main id="app-main"></main>
+      </div>
+      <nav id="bottom-nav" hidden></nav>
+      <div id="modal-root"></div>
+      <div id="modal-closing-layer"></div>
+      <div id="toast-region"></div>
+    </div>
+  `;
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  let app = null;
+  try {
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-19' });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 100000,
+      openingUpiPaise: 300000,
+      openingSavingsPaise: 50000,
+      expectedMonthlyAllowancePaise: 500000,
+    });
+
+    app = mountApp({ store });
+
+    const assertExpenseModalOpenState = (label) => {
+      const tabs = Array.from(document.querySelectorAll('#modal-root [role="tab"]'));
+      const activeTabs = tabs.filter((t) => t.classList.contains('segmented__btn--active'));
+      assertEqual(activeTabs.length, 1, `${label}: exactly 1 tab must be active`);
+      assertEqual(activeTabs[0].textContent, 'Expense', `${label}: Expense tab must be active`);
+      assertEqual(activeTabs[0].getAttribute('aria-selected'), 'true', `${label}: Expense tab aria-selected=true`);
+      for (const otherTab of tabs.filter((t) => t !== activeTabs[0])) {
+        assertEqual(otherTab.getAttribute('aria-selected'), 'false', `${label}: inactive tabs must have aria-selected=false`);
+      }
+
+      const expBucket = document.getElementById('entry-expense-bucket');
+      const expCategory = document.getElementById('entry-expense-category');
+      const splitToggle = document.getElementById('entry-split-toggle');
+      assert(expBucket !== null && expBucket.closest('[hidden]') === null, `${label}: expense bucket must be visible`);
+      assert(expCategory !== null && expCategory.closest('[hidden]') === null, `${label}: expense category must be visible`);
+      assert(splitToggle !== null && splitToggle.closest('[hidden]') === null, `${label}: split toggle must be visible`);
+      assert(document.getElementById('entry-income-kind')?.closest('[hidden]') !== null, `${label}: income section must be hidden`);
+      assert(document.getElementById('entry-transfer-from')?.closest('[hidden]') !== null, `${label}: transfer section must be hidden`);
+    };
+
+    // 1. Header + New Entry button
+    const headerBtn = document.getElementById('header-quick-add-btn');
+    headerBtn.focus();
+    headerBtn.click();
+    assertExpenseModalOpenState('Header + New Entry');
+
+    document.getElementById('entry-expense-bucket').value = 'cash';
+    document.getElementById('entry-expense-category').value = 'food_mess';
+    document.getElementById('entry-amount').value = '320';
+    document.getElementById('entry-note').value = 'Header Quick Add Lunch';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    const headerSaved = store.getState().ledger.find((e) => e.note === 'Header Quick Add Lunch');
+    assert(headerSaved !== undefined, 'Header + New Entry expense must persist in ledger');
+    assertEqual(headerSaved.type, 'expense', 'Header + New Entry must save type expense (never transfer)');
+    assertEqual(headerSaved.bucket, 'cash');
+    assertEqual(headerSaved.amountPaise, 32000);
+    assertEqual(store.getBalances().cash, 68000);
+    assertEqual(store.getBalances().savings, 50000, 'Savings balance must stay unchanged');
+    assertEqual(document.activeElement, headerBtn, 'Focus restores back to Header + New Entry after save');
+
+    // 2. Sidebar + New Entry button (also verify it clears open drawer flag and keeps Expense active)
+    const shell = document.getElementById('app');
+    shell.classList.add('app-shell--drawer-open');
+    const sidebarBtn = document.getElementById('sidebar-new-tx-btn');
+    sidebarBtn.focus();
+    sidebarBtn.click();
+    assertEqual(shell.classList.contains('app-shell--drawer-open'), false, 'Sidebar CTA closes open drawer');
+    assertExpenseModalOpenState('Sidebar + New Entry');
+
+    document.getElementById('entry-expense-bucket').value = 'upi';
+    document.getElementById('entry-expense-category').value = 'travel';
+    document.getElementById('entry-amount').value = '180';
+    document.getElementById('entry-note').value = 'Sidebar Quick Add Auto';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    const sidebarSaved = store.getState().ledger.find((e) => e.note === 'Sidebar Quick Add Auto');
+    assert(sidebarSaved !== undefined, 'Sidebar + New Entry expense must persist in ledger');
+    assertEqual(sidebarSaved.type, 'expense', 'Sidebar + New Entry must save type expense');
+    assertEqual(sidebarSaved.bucket, 'upi');
+    assertEqual(sidebarSaved.category, 'travel');
+    assertEqual(sidebarSaved.amountPaise, 18000);
+    assertEqual(store.getBalances().upi, 282000);
+    assertEqual(store.getBalances().savings, 50000);
+    assertEqual(document.activeElement, sidebarBtn, 'Focus restores back to Sidebar + New Entry after save');
+
+    // 3. Cancel from header + New Entry closes synchronously and restores focus without modifying ledger
+    const ledgerCountBeforeCancel = store.getState().ledger.length;
+    headerBtn.click();
+    assertExpenseModalOpenState('Header Cancel Check');
+    Array.from(document.querySelectorAll('#modal-root button')).find((b) => b.textContent === 'Cancel').click();
+    assertEqual(document.getElementById('modal-root').children.length, 0);
+    assertEqual(document.activeElement, headerBtn);
+    assertEqual(store.getState().ledger.length, ledgerCountBeforeCancel);
+  } finally {
+    app?.destroy();
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('modal mode API, dashboard quick actions, and edit transaction regression checks', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-19' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 300000,
+    openingSavingsPaise: 50000,
+  });
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    // 1. Defensive openEntryModal() mode resolution checks
+    openEntryModal(store, { mode: 'create', entryType: 'expense' });
+    assertEqual(document.querySelector('#modal-root .segmented__btn--active')?.textContent, 'Expense');
+    assert(document.getElementById('entry-expense-bucket')?.closest('[hidden]') === null);
+    document.getElementById('entry-amount').value = '100';
+    document.getElementById('entry-note').value = 'Mode create expense';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(store.getState().ledger.find((e) => e.note === 'Mode create expense')?.type, 'expense');
+
+    openEntryModal(store, { mode: 'create', entryType: 'income' });
+    assertEqual(document.querySelector('#modal-root .segmented__btn--active')?.textContent, 'Income');
+    assert(document.getElementById('entry-income-kind')?.closest('[hidden]') === null);
+    document.getElementById('entry-amount').value = '250';
+    document.getElementById('entry-note').value = 'Mode create income';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(store.getState().ledger.find((e) => e.note === 'Mode create income')?.type, 'income');
+
+    openEntryModal(store, { mode: 'unknown_mode_value' });
+    assertEqual(document.querySelector('#modal-root .segmented__btn--active')?.textContent, 'Expense');
+    assert(document.getElementById('entry-expense-bucket')?.closest('[hidden]') === null);
+    document.getElementById('entry-amount').value = '50';
+    document.getElementById('entry-note').value = 'Mode fallback expense';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(store.getState().ledger.find((e) => e.note === 'Mode fallback expense')?.type, 'expense');
+
+    // 2. Dashboard Quick Actions (Add Income, Add Expense, Transfer)
+    app.navigate('dashboard');
+    Array.from(document.querySelectorAll('.quick-action')).find((b) => b.textContent.includes('Add Income')).click();
+    assertEqual(document.querySelector('#modal-root .segmented__btn--active')?.textContent, 'Income');
+    assert(document.getElementById('entry-income-bucket')?.closest('[hidden]') === null);
+    document.getElementById('entry-amount').value = '500';
+    document.getElementById('entry-note').value = 'Quick Action Income';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assertEqual(store.getState().ledger.find((e) => e.note === 'Quick Action Income')?.type, 'income');
+
+    Array.from(document.querySelectorAll('.quick-action')).find((b) => b.textContent.includes('Add Expense')).click();
+    assertEqual(document.querySelector('#modal-root .segmented__btn--active')?.textContent, 'Expense');
+    assert(document.getElementById('entry-expense-bucket')?.closest('[hidden]') === null);
+    document.getElementById('entry-expense-bucket').value = 'cash';
+    document.getElementById('entry-amount').value = '120';
+    document.getElementById('entry-note').value = 'Quick Action Expense';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const qaExp = store.getState().ledger.find((e) => e.note === 'Quick Action Expense');
+    assertEqual(qaExp?.type, 'expense');
+    assertEqual(qaExp?.bucket, 'cash');
+
+    Array.from(document.querySelectorAll('.quick-action')).find((b) => b.textContent.includes('Transfer')).click();
+    assertEqual(document.querySelector('#modal-root .segmented__btn--active')?.textContent, 'Transfer');
+    assert(document.getElementById('entry-transfer-from')?.closest('[hidden]') === null);
+    document.getElementById('entry-transfer-from').value = 'upi';
+    document.getElementById('entry-transfer-to').value = 'savings';
+    document.getElementById('entry-amount').value = '400';
+    document.getElementById('entry-note').value = 'Quick Action Save';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const qaTx = store.getState().ledger.find((e) => e.note === 'Quick Action Save');
+    assertEqual(qaTx?.type, 'transfer');
+    assertEqual(qaTx?.transferKind, 'save');
+
+    // 3. Edit existing expense in History preserves Expense tab, updates amount/note/balances
+    app.navigate('history');
+    const row = Array.from(document.querySelectorAll('.tx-row--history')).find((r) =>
+      r.textContent.includes('Quick Action Expense')
+    );
+    assert(row !== undefined, 'Created Quick Action expense must render in History');
+    row.querySelector('button[data-history-action="edit"]').click();
+    assertEqual(document.querySelector('#modal-root .segmented__btn--active')?.textContent, 'Expense');
+    assertEqual(document.getElementById('entry-amount').value, '120');
+
+    const cashBeforeEdit = store.getBalances().cash;
+    document.getElementById('entry-amount').value = '220';
+    document.getElementById('entry-note').value = 'Quick Action Expense Edited';
+    document.querySelector('#modal-root form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    const editedEntry = store.getState().ledger.find((e) => e.id === qaExp.id);
+    assertEqual(editedEntry.type, 'expense');
+    assertEqual(editedEntry.amountPaise, 22000);
+    assertEqual(editedEntry.note, 'Quick Action Expense Edited');
+    assertEqual(store.getBalances().cash, cashBeforeEdit - 10000);
+  } finally {
+    cleanup();
+  }
 });
 
 export async function runFoundationTests() {

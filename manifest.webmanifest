@@ -1,13 +1,13 @@
 {
   "name": "Budget Manager",
   "short_name": "BudgetMgr",
-  "description": "Offline-first student pocket-money tracker for Indian college students.",
+  "description": "Offline-first personal budget, wallet, bills, and savings tracker.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#f6f5f1",
-  "theme_color": "#1b4d3e",
+  "background_color": "#f4f7f5",
+  "theme_color": "#087f5b",
   "icons": [
     {
       "src": "./assets/icons/icon.svg",

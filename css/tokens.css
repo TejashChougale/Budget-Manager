@@ -2,56 +2,57 @@
 [data-theme="light"] {
   color-scheme: light;
 
-  /* Canvas & Surfaces (Warm Paper Off-White & Crisp Solid Cards) */
-  --color-bg: #f6f5f1;
-  --color-bg-subtle: #efede8;
+  /* Canvas & Surfaces (Calm Botanical Off-White & Crisp Solid Fintech Cards) */
+  --color-bg: #f4f7f5;
+  --color-bg-subtle: #eaf0ec;
 
   --color-surface: #ffffff;
-  --color-surface-alt: #faf9f6;
+  --color-surface-alt: #f8fbf9;
   --color-surface-elevated: #ffffff;
-  --color-surface-inset: #efede8;
-  --color-surface-hover: rgba(20, 28, 36, 0.045);
+  --color-surface-inset: #edf3ef;
+  --color-surface-hover: rgba(25, 43, 36, 0.045);
   --color-surface-active: #ffffff;
   --color-hero-bg: #ffffff;
 
-  /* Surface Compatibility Aliases (Zero Blur / Glassmorphism) */
+  /* Surface Compatibility Aliases (Zero Blur / Solid Fintech Surfaces) */
   --color-glass: #ffffff;
   --color-glass-strong: #ffffff;
-  --color-glass-subtle: #f8f7f3;
-  --color-border-glass: #e4e1da;
-  --color-border-hairline: #e5e3dc;
-  --color-border-strong: #cfccc2;
+  --color-glass-subtle: #f7faf8;
+  --color-border-glass: #e6ede9;
+  --color-border-hairline: #e6ede9;
+  --color-border-strong: #cdd9d2;
   --color-input-bg: #ffffff;
-  --color-backdrop: rgba(20, 28, 36, 0.44);
+  --color-backdrop: rgba(17, 28, 24, 0.48);
 
   /* Typography */
-  --color-text: #141c24;
-  --color-text-secondary: #374151;
-  --color-text-muted: #57606a;
-  --color-text-soft: #636c76;
+  --color-text: #192b24;
+  --color-text-secondary: #384d44;
+  --color-text-muted: #52665c;
+  --color-text-soft: #5f7268;
 
-  /* Natural Understated Banking Accents (Pine Green & Steel Navy) */
-  --color-primary: #1b4d3e;
-  --color-primary-hover: #143b2f;
-  --color-primary-text: #1b4d3e;
-  --color-primary-soft: rgba(27, 77, 62, 0.09);
-  --color-primary-border: rgba(27, 77, 62, 0.24);
+  /* Fintech Emerald & Complementary Slate-Teal Accents */
+  --color-primary: #087f5b;
+  --color-primary-hover: #066a4c;
+  --color-primary-text: #066a4c;
+  --color-primary-soft: #e8f4ee;
+  --color-primary-border: rgba(8, 127, 91, 0.25);
   --color-primary-contrast: #ffffff;
-  --color-secondary-accent: #2c5282;
-  --color-accent-gradient: #1b4d3e;
-  --color-focus-ring: rgba(27, 77, 62, 0.2);
+  --color-secondary-accent: #1d5d7a;
+  --color-accent-gradient: #087f5b;
+  --color-focus-ring: rgba(8, 127, 91, 0.22);
 
-  /* Semantic Finance States (Muted Green & Restrained Red) */
-  --color-positive: #166534;
-  --color-positive-solid: #15803d;
-  --color-positive-soft: #ecf6ef;
-  --color-positive-border: #b7dec4;
+  /* Semantic Finance States (High-Contrast Refined Banking Tones) */
+  --color-positive: #087f5b;
+  --color-positive-solid: #087f5b;
+  --color-positive-soft: #e8f4ee;
+  --color-positive-border: #b6decb;
 
   --color-negative: #b91c1c;
   --color-negative-solid: #b91c1c;
   --color-negative-soft: #fdf2f2;
   --color-negative-surface: #fef2f2;
   --color-negative-border: #efc5c5;
+  --color-on-danger: #ffffff;
 
   --color-warning: #92400e;
   --color-warning-solid: #b45309;
@@ -59,35 +60,39 @@
   --color-warning-surface: #fffbeb;
   --color-warning-border: #ead2a0;
 
-  --color-info: #2c5282;
-  --color-info-soft: #edf2f7;
-  --color-info-surface: #f3f6fa;
-  --color-info-border: #cbd5e1;
+  --color-info: #1d5d7a;
+  --color-info-soft: #ebf3f7;
+  --color-info-surface: #f2f7fa;
+  --color-info-border: #c5d9e3;
 
   /* Wallet & Chart Accents */
   --color-wallet-cash: #9a5b13;
-  --color-wallet-cash-bar: #b45309;
-  --color-wallet-upi: #2c5282;
-  --color-wallet-savings: #1b4d3e;
-  --color-track: #e7e5df;
-  --color-bar-fill: #1b4d3e;
+  --color-wallet-cash-bar: #c2781a;
+  --color-wallet-upi: #1d5d7a;
+  --color-wallet-savings: #087f5b;
+  --color-chart-income: #087f5b;
+  --color-chart-expense: #c23b3b;
+  --color-chart-savings: #1d5d7a;
+  --color-track: #e6ede9;
+  --color-bar-fill: #087f5b;
 
   /* Notifications */
-  --color-toast-bg: #141c24;
-  --color-toast-text: #f8fafc;
-  --color-toast-success: #166534;
+  --color-toast-bg: #192b24;
+  --color-toast-text: #f4f7f5;
+  --color-toast-success: #087f5b;
   --color-toast-warning: #92400e;
   --color-toast-danger: #b91c1c;
 
-  /* Restrained Hairline Elevation */
-  --shadow-xs: 0 1px 2px rgba(20, 28, 36, 0.04);
-  --shadow-glass: 0 1px 2px rgba(20, 28, 36, 0.04), 0 1px 3px rgba(20, 28, 36, 0.03);
-  --shadow-nav: 0 -2px 8px rgba(20, 28, 36, 0.05);
-  --shadow-modal: 0 12px 32px rgba(20, 28, 36, 0.14);
+  /* Subtle Fintech Depth & Elevation */
+  --shadow-xs: 0 1px 2px rgba(25, 43, 36, 0.05);
+  --shadow-glass: 0 1px 2px rgba(25, 43, 36, 0.04), 0 4px 12px rgba(25, 43, 36, 0.03);
+  --shadow-card-hover: 0 2px 6px rgba(25, 43, 36, 0.06), 0 8px 20px rgba(25, 43, 36, 0.05);
+  --shadow-nav: 0 -2px 12px rgba(25, 43, 36, 0.06);
+  --shadow-modal: 0 16px 40px rgba(17, 28, 24, 0.16), 0 2px 8px rgba(17, 28, 24, 0.06);
   --blur-glass: none;
 
-  /* Typography, Spacing, Restrained Radii, Motion */
-  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  /* Typography, Spacing, Consistent Radii, Apple-style Motion */
+  --font-sans: "Inter", "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --space-1: 0.25rem;
@@ -104,85 +109,91 @@
   --radius-pill: 999px;
 
   --tap-min: 44px;
-  --transition-fast: 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  --transition-theme: 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --transition-fast: 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  --transition-med: 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  --transition-theme: 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --color-bg: #111315;
-  --color-bg-subtle: #14171a;
+  --color-bg: #111c18;
+  --color-bg-subtle: #15231e;
 
-  --color-surface: #181b1e;
-  --color-surface-alt: #14171a;
-  --color-surface-elevated: #202428;
-  --color-surface-inset: #22262b;
-  --color-surface-hover: rgba(255, 255, 255, 0.055);
-  --color-surface-active: #282d33;
-  --color-hero-bg: #181b1e;
+  --color-surface: #1d2b25;
+  --color-surface-alt: #17241f;
+  --color-surface-elevated: #24352e;
+  --color-surface-inset: #23332c;
+  --color-surface-hover: rgba(237, 245, 239, 0.065);
+  --color-surface-active: #2a3d34;
+  --color-hero-bg: #1d2b25;
 
-  --color-glass: #181b1e;
-  --color-glass-strong: #202428;
-  --color-glass-subtle: #1e2226;
-  --color-border-glass: #2b3036;
-  --color-border-hairline: #292e34;
-  --color-border-strong: #3b424a;
-  --color-input-bg: #14171a;
-  --color-backdrop: rgba(8, 10, 12, 0.72);
+  --color-glass: #1d2b25;
+  --color-glass-strong: #24352e;
+  --color-glass-subtle: #192620;
+  --color-border-glass: #34443b;
+  --color-border-hairline: #34443b;
+  --color-border-strong: #475b50;
+  --color-input-bg: #15211c;
+  --color-backdrop: rgba(8, 14, 11, 0.74);
 
-  --color-text: #f0f2f4;
-  --color-text-secondary: #cbd2d9;
-  --color-text-muted: #9aa3ad;
-  --color-text-soft: #9aa3ad;
+  --color-text: #edf5ef;
+  --color-text-secondary: #c9dad0;
+  --color-text-muted: #a3b2a9;
+  --color-text-soft: #96a89e;
 
-  --color-primary: #235c4a;
-  --color-primary-hover: #2b6f5a;
-  --color-primary-text: #7bc0a6;
-  --color-primary-soft: rgba(123, 192, 166, 0.14);
-  --color-primary-border: rgba(123, 192, 166, 0.3);
-  --color-primary-contrast: #ffffff;
+  --color-primary: #68c99c;
+  --color-primary-hover: #7fd4ad;
+  --color-primary-text: #68c99c;
+  --color-primary-soft: rgba(104, 201, 156, 0.14);
+  --color-primary-border: rgba(104, 201, 156, 0.3);
+  --color-primary-contrast: #0d1f18;
   --color-secondary-accent: #7fa6d1;
-  --color-accent-gradient: #235c4a;
-  --color-focus-ring: rgba(123, 192, 166, 0.3);
+  --color-accent-gradient: #68c99c;
+  --color-focus-ring: rgba(104, 201, 156, 0.32);
 
-  --color-positive: #5eba84;
-  --color-positive-solid: #235c4a;
-  --color-positive-soft: rgba(94, 186, 132, 0.14);
-  --color-positive-border: rgba(94, 186, 132, 0.3);
+  --color-positive: #68c99c;
+  --color-positive-solid: #087f5b;
+  --color-positive-soft: rgba(104, 201, 156, 0.14);
+  --color-positive-border: rgba(104, 201, 156, 0.3);
 
-  --color-negative: #e07272;
+  --color-negative: #e57979;
   --color-negative-solid: #b91c1c;
-  --color-negative-soft: rgba(224, 114, 114, 0.15);
+  --color-negative-soft: rgba(229, 121, 121, 0.15);
   --color-negative-surface: rgba(185, 28, 28, 0.18);
-  --color-negative-border: rgba(224, 114, 114, 0.32);
+  --color-negative-border: rgba(229, 121, 121, 0.34);
+  --color-on-danger: #ffffff;
 
-  --color-warning: #d4a054;
+  --color-warning: #dfb062;
   --color-warning-solid: #b45309;
-  --color-warning-soft: rgba(212, 160, 84, 0.15);
+  --color-warning-soft: rgba(223, 176, 98, 0.15);
   --color-warning-surface: rgba(146, 64, 14, 0.22);
-  --color-warning-border: rgba(212, 160, 84, 0.32);
+  --color-warning-border: rgba(223, 176, 98, 0.34);
 
   --color-info: #7fa6d1;
-  --color-info-soft: rgba(127, 166, 209, 0.14);
-  --color-info-surface: rgba(44, 82, 130, 0.24);
-  --color-info-border: rgba(127, 166, 209, 0.3);
+  --color-info-soft: rgba(127, 166, 209, 0.15);
+  --color-info-surface: rgba(29, 93, 122, 0.25);
+  --color-info-border: rgba(127, 166, 209, 0.32);
 
-  --color-wallet-cash: #d4a054;
-  --color-wallet-cash-bar: #c98a36;
+  --color-wallet-cash: #dfb062;
+  --color-wallet-cash-bar: #d49d46;
   --color-wallet-upi: #7fa6d1;
-  --color-wallet-savings: #7bc0a6;
-  --color-track: #2b3036;
-  --color-bar-fill: #4f947c;
+  --color-wallet-savings: #68c99c;
+  --color-chart-income: #68c99c;
+  --color-chart-expense: #e57979;
+  --color-chart-savings: #7fa6d1;
+  --color-track: #2b3b32;
+  --color-bar-fill: #68c99c;
 
-  --color-toast-bg: #202428;
-  --color-toast-text: #f0f2f4;
-  --color-toast-success: #166534;
+  --color-toast-bg: #24352e;
+  --color-toast-text: #edf5ef;
+  --color-toast-success: #0e6f50;
   --color-toast-warning: #92400e;
   --color-toast-danger: #991b1b;
 
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-glass: 0 1px 2px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.2);
-  --shadow-nav: 0 -2px 10px rgba(0, 0, 0, 0.36);
-  --shadow-modal: 0 14px 36px rgba(0, 0, 0, 0.5);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-glass: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px rgba(0, 0, 0, 0.22);
+  --shadow-card-hover: 0 4px 12px rgba(0, 0, 0, 0.34), 0 10px 24px rgba(0, 0, 0, 0.26);
+  --shadow-nav: 0 -2px 12px rgba(0, 0, 0, 0.38);
+  --shadow-modal: 0 18px 44px rgba(0, 0, 0, 0.54);
 }

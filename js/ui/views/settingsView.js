@@ -13,6 +13,7 @@ import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
 import { getActivePeriod, getSortedPeriods } from '../../domain/periods.js';
 import { selectRecurringHistoryViewModel } from '../../state/selectors.js';
 import { previewBackupJSON, parseAndValidateCSVImport } from '../../storage/backup.js';
+import { applyRouteEntrance } from '../animate.js';
 import { downloadBlob, el, showToast } from '../dom.js';
 import {
   BUCKET_LABELS,
@@ -328,6 +329,7 @@ export function renderSettingsView(
     themeController = null,
     onCleanup,
     onSettingsUiChange,
+    animateEntrance = false,
   } = {}
 ) {
   const state = store.getState();
@@ -1039,7 +1041,7 @@ export function renderSettingsView(
                 'aria-label': `Move ${sc.name} up`,
                 onClick: () => store.moveQuickSpendShortcut(sc.id, 'up'),
               },
-              '↑'
+              createIcon('arrowUp', 13)
             ),
             el(
               'button',
@@ -1050,7 +1052,7 @@ export function renderSettingsView(
                 'aria-label': `Move ${sc.name} down`,
                 onClick: () => store.moveQuickSpendShortcut(sc.id, 'down'),
               },
-              '↓'
+              createIcon('arrowDown', 13)
             ),
             el(
               'button',
@@ -1600,7 +1602,7 @@ export function renderSettingsView(
 
   const stackEl = el(
     'div',
-    { className: 'settings-stack' },
+    { className: `settings-stack${animateEntrance ? ' bm-page-enter' : ''}` },
     prefsForm,
     appearanceCard,
     shortcutsCard,
@@ -1612,5 +1614,6 @@ export function renderSettingsView(
   if (appearanceCard?._cleanup) {
     stackEl._cleanup = appearanceCard._cleanup;
   }
+  applyRouteEntrance(stackEl, { animateEntrance });
   return stackEl;
 }

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#f6f5f1">
-  <meta name="description" content="Offline-first student pocket-money tracker for Indian college students.">
+  <meta name="theme-color" content="#f4f7f5">
+  <meta name="description" content="Offline-first personal budget, wallet, bills, and savings tracker.">
   <title>Budget Manager</title>
   <script>
     (function () {
@@ -26,7 +26,7 @@
       document.documentElement.dataset.theme = resolved;
       document.documentElement.dataset.themePreference = pref;
       var meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', isDark ? '#111315' : '#f6f5f1');
+      if (meta) meta.setAttribute('content', isDark ? '#111c18' : '#f4f7f5');
     })();
   </script>
   <link rel="icon" type="image/svg+xml" href="assets/icons/icon.svg">
@@ -38,24 +38,57 @@
   <link rel="stylesheet" href="css/components.css">
 </head>
 <body>
-  <div id="app" class="app-shell">
-    <header class="app-header">
-      <div class="app-header__inner">
-        <div class="app-header__brand">
-          <span class="brand-dot" aria-hidden="true"></span>
-          <span class="app-header__title">Budget Manager</span>
+  <div id="app" class="app-shell app-shell--sidebar">
+    <aside id="app-sidebar" class="app-sidebar" aria-label="Primary sidebar">
+      <div class="sidebar-top">
+        <div class="sidebar-brand">
+          <span class="brand-mark" aria-hidden="true">₹</span>
+          <div class="sidebar-brand__text">
+            <span class="sidebar-brand__name">Budget Manager</span>
+            <span class="sidebar-brand__sub">Personal Ledger</span>
+          </div>
         </div>
-        <div id="header-actions" class="app-header__actions">
-          <nav id="top-nav" class="top-nav" aria-label="Primary navigation"></nav>
-          <div id="theme-toggle-mount"></div>
-        </div>
+        <button
+          id="sidebar-toggle-btn"
+          type="button"
+          class="sidebar-collapse-btn"
+          aria-label="Toggle sidebar navigation"
+          aria-expanded="true"
+          title="Collapse or expand navigation"
+        ></button>
       </div>
-    </header>
+      <button id="sidebar-new-tx-btn" type="button" class="btn btn--primary btn--sm sidebar-cta"></button>
+      <nav id="side-nav" class="side-nav" aria-label="Main navigation"></nav>
+      <div id="sidebar-footer" class="sidebar-footer"></div>
+    </aside>
 
-    <main id="app-main" class="app-main"></main>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+    <div class="app-workspace">
+      <header class="app-header">
+        <div class="app-header__inner">
+          <div class="app-header__brand">
+            <span class="brand-dot" aria-hidden="true"></span>
+            <span class="app-header__title">Budget Manager</span>
+          </div>
+          <div class="app-header__context">
+            <span id="header-page-title" class="app-header__page-title">Dashboard</span>
+            <span id="header-period-chip" class="period-chip" hidden></span>
+          </div>
+          <div id="header-actions" class="app-header__actions">
+            <nav id="top-nav" class="top-nav" aria-label="Primary navigation"></nav>
+            <button id="header-quick-add-btn" type="button" class="btn btn--primary btn--sm header-quick-add-btn"></button>
+            <div id="theme-toggle-mount"></div>
+          </div>
+        </div>
+      </header>
+
+      <main id="app-main" class="app-main"></main>
+    </div>
 
     <nav id="bottom-nav" class="bottom-nav" aria-label="Mobile navigation" hidden></nav>
     <div id="modal-root"></div>
+    <div id="modal-closing-layer" aria-hidden="true"></div>
     <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
   </div>
   <script type="module" src="js/app.js"></script>

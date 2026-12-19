@@ -8,6 +8,7 @@ import {
   prepareHistorySearchContext,
   selectHistoryResults,
 } from '../../state/selectors.js';
+import { applyRouteEntrance } from '../animate.js';
 import { el, showToast } from '../dom.js';
 import {
   CATEGORY_LABELS,
@@ -88,15 +89,26 @@ function resolveDisplayMetaPart(part, note) {
 
 /**
  * Renders the Transaction History view with live search, advanced filters,
- * sorting, incremental pagination, date grouping, edit, and two-step delete.
+ * sorting, incremental pagination, date grouping, edit, duplicate, and two-step delete.
  * @param {object} store
  * @param {{
  *   onOpenEntryModal: (opts: object) => void,
  *   filterState?: object,
- *   onFilterChange?: (next: object) => void
+ *   onFilterChange?: (next: object) => void,
+ *   animateEntrance?: boolean,
+ *   newlyAddedEntryId?: string | null
  * }} opts
  */
-export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilterChange } = {}) {
+export function renderHistoryView(
+  store,
+  {
+    onOpenEntryModal,
+    filterState,
+    onFilterChange,
+    animateEntrance = false,
+    newlyAddedEntryId = null,
+  } = {}
+) {
   const today = store.getToday();
   let state = store.getState();
   let historyContext = prepareHistorySearchContext(state);
@@ -108,7 +120,9 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
 
   let confirmDeleteId = null;
 
-  const root = el('section', { className: 'history-layout' });
+  const root = el('section', {
+    className: `history-layout${animateEntrance ? ' bm-page-enter' : ''}`,
+  });
   const listMount = el('div', { className: 'history-groups' });
   const resultsCountEl = el('span', { className: 'history-results-count', 'aria-live': 'polite' });
   const validationNoteEl = el('div', {
@@ -248,6 +262,7 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
 
   function renderTransactionRow({ entry, info, permissions, metaLabel, metaParts }, showInlineDate) {
     const isConfirming = confirmDeleteId === entry.id;
+    const isNew = Boolean(newlyAddedEntryId && entry.id === newlyAddedEntryId);
     const actionsEl = el('div', { className: 'tx-actions' });
 
     if (permissions.editable || permissions.deletable || permissions.duplicable) {
@@ -401,7 +416,7 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     return el(
       'div',
       {
-        className: `tx-row tx-row--history${isConfirming && permissions.deletable ? ' tx-row--confirming' : ''}`,
+        className: `tx-row tx-row--history${isConfirming && permissions.deletable ? ' tx-row--confirming' : ''}${isNew ? ' tx-row--entering' : ''}`,
         'data-entry-id': entry.id,
       },
       el('span', { className: `tx-icon tx-icon--${info.tone}` }, createIcon(info.icon, 16)),
@@ -472,6 +487,7 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
         el(
           'div',
           { className: 'glass-card empty-state' },
+          el('div', { className: 'empty-state__icon' }, createIcon(hasAny ? 'search' : 'history', 20)),
           el('h3', {}, hasAny ? 'No matching transactions' : 'No transactions yet'),
           el(
             'p',
@@ -515,8 +531,17 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
       card.appendChild(
         el(
           'div',
-          { className: 'history-group__date' },
-          group.date ? formatDateGroupLabel(group.date, today) : sortTitle
+          { className: 'history-group__head' },
+          el(
+            'div',
+            { className: 'history-group__date' },
+            group.date ? formatDateGroupLabel(group.date, today) : sortTitle
+          ),
+          el(
+            'span',
+            { className: 'history-group__count tabular' },
+            `${group.items.length} ${group.items.length === 1 ? 'entry' : 'entries'}`
+          )
         )
       );
 
@@ -823,7 +848,12 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     el(
       'div',
       { className: 'card-head' },
-      el('h1', { className: 'page-title' }, 'Transaction History'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        createIcon('history', 18),
+        el('h1', { className: 'page-title' }, 'Transaction History')
+      ),
       el(
         'button',
         {
@@ -838,7 +868,12 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
     el(
       'div',
       { className: 'history-search-row' },
-      searchInput,
+      el(
+        'div',
+        { className: 'history-search-wrap' },
+        el('span', { className: 'history-search-wrap__icon' }, createIcon('search', 16)),
+        searchInput
+      ),
       el('div', { className: 'history-search-controls' }, sortSelect, toggleAdvBtn)
     ),
     advancedPanel,
@@ -848,5 +883,6 @@ export function renderHistoryView(store, { onOpenEntryModal, filterState, onFilt
 
   root.append(filterCard, listMount);
   renderGroups();
+  applyRouteEntrance(root, { animateEntrance });
   return root;
 }
