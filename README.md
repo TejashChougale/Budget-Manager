@@ -1,6 +1,6 @@
 # Budget Manager 💰
 
-A simple, privacy-focused personal finance web application for tracking everyday expenses, managing allowances and bills, planning savings, and settling shared costs.
+A modern, privacy-focused, offline-first personal finance web application for tracking expenses, income, and transfers, monitoring budgets and recurring bills, analyzing spending patterns, planning savings goals, and settling shared costs.
 
 **[🌐 Live Application](https://tejashchougale.github.io/Budget-Manager/)**
 
@@ -8,41 +8,41 @@ A simple, privacy-focused personal finance web application for tracking everyday
 
 ## ✨ Features
 
-### 💳 Everyday Money Management
-- **Expense Tracking & Categorization:** Record daily expenses across structured categories in rupee (`₹`) precision.
-- **Cash & UPI Wallets:** Monitor Cash and UPI balances separately alongside your Savings wallet and daily Safe-to-Spend limit.
-- **Quick Spend:** Log frequent expenses rapidly using One-Tap Spend chips and quick category shortcuts.
-- **Income Tracking:** Record allowances and additional income, and monitor available funds.
-- **Budget Management:** Configure period allowances, manage fixed monthly bills, and handle cycle rollover preferences.
+### 🖥️ Dashboard & Interface
+- **Redesigned Fintech Dashboard:** Clear financial hierarchy showing daily **Safe-to-Spend**, a daily spending progress ring, Cash/UPI/Savings wallet cards, period cash flow, monthly summaries, savings goals, recurring due items, and recent transactions.
+- **Consistent Multi-Route Navigation:** Unified navigation across **Dashboard**, **Analytics**, **Bills & Splits**, **History**, and **Settings**, paired with `+ New Entry` quick-add actions in the header and sidebar and Quick Actions on the dashboard.
+- **Responsive Multi-Device Layouts:** Collapsible desktop sidebar, compact tablet icon rail with expandable overlay drawer, and fixed mobile bottom navigation bar.
+- **Light, Dark & System Themes:** Pre-paint theme initialization prevents flash of wrong theme, with an instant header toggle and Settings selector persisted independently of financial data.
 
-### 🔄 Recurring Transactions & Shared Expenses
-- **Recurring Transaction Schedules:** Create and manage recurring expense, income, and allowance schedules.
-- **Confirm or Skip Due Entries:** Process or skip scheduled entries from the dashboard while keeping rule history intact.
-- **Friend Expense Splits:** Record shared expenses and split amounts owed by friends.
-- **Repayments & Settlements:** Track partial or full repayments and monitor pending settlements and outstanding balances.
+### 📊 Analytics & Spending Insights
+- **Period KPIs & Interactive Switching:** Switch cleanly across active and closed budget cycles to inspect **Total Income**, **Total Expenses**, **Budget Remaining**, and **Savings Balance**.
+- **Visual SVG Spending Charts:** Explore **Income, Expenses & Savings** across periods, **Daily Spending Trend** with daily limit markers, **Category Distribution** donut breakdowns, Cash vs. UPI split ratios, and **Spending by Day of Week** bars.
+- **Spending Streaks & Insights:** Track completed **Within-Budget** and **No-Spend** day streaks alongside automated period insights and monthly PDF summary export.
 
-### 🎯 Savings & Insights
-- **Savings Goals:** Create target goals, allocate savings funds, and track progress.
-- **Spending Streaks:** Track completed **No-Spend Days** and **Within-Budget** streaks.
-- **Monthly Spending Insights:** Review top spending categories, highest spending weekday, Cash vs. UPI split ratios, category breakdowns, and monthly PDF summaries.
+### 💳 Transactions, Budgets & Recurring Schedules
+- **Expense & Income Tracking:** Record expenses, allowances, extra income, and transfers across structured categories in rupee (`₹`) precision, and edit, duplicate, or delete transactions in History.
+- **Cash & UPI Wallets:** Monitor spendable **Cash** and **UPI** balances separately alongside your **Savings** wallet and **Protected Reserve**.
+- **Quick Spend & Quick-Add:** Log frequent expenses rapidly using One-Tap Spend chips, category shortcuts, Quick Actions, or the header and sidebar `+ New Entry` controls.
+- **Budgets & Fixed Monthly Bills:** Configure cycle start days, expected monthly allowances, rollover modes, and fixed monthly bills with live budget utilization and reserve shortfall tracking in **Bills & Splits**.
+- **Recurring Transaction Schedules:** Create and manage recurring expense, income, and allowance schedules, confirming or skipping due occurrences while keeping rule history intact.
+- **Shared Expenses & Settlements:** Split expenses with friends and track partial or full repayments and pending balances.
+- **Savings Goals:** Create target goals, allocate savings funds, and monitor progress bars.
 
-### 🔎 Transaction Search & Filters
-- **Search Transaction Details:** Search case-insensitively across notes, categories, wallet labels, titles, split friend names, and `Recurring` / `Split` indicators.
-- **Multi-Criteria Filters:** Filter by transaction type, wallet, category, and budget cycle or custom date range.
-- **Amount Bounds & Combined Filtering:** Set minimum and maximum amount filters (`₹`) and combine search with active filters.
-- **Sorting & Pagination:** Sort results by newest, oldest, highest amount, or lowest amount, and load additional entries cleanly with pagination.
-- **Matching Totals & Reset:** View matching transaction counts and clear all active filters in one action.
+### 🔎 Transaction Search, Filtering & Sorting
+- **Search Transaction Details:** Search case-insensitively across notes, categories, wallet labels, titles, split friend names, and `Recurring` / `Split` indicators without cross-field false positives.
+- **Multi-Criteria Filters:** Filter by transaction type, wallet, category, and budget cycle preset or custom date range.
+- **Amount Bounds & Validation:** Filter by minimum and maximum amounts (`₹`) with simultaneous inline validation messages for invalid dates, amounts, or inverted ranges.
+- **Sorting, Pagination & Totals:** Sort by newest, oldest, highest amount, or lowest amount, view matching counts, load entries incrementally, and clear all active filters in one click.
 
-### 🎨 Modern Interface
-- **Fintech-Inspired Dashboard:** Clean, readable visual hierarchy for balances, period summaries, charts, and recent activity.
-- **Light, Dark & System Themes:** Switch themes from the header toggle or Settings and persist your appearance preference separately across visits.
-- **Responsive Layouts:** Adapted for mobile, tablet, and desktop screen sizes.
-- **Keyboard Accessibility:** Clear focus styling, keyboard-friendly navigation and toggle controls, and ARIA status feedback.
+### ✨ Animations & Accessibility
+- **Subtle Motion & Transitions:** Subtle route-entry stagger transitions, chart bar animations, toast exit transitions, and non-blocking modal closing transitions.
+- **`prefers-reduced-motion` Support:** Both CSS media rules and JavaScript animation helpers respect `prefers-reduced-motion: reduce`.
+- **Keyboard & Screen-Reader Accessibility:** Visible `:focus-visible` outlines, modal focus trapping with `Escape`/backdrop focus restoration, and accurate ARIA states (`aria-pressed`, `aria-expanded`, `aria-current`, `aria-invalid`, `role="progressbar"`, and live status feedback).
 
-### 📦 Data Management
-- **JSON Export & Restore:** Export complete application backups as JSON and restore them with validation checks.
-- **CSV Export:** Download transaction history in CSV format.
-- **Local Browser Storage:** Store records directly in your browser without creating an account.
+### 📦 Data Management & Backups
+- **JSON Export & Restore:** Export complete application snapshots as JSON and restore them with schema migration and validation checks.
+- **CSV Export & Import:** Export transaction logs and import validated CSV records into an active state.
+- **Monthly PDF Reports:** Generate offline monthly summary PDF reports directly in the browser.
 
 ---
 
@@ -50,29 +50,29 @@ A simple, privacy-focused personal finance web application for tracking everyday
 
 | Technology | Purpose |
 |---|---|
-| HTML5 | Application structure |
-| CSS3 | Responsive design, themes, and styling |
-| Vanilla JavaScript | Application logic |
-| JavaScript ES Modules | Modular code organization |
-| LocalStorage | Local financial data and preferences |
-| Service Workers | App shell caching for available offline resources |
-| Web App Manifest | Application metadata |
+| HTML5 | Application shell and semantic views |
+| CSS3 | Responsive layouts, Light/Dark theme tokens, and motion |
+| Vanilla JavaScript | Financial domain rules, state store, SVG charts, and views |
+| JavaScript ES Modules | Zero-bundler modular code organization |
+| LocalStorage | Client-side financial data and UI preference persistence |
+| Service Workers | Application shell asset caching for offline availability |
+| Web App Manifest | Installable PWA metadata and theme colors |
 
-The application runs with zero external frameworks or build tools. The Service Worker caches the application shell and serves cached resources when available; some resources may still require an internet connection.
+The application runs with zero external frameworks, fonts, or build tools. The Service Worker (`sw.js`) precaches the application shell assets (`APP_SHELL_ASSETS`) and serves matching cached resources when available; uncached requests or browser actions requiring connectivity remain dependent on network availability.
 
 ---
 
-## 🔐 Privacy & Data Storage
+## 🔐 Privacy & Offline Storage
 
-Budget Manager keeps your records in your own browser:
+Budget Manager keeps your financial data on your own device:
 
-- No account or login is required.
-- Financial records are stored in browser LocalStorage.
-- No cloud synchronization is configured.
-- The application does not use a project backend to store financial records.
-- JSON backup and restore are available.
+- **No Account or Login Required:** Start using the application immediately with zero authentication setup.
+- **Browser LocalStorage:** Financial records, periods, budgets, and preferences are stored locally in browser `LocalStorage`.
+- **No Configured Cloud Sync:** There is no remote database or automatic cloud synchronization configured.
+- **Service Worker Caching:** Cached application shell resources support reloading previously visited assets offline; full offline availability still depends on prior asset caching and browser support.
+- **Backup & Restore Controls:** Export and restore full JSON backups whenever moving browsers or clearing storage.
 
-> **Important:** Anyone with access to your browser profile may be able to access locally stored records. Clearing browser data or site storage can permanently remove them. Export regular backups.
+> **Important:** Anyone with access to your browser profile can access locally stored records, and clearing site data can permanently remove them. Export regular JSON backups.
 
 ---
 
@@ -90,7 +90,7 @@ Then open in your browser:
 http://localhost:8000
 ```
 
-Budget Manager uses JavaScript ES Modules and should be served over HTTP rather than opened directly as a local file.
+Budget Manager uses JavaScript ES Modules and must be served over HTTP rather than opened directly via `file://`.
 
 ---
 
@@ -100,14 +100,14 @@ The repository includes a browser-based test runner at:
 
 `http://localhost:8000/tests/test-runner.html`
 
-To inspect the automated test suite locally:
+To run the automated test suite locally:
 
-1. Start the local HTTP server (`python -m http.server 8000`).
+1. Start a local HTTP server (`python -m http.server 8000`).
 2. Open `http://localhost:8000/tests/test-runner.html` in your browser.
 
-**Latest recorded automated test result:** **67/67 tests passed, 0 failures.** *(Recorded baseline result; not re-executed during this documentation update.)*
+**Latest reported automated test suite result:** **100/100 tests passed, 0 failures.** *(Latest reported result from `tests/domain.test.js` via `tests/test-runner.html` covering automated domain calculations, storage/recovery checks, UI component tests, accessibility assertions, and Quick-Add modal checks; not rerun during this documentation-only update.)*
 
-Modern UI validation was also performed separately across major application routes, Light/Dark/System themes, and responsive viewport sizes.
+Separate browser end-to-end workflow and visual layout checks were also performed across application routes, Light/Dark/System themes, responsive viewports, and Service Worker offline reloading outside the 100-test suite runner.
 
 ---
 
@@ -117,21 +117,56 @@ Modern UI validation was also performed separately across major application rout
 Budget-Manager/
 ├── assets/
 │   └── icons/
+│       └── icon.svg
 ├── css/
 │   ├── tokens.css
 │   ├── base.css
 │   ├── layout.css
 │   └── components.css
+├── docs/
+│   └── service-worker-update-lifecycle.md
 ├── js/
 │   ├── domain/
+│   │   ├── analytics.js
+│   │   ├── balances.js
+│   │   ├── constants.js
+│   │   ├── dates.js
+│   │   ├── fixedExpenses.js
+│   │   ├── goals.js
+│   │   ├── money.js
+│   │   ├── periods.js
+│   │   ├── recurring.js
+│   │   ├── safeToSpend.js
+│   │   ├── splits.js
+│   │   └── validation.js
 │   ├── state/
+│   │   ├── selectors.js
+│   │   └── store.js
 │   ├── storage/
+│   │   ├── backup.js
+│   │   ├── migrations.js
+│   │   ├── pdfReport.js
+│   │   └── storageAdapter.js
 │   ├── ui/
+│   │   ├── modals/
+│   │   │   └── entryModal.js
+│   │   ├── views/
+│   │   │   ├── analyticsView.js
+│   │   │   ├── billsView.js
+│   │   │   ├── dashboardView.js
+│   │   │   ├── historyView.js
+│   │   │   ├── onboardingView.js
+│   │   │   └── settingsView.js
+│   │   ├── animate.js
+│   │   ├── charts.js
+│   │   ├── dom.js
+│   │   ├── formatters.js
+│   │   ├── icons.js
+│   │   └── theme.js
 │   └── app.js
 ├── tests/
 │   ├── domain.test.js
 │   └── test-runner.html
-├── docs/
 ├── index.html
 ├── manifest.webmanifest
 ├── sw.js
