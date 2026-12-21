@@ -117,7 +117,7 @@ export function renderAnalyticsView(
         el(
           'div',
           { className: 'card-title-wrap' },
-          createIcon('analytics', 18),
+          el('span', { className: 'card-badge card-badge--violet' }, createIcon('analytics', 16)),
           el('h1', { className: 'page-title' }, `Analytics · ${report.monthYearLabel}`)
         ),
         el(
@@ -160,7 +160,7 @@ export function renderAnalyticsView(
     className: `metric-box__val tabular ${report.remainingBudgetPaise < 0 ? 'text-danger' : ''}`,
   });
   animateCountUpPaise(remValEl, report.remainingBudgetPaise, fmt, { shouldAnimate: animateEntrance });
-  const savingsValEl = el('strong', { className: 'metric-box__val tabular' });
+  const savingsValEl = el('strong', { className: 'metric-box__val tabular text-savings' });
   animateCountUpPaise(savingsValEl, report.savingsSnapshot.totalSavingsPaise, fmtExact, {
     shouldAnimate: animateEntrance,
   });
@@ -174,7 +174,7 @@ export function renderAnalyticsView(
         { className: 'analytics-kpis' },
         el(
           'div',
-          { className: 'metric-box' },
+          { className: 'metric-box metric-box--income' },
           el('span', { className: 'metric-box__label' }, 'Total Income'),
           incomeValEl,
           el(
@@ -185,14 +185,14 @@ export function renderAnalyticsView(
         ),
         el(
           'div',
-          { className: 'metric-box' },
+          { className: 'metric-box metric-box--expense' },
           el('span', { className: 'metric-box__label' }, 'Total Expenses'),
           spentValEl,
           el('span', { className: 'metric-box__sub' }, 'Variable + Fixed bills (net of refunds)')
         ),
         el(
           'div',
-          { className: 'metric-box' },
+          { className: `metric-box ${report.remainingBudgetPaise < 0 ? 'metric-box--expense' : 'metric-box--budget'}` },
           el('span', { className: 'metric-box__label' }, 'Budget Remaining'),
           remValEl,
           el(
@@ -203,7 +203,7 @@ export function renderAnalyticsView(
         ),
         el(
           'div',
-          { className: 'metric-box' },
+          { className: 'metric-box metric-box--savings' },
           el('span', { className: 'metric-box__label' }, 'Savings Balance'),
           savingsValEl,
           el(
@@ -242,11 +242,16 @@ export function renderAnalyticsView(
 
   const comparisonCard = el(
     'section',
-    { className: 'glass-card' },
+    { className: 'glass-card card-accent--emerald' },
     el(
       'div',
       { className: 'card-head' },
-      el('h2', { className: 'card-title' }, 'Income, Expenses & Savings Across Periods'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--emerald' }, createIcon('income', 15)),
+        el('h2', { className: 'card-title' }, 'Income, Expenses & Savings Across Periods')
+      ),
       el('span', { className: 'field-hint' }, `Last ${historyPeriods.length} ${historyPeriods.length === 1 ? 'period' : 'periods'}`)
     ),
     createIncomeExpenseBarChart({
@@ -271,13 +276,18 @@ export function renderAnalyticsView(
 
   const dailyCard = el(
     'section',
-    { className: 'glass-card' },
+    { className: 'glass-card card-accent--violet' },
     el(
       'div',
       { className: 'card-head' },
-      el('h2', { className: 'card-title' }, 'Daily Spending Trend'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--violet' }, createIcon('analytics', 15)),
+        el('h2', { className: 'card-title' }, 'Daily Spending Trend')
+      ),
       report.highestSpendingDay
-        ? el('span', { className: 'pill pill--neutral tabular' }, `Peak ${fmt(report.highestSpendingDay.amountPaise)}`)
+        ? el('span', { className: 'pill pill--analytics tabular' }, `Peak ${fmt(report.highestSpendingDay.amountPaise)}`)
         : null
     ),
     createDailySpendingChart({ days: dailyChartDays, dailyCapPaise: activeDailyCap, fmt })
@@ -286,11 +296,16 @@ export function renderAnalyticsView(
   // Category Breakdown Donut Card
   const catCard = el(
     'section',
-    { className: 'glass-card' },
+    { className: 'glass-card card-accent--blue' },
     el(
       'div',
       { className: 'card-head' },
-      el('h2', { className: 'card-title' }, 'Category Distribution'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--blue' }, createIcon('target', 15)),
+        el('h2', { className: 'card-title' }, 'Category Distribution')
+      ),
       el('span', { className: 'field-hint tabular' }, fmt(report.totalExpensesPaise))
     ),
     createCategoryDonutChart({
@@ -341,13 +356,18 @@ export function renderAnalyticsView(
 
   const weekdayCard = el(
     'section',
-    { className: 'glass-card' },
+    { className: 'glass-card card-accent--amber' },
     el(
       'div',
       { className: 'card-head' },
-      el('h2', { className: 'card-title' }, 'Spending by Day of Week'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--amber' }, createIcon('calendar', 15)),
+        el('h2', { className: 'card-title' }, 'Spending by Day of Week')
+      ),
       report.highestWeekday
-        ? el('span', { className: 'pill pill--accent' }, report.highestWeekday.weekdayName)
+        ? el('span', { className: 'pill pill--budget' }, report.highestWeekday.weekdayName)
         : null
     ),
     rankedWeekdays.length === 0
@@ -355,7 +375,7 @@ export function renderAnalyticsView(
       : el(
           'div',
           { className: 'category-bars' },
-          ...rankedWeekdays.map(([wd, amt]) =>
+          ...rankedWeekdays.map(([wd, amt], idx) =>
             el(
               'div',
               { className: 'category-bar' },
@@ -370,7 +390,7 @@ export function renderAnalyticsView(
                 { className: 'category-bar__track' },
                 el('div', {
                   className: 'category-bar__fill',
-                  style: `width: ${Math.max(4, Math.round((amt / maxWeekdayAmt) * 100))}%`,
+                  style: `width: ${Math.max(4, Math.round((amt / maxWeekdayAmt) * 100))}%; --cat-color: var(--color-cat-${(idx % 6) + 1})`,
                 })
               )
             )
@@ -405,11 +425,16 @@ export function renderAnalyticsView(
 
   const insightsCard = el(
     'section',
-    { className: 'glass-card analytics-card--wide' },
+    { className: 'glass-card analytics-card--wide card-accent--violet' },
     el(
       'div',
       { className: 'card-head' },
-      el('h2', { className: 'card-title' }, 'Period Insights')
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--violet' }, createIcon('info', 15)),
+        el('h2', { className: 'card-title' }, 'Period Insights')
+      )
     ),
     el(
       'div',

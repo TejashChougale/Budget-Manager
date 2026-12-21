@@ -4,12 +4,12 @@ import { el } from './dom.js';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const DONUT_PALETTE = Object.freeze([
-  'var(--color-primary)',
-  'var(--color-wallet-upi)',
-  'var(--color-wallet-cash-bar)',
-  'var(--color-negative)',
-  'var(--color-text-muted)',
-  'var(--color-warning-solid)',
+  'var(--color-cat-1)',
+  'var(--color-cat-2)',
+  'var(--color-cat-3)',
+  'var(--color-cat-4)',
+  'var(--color-cat-5)',
+  'var(--color-cat-6)',
 ]);
 
 function svgEl(tag, attrs = {}, ...children) {
@@ -327,7 +327,7 @@ export function createDailySpendingChart({ days, dailyCapPaise = null, fmt }) {
       width: Number(barW.toFixed(1)),
       height: Number(h.toFixed(1)),
       rx: 3,
-      fill: isOverCap ? 'var(--color-chart-expense)' : 'var(--color-primary)',
+      fill: isOverCap ? 'var(--color-chart-expense)' : 'var(--color-chart-analytics)',
     });
     rect.style.setProperty('--bar-index', String(idx));
     group.appendChild(rect);

@@ -107,6 +107,22 @@ a,
   color: var(--color-positive);
 }
 
+.text-savings {
+  color: var(--color-savings);
+}
+
+.text-transfer {
+  color: var(--color-transfer);
+}
+
+.text-analytics {
+  color: var(--color-analytics);
+}
+
+.text-budget {
+  color: var(--color-budget);
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

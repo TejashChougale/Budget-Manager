@@ -310,7 +310,7 @@ export function renderDashboardView(
       el(
         'span',
         {
-          className: 'streak-badge',
+          className: 'streak-badge streak-badge--budget',
           title: 'Consecutive completed days up to yesterday with net eligible spending within that day’s safe daily limit.',
         },
         createIcon('flame', 13),
@@ -320,7 +320,7 @@ export function renderDashboardView(
       el(
         'span',
         {
-          className: 'streak-badge',
+          className: 'streak-badge streak-badge--nospend',
           title: 'Consecutive completed days up to yesterday with ₹0 net eligible spending (excludes transfers & savings).',
         },
         createIcon('check', 13),
@@ -448,7 +448,7 @@ export function renderDashboardView(
   const quickAddCard = el(
     'form',
     {
-      className: 'glass-card quick-add-card',
+      className: 'glass-card quick-add-card card-accent--rose',
       noValidate: true,
       onSubmit: (e) => {
         e.preventDefault();
@@ -475,7 +475,12 @@ export function renderDashboardView(
     el(
       'div',
       { className: 'card-head card-head--compact' },
-      el('h2', { className: 'card-title' }, 'Quick Expense'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--rose' }, createIcon('expense', 15)),
+        el('h2', { className: 'card-title' }, 'Quick Expense')
+      ),
       bucketToggle
     ),
     quickErr,
@@ -573,11 +578,16 @@ export function renderDashboardView(
   const openSplits = vm.splitSummary.items.filter((i) => i.derived.outstandingPaise > 0);
   const paybacksCard = el(
     'section',
-    { className: 'glass-card summary-card' },
+    { className: 'glass-card summary-card card-accent--amber' },
     el(
       'div',
       { className: 'card-head card-head--compact' },
-      el('h2', { className: 'card-title' }, 'Pending Paybacks'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--amber' }, createIcon('split', 15)),
+        el('h2', { className: 'card-title' }, 'Pending Paybacks')
+      ),
       el('button', { type: 'button', className: 'link-btn', onClick: () => onNavigate('bills') }, 'Settle in Bills')
     ),
     openSplits.length === 0
@@ -602,7 +612,7 @@ export function renderDashboardView(
   );
 
   // Savings Goals Card
-  const goalsCard = el('section', { className: 'glass-card summary-card' });
+  const goalsCard = el('section', { className: 'glass-card summary-card card-accent--teal' });
   let showAddGoalForm = false;
   let showLeftoverConfirm = false;
   let activeGoalAction = null;
@@ -650,7 +660,12 @@ export function renderDashboardView(
       el(
         'div',
         { className: 'card-head card-head--compact' },
-        el('h2', { className: 'card-title' }, 'Savings Goals'),
+        el(
+          'div',
+          { className: 'card-title-wrap' },
+          el('span', { className: 'card-badge card-badge--teal' }, createIcon('savings', 15)),
+          el('h2', { className: 'card-title' }, 'Savings Goals')
+        ),
         headActions
       ),
       el(
@@ -788,7 +803,7 @@ export function renderDashboardView(
               : null
           ),
           progress.isCompleted
-            ? el('span', { className: 'pill pill--accent' }, 'Goal Reached')
+            ? el('span', { className: 'pill pill--savings' }, 'Goal Reached')
             : el('span', { className: 'pill pill--neutral tabular' }, `${progress.percent}%`)
         ),
         el(
@@ -1018,11 +1033,16 @@ export function renderDashboardView(
 
   const monthlySummaryCard = el(
     'section',
-    { className: 'glass-card summary-card' },
+    { className: 'glass-card summary-card card-accent--violet' },
     el(
       'div',
       { className: 'card-head' },
-      el('h2', { className: 'card-title' }, 'Monthly Summary'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--violet' }, createIcon('analytics', 15)),
+        el('h2', { className: 'card-title' }, 'Monthly Summary')
+      ),
       el('div', { className: 'summary-head-actions' }, summaryPeriodControl, downloadPdfBtn)
     )
   );
@@ -1126,11 +1146,16 @@ export function renderDashboardView(
 
   const overviewCard = el(
     'section',
-    { className: 'glass-card summary-card' },
+    { className: 'glass-card summary-card card-accent--blue' },
     el(
       'div',
       { className: 'card-head' },
-      el('h2', { className: 'card-title' }, 'This Period'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--blue' }, createIcon('calendar', 15)),
+        el('h2', { className: 'card-title' }, 'This Period')
+      ),
       el(
         'button',
         { type: 'button', className: 'link-btn', onClick: () => onNavigate('bills') },
@@ -1144,25 +1169,25 @@ export function renderDashboardView(
       { className: 'summary-metrics' },
       el(
         'div',
-        { className: 'metric-box' },
+        { className: 'metric-box metric-box--blue' },
         el('span', { className: 'metric-box__label' }, 'Monthly Allowance'),
         el('strong', { className: 'metric-box__val tabular' }, allowanceDisplay),
         el('span', { className: 'metric-box__sub' }, allowanceSub)
       ),
       el(
         'div',
-        { className: 'metric-box' },
+        { className: 'metric-box metric-box--expense' },
         el('span', { className: 'metric-box__label' }, 'Spent This Month'),
-        el('strong', { className: 'metric-box__val tabular' }, fmt(vm.totalSpentThisMonthPaise)),
+        el('strong', { className: 'metric-box__val tabular text-danger' }, fmt(vm.totalSpentThisMonthPaise)),
         el('span', { className: 'metric-box__sub' }, 'Net of refunds')
       ),
       el(
         'div',
-        { className: 'metric-box' },
+        { className: `metric-box ${vm.remainingAllowancePaise < 0 ? 'metric-box--expense' : 'metric-box--income'}` },
         el('span', { className: 'metric-box__label' }, 'Remaining Allowance'),
         el(
           'strong',
-          { className: `metric-box__val tabular ${vm.remainingAllowancePaise < 0 ? 'text-danger' : ''}` },
+          { className: `metric-box__val tabular ${vm.remainingAllowancePaise < 0 ? 'text-danger' : 'text-positive'}` },
           fmt(vm.remainingAllowancePaise)
         ),
         vm.savingsTargetPaise > 0
@@ -1190,11 +1215,16 @@ export function renderDashboardView(
   // Category Breakdown Card
   const catCard = el(
     'section',
-    { className: 'glass-card' },
+    { className: 'glass-card card-accent--violet' },
     el(
       'div',
       { className: 'card-head' },
-      el('h2', { className: 'card-title' }, 'Category Breakdown'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--violet' }, createIcon('target', 15)),
+        el('h2', { className: 'card-title' }, 'Category Breakdown')
+      ),
       el('span', { className: 'field-hint tabular' }, fmt(vm.categoryBreakdown.totalNetSpentPaise))
     )
   );
@@ -1204,10 +1234,13 @@ export function renderDashboardView(
     );
   } else {
     const barsList = el('div', { className: 'category-bars' });
-    for (const item of vm.categoryBreakdown.categories.slice(0, 6)) {
+    const topCats = vm.categoryBreakdown.categories.slice(0, 6);
+    topCats.forEach((item, idx) => {
       const pct = Math.max(4, Math.min(100, item.percent));
+      const catColor = `var(--color-cat-${(idx % 6) + 1})`;
       const fill = el('div', { className: 'category-bar__fill' });
       fill.style.width = `${pct}%`;
+      fill.style.setProperty('--cat-color', catColor);
 
       barsList.appendChild(
         el(
@@ -1216,13 +1249,18 @@ export function renderDashboardView(
           el(
             'div',
             { className: 'category-bar__meta' },
-            el('span', { className: 'category-bar__name' }, CATEGORY_LABELS[item.category] || item.category),
+            el(
+              'span',
+              { className: 'chart-legend__item' },
+              el('span', { className: 'chart-legend__dot', style: `background: ${catColor}`, 'aria-hidden': 'true' }),
+              el('span', { className: 'category-bar__name' }, CATEGORY_LABELS[item.category] || item.category)
+            ),
             el('span', { className: 'category-bar__val tabular' }, `${fmt(item.amountPaise)} (${item.percent}%)`)
           ),
           el('div', { className: 'category-bar__track', role: 'progressbar', 'aria-valuenow': String(item.percent), 'aria-valuemin': '0', 'aria-valuemax': '100' }, fill)
         )
       );
-    }
+    });
     catCard.appendChild(barsList);
   }
 
@@ -1275,11 +1313,16 @@ export function renderDashboardView(
 
   const recentCard = el(
     'section',
-    { className: 'glass-card recent-card' },
+    { className: 'glass-card recent-card card-accent--blue' },
     el(
       'div',
       { className: 'card-head' },
-      el('h2', { className: 'card-title' }, 'Recent Transactions'),
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--blue' }, createIcon('history', 15)),
+        el('h2', { className: 'card-title' }, 'Recent Transactions')
+      ),
       el('button', { type: 'button', className: 'link-btn', onClick: () => onNavigate('history') }, 'View all')
     ),
     recentList
@@ -1288,7 +1331,7 @@ export function renderDashboardView(
   // Recurring Transactions Card (first card in right column)
   const localRecurringUi = recurringUiState ?? { busyKeys: new Map(), errorMessage: null };
   const recurringCard = el('section', {
-    className: 'glass-card recurring-card',
+    className: 'glass-card recurring-card card-accent--amber',
     'aria-label': 'Recurring Transactions',
   });
 
@@ -1306,14 +1349,20 @@ export function renderDashboardView(
     if (overdueCount > 0) {
       headBadge = el('span', { className: 'pill pill--danger' }, `${overdueCount} Overdue`);
     } else if (pending.length > 0) {
-      headBadge = el('span', { className: 'pill pill--accent' }, `${pending.length} Due`);
+      headBadge = el('span', { className: 'pill pill--budget' }, `${pending.length} Due`);
     }
 
     recurringCard.appendChild(
       el(
         'div',
         { className: 'card-head' },
-        el('div', { className: 'recurring-card__title-wrap' }, el('h2', { className: 'card-title' }, 'Recurring Transactions'), headBadge),
+        el(
+          'div',
+          { className: 'recurring-card__title-wrap' },
+          el('span', { className: 'card-badge card-badge--amber' }, createIcon('calendar', 15)),
+          el('h2', { className: 'card-title' }, 'Recurring Transactions'),
+          headBadge
+        ),
         el(
           'button',
           { type: 'button', className: 'link-btn', onClick: () => onNavigate?.('settings') },
@@ -1453,7 +1502,7 @@ export function renderDashboardView(
               { className: 'pill pill--danger recurring-status-pill' },
               item.overdueDays > 0 ? `Overdue · ${item.overdueDays}d` : 'Overdue'
             )
-          : el('span', { className: 'pill pill--accent recurring-status-pill' }, 'Due today');
+          : el('span', { className: 'pill pill--budget recurring-status-pill' }, 'Due today');
 
         const confirmBtn = el(
           'button',
@@ -1556,7 +1605,7 @@ export function renderDashboardView(
             el(
               'div',
               { className: 'recurring-row__top' },
-              el('span', { className: 'tx-icon tx-icon--neutral' }, createIcon(isCredit ? 'income' : 'expense', 16)),
+              el('span', { className: 'tx-icon tx-icon--analytics' }, createIcon(isCredit ? 'income' : 'expense', 16)),
               el(
                 'div',
                 { className: 'tx-row__main' },
@@ -1566,7 +1615,7 @@ export function renderDashboardView(
                   el('span', { className: 'tx-row__title' }, item.title),
                   el(
                     'span',
-                    { className: 'pill pill--neutral recurring-status-pill' },
+                    { className: 'pill pill--analytics recurring-status-pill' },
                     item.daysUntilDue === 1 ? 'Tomorrow' : `In ${item.daysUntilDue}d`
                   )
                 ),

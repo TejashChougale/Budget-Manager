@@ -165,13 +165,17 @@ export function describeLedgerEntry(entry, { showPaise = true, includeAmount = t
             : entry.transferKind === 'rollover_sweep'
               ? 'Period Rollover Sweep'
               : 'Wallet Transfer';
+      const isSavingsTransfer =
+        entry.transferKind === 'save' ||
+        entry.transferKind === 'withdraw_savings' ||
+        entry.transferKind === 'rollover_sweep';
       return {
         title: `${from} → ${to}`,
         typeLabel: kindLabel,
         walletLabel: `${from} to ${to}`,
         signedAmount: formattedAmt,
-        tone: 'neutral',
-        icon: 'transfer',
+        tone: isSavingsTransfer ? 'savings' : 'transfer',
+        icon: isSavingsTransfer ? 'savings' : 'transfer',
       };
     }
     case 'refund':

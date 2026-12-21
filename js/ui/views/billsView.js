@@ -36,8 +36,8 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
 
   const root = el('div', { className: `bills-stack${animateEntrance ? ' bm-page-enter' : ''}` });
   const budgetContainer = el('section', { className: 'glass-card budget-overview-card' });
-  const billsContainer = el('section', { className: 'glass-card settings-card' });
-  const splitsContainer = el('section', { className: 'glass-card settings-card' });
+  const billsContainer = el('section', { className: 'glass-card settings-card card-accent--amber' });
+  const splitsContainer = el('section', { className: 'glass-card settings-card card-accent--teal' });
 
   function renderBudgetOverviewCard() {
     budgetContainer.textContent = '';
@@ -73,7 +73,7 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
           el(
             'div',
             { className: 'card-title-wrap' },
-            createIcon('target', 17),
+            el('span', { className: 'card-badge card-badge--amber' }, createIcon('target', 16)),
             el('h2', { className: 'card-title' }, 'Budget & Reserve Overview')
           ),
           onNavigate
@@ -123,23 +123,23 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
           { className: 'summary-metrics' },
           el(
             'div',
-            { className: 'metric-box' },
+            { className: `metric-box ${dVm.remainingAllowancePaise < 0 ? 'metric-box--expense' : 'metric-box--blue'}` },
             el('span', { className: 'metric-box__label' }, 'Remaining Allowance'),
             el('strong', { className: `metric-box__val tabular ${dVm.remainingAllowancePaise < 0 ? 'text-danger' : ''}` }, fmt(dVm.remainingAllowancePaise)),
             el('span', { className: 'metric-box__sub' }, dVm.activePeriod ? `Ends ${formatCivilDateHuman(dVm.activePeriod.endDate)}` : 'Current cycle')
           ),
           el(
             'div',
-            { className: 'metric-box' },
+            { className: 'metric-box metric-box--budget' },
             el('span', { className: 'metric-box__label' }, 'Bills Reserved'),
             el('strong', { className: 'metric-box__val tabular' }, fmt(dVm.fixedBills.unpaidTotalPaise)),
             el('span', { className: 'metric-box__sub' }, `${dVm.fixedBills.unpaidCount} unpaid · Committed ${fmt(committed)}`)
           ),
           el(
             'div',
-            { className: 'metric-box' },
+            { className: 'metric-box metric-box--savings' },
             el('span', { className: 'metric-box__label' }, 'Reserve & Target'),
-            el('strong', { className: 'metric-box__val tabular' }, fmt(dVm.protectedReservePaise + dVm.savingsTargetPaise)),
+            el('strong', { className: 'metric-box__val tabular text-savings' }, fmt(dVm.protectedReservePaise + dVm.savingsTargetPaise)),
             el('span', { className: 'metric-box__sub' }, rolloverText)
           )
         ),
@@ -157,8 +157,13 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
       { className: 'card-head' },
       el(
         'div',
-        {},
-        el('h1', { className: 'page-title' }, 'Fixed Monthly Bills'),
+        { className: 'bills-card-heading' },
+        el(
+          'div',
+          { className: 'card-title-wrap' },
+          el('span', { className: 'card-badge card-badge--amber' }, createIcon('bills', 15)),
+          el('h1', { className: 'page-title' }, 'Fixed Monthly Bills')
+        ),
         el(
           'span',
           { className: 'field-hint' },
@@ -349,7 +354,7 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
         el(
           'div',
           { className: 'tx-row' },
-          el('span', { className: `tx-icon ${derived.status === 'paid' ? 'tx-icon--positive' : 'tx-icon--neutral'}` }, createIcon('bills', 16)),
+          el('span', { className: `tx-icon ${derived.status === 'paid' ? 'tx-icon--positive' : 'tx-icon--budget'}` }, createIcon('bills', 16)),
           el(
             'div',
             { className: 'tx-row__main' },
@@ -462,8 +467,13 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
         { className: 'card-head' },
         el(
           'div',
-          {},
-          el('h2', { className: 'page-title' }, 'Pending Paybacks & Splits'),
+          { className: 'bills-card-heading' },
+          el(
+            'div',
+            { className: 'card-title-wrap' },
+            el('span', { className: 'card-badge card-badge--teal' }, createIcon('split', 15)),
+            el('h2', { className: 'page-title' }, 'Pending Paybacks & Splits')
+          ),
           el(
             'span',
             { className: 'field-hint' },
@@ -497,7 +507,7 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
       const isSettled = derived.outstandingPaise === 0;
       const statusBadge = el(
         'span',
-        { className: isSettled ? 'pill pill--accent' : 'pill pill--warning' },
+        { className: isSettled ? 'pill pill--savings' : 'pill pill--warning' },
         isSettled ? 'Settled' : `Owes ${formatPaiseINR(derived.outstandingPaise)}`
       );
 
@@ -506,7 +516,7 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
         el(
           'div',
           { className: 'tx-row' },
-          el('span', { className: `tx-icon ${isSettled ? 'tx-icon--positive' : 'tx-icon--neutral'}` }, createIcon('split', 16)),
+          el('span', { className: `tx-icon ${isSettled ? 'tx-icon--savings' : 'tx-icon--budget'}` }, createIcon('split', 16)),
           el(
             'div',
             { className: 'tx-row__main' },

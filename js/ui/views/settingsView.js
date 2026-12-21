@@ -410,7 +410,7 @@ export function renderSettingsView(
   const prefsForm = el(
     'form',
     {
-      className: 'glass-card settings-card',
+      className: 'glass-card settings-card card-accent--amber',
       noValidate: true,
       onSubmit: (event) => {
         event.preventDefault();
@@ -454,7 +454,12 @@ export function renderSettingsView(
         }
       },
     },
-    el('h2', { className: 'card-title' }, 'Budget & Preferences'),
+    el(
+      'div',
+      { className: 'card-title-wrap' },
+      el('span', { className: 'card-badge card-badge--amber' }, createIcon('target', 15)),
+      el('h2', { className: 'card-title' }, 'Budget & Preferences')
+    ),
     errorBox,
     el(
       'div',
@@ -502,8 +507,13 @@ export function renderSettingsView(
   // Period Information & Closed Period Summaries
   const periodInfoCard = el(
     'section',
-    { className: 'glass-card settings-card' },
-    el('h2', { className: 'card-title' }, 'Period Information'),
+    { className: 'glass-card settings-card card-accent--blue' },
+    el(
+      'div',
+      { className: 'card-title-wrap' },
+      el('span', { className: 'card-badge card-badge--blue' }, createIcon('calendar', 15)),
+      el('h2', { className: 'card-title' }, 'Period Information')
+    ),
     el(
       'div',
       { className: 'kv-list' },
@@ -772,8 +782,13 @@ export function renderSettingsView(
 
   const backupCard = el(
     'section',
-    { className: 'glass-card settings-card' },
-    el('h2', { className: 'card-title' }, 'Complete JSON Backup & Restore'),
+    { className: 'glass-card settings-card card-accent--teal' },
+    el(
+      'div',
+      { className: 'card-title-wrap' },
+      el('span', { className: 'card-badge card-badge--teal' }, createIcon('download', 15)),
+      el('h2', { className: 'card-title' }, 'Complete JSON Backup & Restore')
+    ),
     el(
       'p',
       { className: 'field-hint' },
@@ -934,8 +949,13 @@ export function renderSettingsView(
 
   const dangerCard = el(
     'section',
-    { className: 'glass-card settings-card reset-data-card' },
-    el('h2', { className: 'card-title text-danger' }, 'Reset Data'),
+    { className: 'glass-card settings-card reset-data-card card-accent--rose' },
+    el(
+      'div',
+      { className: 'card-title-wrap' },
+      el('span', { className: 'card-badge card-badge--rose' }, createIcon('alert', 15)),
+      el('h2', { className: 'card-title text-danger' }, 'Reset Data')
+    ),
     el('p', { className: 'field-hint' }, 'Export a JSON backup before resetting if you want to keep your history.'),
     resetError,
     resetConfirmBox,
@@ -943,7 +963,7 @@ export function renderSettingsView(
   );
 
   // Quick Spend Shortcuts Management Card
-  const shortcutsCard = el('section', { className: 'glass-card settings-card' });
+  const shortcutsCard = el('section', { className: 'glass-card settings-card card-accent--rose' });
   let editingShortcutId = null;
   let showAddShortcut = false;
 
@@ -957,7 +977,12 @@ export function renderSettingsView(
       el(
         'div',
         { className: 'card-head card-head--compact' },
-        el('h2', { className: 'card-title' }, 'Quick Spend Shortcuts'),
+        el(
+          'div',
+          { className: 'card-title-wrap' },
+          el('span', { className: 'card-badge card-badge--rose' }, createIcon('expense', 15)),
+          el('h2', { className: 'card-title' }, 'Quick Spend Shortcuts')
+        ),
         shortcuts.length < MAX_QUICK_SPEND_SHORTCUTS
           ? el(
               'button',
@@ -1125,7 +1150,7 @@ export function renderSettingsView(
 
   // Recurring Transactions Management & Occurrence History Card
   const recurringSettingsCard = el('section', {
-    className: 'glass-card settings-card recurring-settings-card',
+    className: 'glass-card settings-card recurring-settings-card card-accent--violet',
     'aria-label': 'Recurring Transactions Management',
   });
   let showAddRecurring = false;
@@ -1144,7 +1169,12 @@ export function renderSettingsView(
       el(
         'div',
         { className: 'card-head card-head--compact' },
-        el('h2', { className: 'card-title' }, 'Recurring Transactions'),
+        el(
+          'div',
+          { className: 'card-title-wrap' },
+          el('span', { className: 'card-badge card-badge--violet' }, createIcon('calendar', 15)),
+          el('h2', { className: 'card-title' }, 'Recurring Transactions')
+        ),
         el(
           'button',
           {
@@ -1588,8 +1618,13 @@ export function renderSettingsView(
 
     appearanceCard = el(
       'section',
-      { id: 'settings-appearance-card', className: 'glass-card settings-card' },
-      el('h2', { className: 'card-title' }, 'Appearance'),
+      { id: 'settings-appearance-card', className: 'glass-card settings-card card-accent--violet' },
+      el(
+        'div',
+        { className: 'card-title-wrap' },
+        el('span', { className: 'card-badge card-badge--violet' }, createIcon('sun', 15)),
+        el('h2', { className: 'card-title' }, 'Appearance')
+      ),
       el('p', { className: 'field-hint' }, 'Switch between Light, Dark, or your device System theme.'),
       segmentedEl,
       themeStatusHint

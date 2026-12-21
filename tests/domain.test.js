@@ -6132,7 +6132,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v12 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v13 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6145,6 +6145,7 @@ test('serviceWorker script: v12 install asset caching, selective activate cleanu
     ['budget-manager-shell-v9', new Map([['./index.html', 'v9-index'], ['./js/state/store.js', 'v9-store']])],
     ['budget-manager-shell-v10', new Map([['./index.html', 'v10-index'], ['./js/app.js', 'v10-app']])],
     ['budget-manager-shell-v11', new Map([['./index.html', 'v11-index'], ['./css/components.css', 'v11-css']])],
+    ['budget-manager-shell-v12', new Map([['./index.html', 'v12-index'], ['./css/tokens.css', 'v12-tokens']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6220,13 +6221,13 @@ test('serviceWorker script: v12 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v12 (NOT v11)
+  // 1. Install caches complete shell under budget-manager-shell-v13 (NOT v12)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v12'), 'Install must open budget-manager-shell-v12 cache');
+  assert(backingCaches.has('budget-manager-shell-v13'), 'Install must open budget-manager-shell-v13 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6242,11 +6243,11 @@ test('serviceWorker script: v12 install asset caching, selective activate cleanu
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v12 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v13 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
-  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v12 and unrelated caches untouched
+  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v13 and unrelated caches untouched
   let activatePromise = null;
   for (const fn of listeners.get('activate') || []) {
     fn({ waitUntil(p) { activatePromise = p; } });
@@ -6256,7 +6257,8 @@ test('serviceWorker script: v12 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v9'), false, 'Obsolete v9 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v10'), false, 'Obsolete v10 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v11'), false, 'Obsolete v11 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v12'), true, 'Active v12 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v12'), false, 'Obsolete v12 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v13'), true, 'Active v13 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6270,7 +6272,7 @@ test('serviceWorker script: v12 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v12');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v13');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -9670,15 +9672,15 @@ test('theme Phase 2: Light and Dark computed tokens and responsive shell layout 
     await waitFrame();
     const lightRootStyle = iframeWin.getComputedStyle(iframeDoc.documentElement);
     const lightCardStyle = iframeWin.getComputedStyle(iframeDoc.getElementById('settings-appearance-card'));
-    assertEqual(lightRootStyle.getPropertyValue('--color-bg').trim(), '#f4f7f5');
+    assertEqual(lightRootStyle.getPropertyValue('--color-bg').trim(), '#f4f6fb');
     assertEqual(lightRootStyle.getPropertyValue('--color-surface').trim(), '#ffffff');
-    assertEqual(lightRootStyle.getPropertyValue('--color-primary').trim(), '#087f5b');
-    assertEqual(lightRootStyle.getPropertyValue('--color-secondary-accent').trim(), '#1d5d7a');
+    assertEqual(lightRootStyle.getPropertyValue('--color-primary').trim(), '#2563eb');
+    assertEqual(lightRootStyle.getPropertyValue('--color-secondary-accent').trim(), '#0d9488');
     assertEqual(lightCardStyle.backgroundColor, 'rgb(255, 255, 255)');
     assertEqual(
       iframeWin.getComputedStyle(iframeDoc.body).color,
-      'rgb(25, 43, 36)',
-      'Light mode primary text should use deep botanical slate #192b24'
+      'rgb(15, 23, 42)',
+      'Light mode primary text should use deep navy slate #0f172a'
     );
 
     for (const mobileW of [320, 360, 375]) {
@@ -9726,10 +9728,10 @@ test('theme Phase 2: Light and Dark computed tokens and responsive shell layout 
     await waitFrame();
     const darkRootStyle = iframeWin.getComputedStyle(iframeDoc.documentElement);
     const darkCardStyle = iframeWin.getComputedStyle(iframeDoc.getElementById('settings-appearance-card'));
-    assertEqual(darkRootStyle.getPropertyValue('--color-bg').trim(), '#111c18');
-    assertEqual(darkRootStyle.getPropertyValue('--color-surface').trim(), '#1d2b25');
-    assertEqual(darkRootStyle.getPropertyValue('--color-primary-text').trim(), '#68c99c');
-    assertEqual(darkRootStyle.getPropertyValue('--color-secondary-accent').trim(), '#7fa6d1');
+    assertEqual(darkRootStyle.getPropertyValue('--color-bg').trim(), '#0b1120');
+    assertEqual(darkRootStyle.getPropertyValue('--color-surface').trim(), '#131c31');
+    assertEqual(darkRootStyle.getPropertyValue('--color-primary-text').trim(), '#60a5fa');
+    assertEqual(darkRootStyle.getPropertyValue('--color-secondary-accent').trim(), '#2dd4bf');
     const darkHoverHex = darkRootStyle.getPropertyValue('--color-primary-hover').trim();
     const darkContrastHex = darkRootStyle.getPropertyValue('--color-primary-contrast').trim();
     const hexToRgb = (hex) => {
@@ -9750,11 +9752,11 @@ test('theme Phase 2: Light and Dark computed tokens and responsive shell layout 
       darkHoverContrast >= 4.5,
       `Dark primary hover contrast with contrast text must be >= 4.5:1 (got ${darkHoverContrast.toFixed(2)}:1 for ${darkHoverHex})`
     );
-    assertEqual(darkCardStyle.backgroundColor, 'rgb(29, 43, 37)');
+    assertEqual(darkCardStyle.backgroundColor, 'rgb(19, 28, 49)');
     assertEqual(
       iframeWin.getComputedStyle(iframeDoc.body).color,
-      'rgb(237, 245, 239)',
-      'Dark mode primary text should use crisp mint-white #edf5ef'
+      'rgb(241, 245, 249)',
+      'Dark mode primary text should use crisp slate white #f1f5f9'
     );
     assert(
       iframeDoc.documentElement.scrollWidth <= iframeDoc.documentElement.clientWidth,
@@ -14356,6 +14358,152 @@ test('modal mode API, dashboard quick actions, and edit transaction regression c
     assertEqual(store.getBalances().cash, cashBeforeEdit - 10000);
   } finally {
     cleanup();
+  }
+});
+
+test('multi-color UI system: semantic Light/Dark palette tokens, transfer/savings tones, multi-color charts, and card badges', async () => {
+  // 1. Transfer & savings ledger description semantics
+  const { describeLedgerEntry } = await import('../js/ui/formatters.js');
+  const saveDesc = describeLedgerEntry({
+    id: 't1',
+    type: 'transfer',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    transferKind: 'save',
+    amountPaise: 50000,
+  });
+  assertEqual(saveDesc.tone, 'savings', 'Save transfer must use teal savings tone');
+  assertEqual(saveDesc.icon, 'savings', 'Save transfer must use savings icon');
+
+  const internalDesc = describeLedgerEntry({
+    id: 't2',
+    type: 'transfer',
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    transferKind: 'internal',
+    amountPaise: 30000,
+  });
+  assertEqual(internalDesc.tone, 'transfer', 'Internal wallet transfer must use blue transfer tone');
+  assertEqual(internalDesc.icon, 'transfer', 'Internal wallet transfer must use transfer icon');
+
+  // 2. Multi-color category donut chart uses distinct palette strokes per slice
+  const { createCategoryDonutChart, createDailySpendingChart } = await import('../js/ui/charts.js');
+  const donutNode = createCategoryDonutChart({
+    categories: [
+      { category: 'food_mess', amountPaise: 120000, percent: 40 },
+      { category: 'travel', amountPaise: 90000, percent: 30 },
+      { category: 'subscriptions', amountPaise: 60000, percent: 20 },
+      { category: 'other', amountPaise: 30000, percent: 10 },
+    ],
+    totalPaise: 300000,
+    labels: { food_mess: 'Food', travel: 'Travel', subscriptions: 'Subs', other: 'Other' },
+    fmt: (p) => `₹${Math.round(p / 100)}`,
+  });
+  const segStrokes = Array.from(donutNode.querySelectorAll('svg circle'))
+    .slice(1)
+    .map((c) => c.getAttribute('stroke'));
+  assertEqual(segStrokes.length, 4, 'Donut chart must render 4 category arcs');
+  assertEqual(new Set(segStrokes).size, 4, 'Donut categories must use distinct multi-color strokes');
+
+  const dailyNode = createDailySpendingChart({
+    days: [
+      { date: '2026-10-01', label: '1 Oct', weekdayName: 'Thursday', amountPaise: 20000, txCount: 1 },
+      { date: '2026-10-02', label: '2 Oct', weekdayName: 'Friday', amountPaise: 90000, txCount: 2 },
+    ],
+    dailyCapPaise: 50000,
+    fmt: (p) => `₹${Math.round(p / 100)}`,
+  });
+  const dailyFills = Array.from(dailyNode.querySelectorAll('svg rect')).map((r) => r.getAttribute('fill'));
+  assertEqual(dailyFills.length, 2);
+  assert(dailyFills[0] !== dailyFills[1], 'Normal daily spend bar must contrast cleanly with over-cap expense bar');
+
+  if (typeof document === 'undefined') return;
+
+  // 3. Computed CSS multi-color tokens and semantic distinctiveness in Light and Dark modes
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.width = '1280px';
+  iframe.style.height = '800px';
+  iframe.style.visibility = 'hidden';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument;
+    const iframeWin = iframe.contentWindow;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en" data-theme="light"><head>
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div class="glass-card hero-card">Hero</div>
+      <div class="tx-icon tx-icon--positive">I</div>
+      <div class="tx-icon tx-icon--negative">E</div>
+      <div class="tx-icon tx-icon--savings">S</div>
+      <div class="tx-icon tx-icon--transfer">T</div>
+      <div class="card-badge card-badge--violet">A</div>
+      <div class="card-badge card-badge--amber">B</div>
+      <div class="category-bar__fill" style="--cat-color: var(--color-cat-2); width: 60%"></div>
+    </body></html>`);
+    iframeDoc.close();
+
+    await Promise.all(
+      Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]')).map(
+        (lnk) =>
+          new Promise((resolve) => {
+            if (lnk.sheet) resolve();
+            else {
+              lnk.addEventListener('load', resolve, { once: true });
+              lnk.addEventListener('error', resolve, { once: true });
+            }
+          })
+      )
+    );
+
+    const waitFrame = () =>
+      new Promise((resolve) => iframeWin.requestAnimationFrame(() => iframeWin.requestAnimationFrame(resolve)));
+
+    for (const theme of ['light', 'dark']) {
+      iframeDoc.documentElement.dataset.theme = theme;
+      await waitFrame();
+      const rootStyle = iframeWin.getComputedStyle(iframeDoc.documentElement);
+      const tokenColors = [
+        rootStyle.getPropertyValue('--color-blue').trim(),
+        rootStyle.getPropertyValue('--color-teal').trim(),
+        rootStyle.getPropertyValue('--color-violet').trim(),
+        rootStyle.getPropertyValue('--color-emerald').trim(),
+        rootStyle.getPropertyValue('--color-amber').trim(),
+        rootStyle.getPropertyValue('--color-rose').trim(),
+      ];
+      assertEqual(new Set(tokenColors).size, 6, `${theme} theme must expose 6 distinct primary color families`);
+
+      const catPalette = [1, 2, 3, 4, 5, 6].map((n) =>
+        rootStyle.getPropertyValue(`--color-cat-${n}`).trim()
+      );
+      assertEqual(new Set(catPalette).size, 6, `${theme} chart category palette must have 6 distinct colors`);
+
+      const semanticText = [
+        iframeWin.getComputedStyle(iframeDoc.querySelector('.tx-icon--positive')).color,
+        iframeWin.getComputedStyle(iframeDoc.querySelector('.tx-icon--negative')).color,
+        iframeWin.getComputedStyle(iframeDoc.querySelector('.tx-icon--savings')).color,
+        iframeWin.getComputedStyle(iframeDoc.querySelector('.tx-icon--transfer')).color,
+        iframeWin.getComputedStyle(iframeDoc.querySelector('.card-badge--violet')).color,
+        iframeWin.getComputedStyle(iframeDoc.querySelector('.card-badge--amber')).color,
+      ];
+      assertEqual(
+        new Set(semanticText).size,
+        6,
+        `${theme} financial domain semantics (income/expense/savings/transfer/analytics/budget) must be visually distinct`
+      );
+      assertEqual(
+        iframeWin.getComputedStyle(iframeDoc.querySelector('.category-bar__fill')).backgroundImage,
+        'none',
+        `${theme} category bar fill must preserve clean solid styling`
+      );
+    }
+  } finally {
+    iframe.remove();
   }
 });
 

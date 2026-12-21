@@ -643,6 +643,7 @@ export function renderHistoryView(
       label
     );
     btn.dataset.val = val;
+    btn.dataset.typeFilter = val;
     pillButtons.push(btn);
     pillsRow.appendChild(btn);
   }
@@ -844,14 +845,14 @@ export function renderHistoryView(
 
   const filterCard = el(
     'div',
-    { className: 'glass-card history-filters' },
+    { className: 'glass-card history-filters card-accent--blue' },
     el(
       'div',
       { className: 'card-head' },
       el(
         'div',
         { className: 'card-title-wrap' },
-        createIcon('history', 18),
+        el('span', { className: 'card-badge card-badge--blue' }, createIcon('history', 16)),
         el('h1', { className: 'page-title' }, 'Transaction History')
       ),
       el(
