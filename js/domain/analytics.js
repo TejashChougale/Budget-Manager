@@ -26,7 +26,7 @@ const EMPTY_ARRAY = Object.freeze([]);
  * @param {object[]} ledger
  * @returns {Map<string, bigint>}
  */
-function buildRefundedByOriginalMap(ledger) {
+export function buildRefundedByOriginalMap(ledger) {
   const refundedByOrig = new Map();
   for (const entry of ledger) {
     if (entry.type === 'refund' && entry.relatedEntryId !== null) {
@@ -713,7 +713,7 @@ const FULL_MONTH_NAMES = Object.freeze([
  * @param {object} state
  * @param {string} periodKey
  */
-function reconcilePeriodExpenses(state, periodKey) {
+export function reconcilePeriodExpenses(state, periodKey) {
   const period = periodKey ? state.periods?.[periodKey] ?? null : null;
   if (!period) {
     return null;

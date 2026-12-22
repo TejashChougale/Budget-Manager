@@ -1,4 +1,5 @@
 import { computeMonthlySummary, computeStreaks } from '../domain/analytics.js';
+import { computeSmartSpendingInsights } from '../domain/insights.js';
 import {
   computeBucketBalances,
   computePeriodCashflow,
@@ -943,5 +944,29 @@ export function selectRecurringHistoryViewModel(state, { ruleId } = {}) {
       amountPaise,
       entryExists: Boolean(entry),
     };
+  });
+}
+
+/**
+ * Selects Smart Spending Insights for the requested or active period using human category labels
+ * and user summary decimal formatting preference.
+ *
+ * @param {object} state
+ * @param {string | null} [today]
+ * @param {{ periodKey?: string | null }} [options]
+ */
+export function selectSmartSpendingInsights(
+  state,
+  today = null,
+  { periodKey = null } = {}
+) {
+  const isOptionsObj = typeof today === 'object' && today !== null && !Array.isArray(today);
+  const resolvedToday = isOptionsObj ? today.today ?? null : today;
+  const resolvedPeriodKey = isOptionsObj ? today.periodKey ?? null : periodKey;
+
+  return computeSmartSpendingInsights(state, resolvedPeriodKey, {
+    today: resolvedToday,
+    categoryLabels: CATEGORY_LABELS,
+    showPaise: Boolean(state?.settings?.showPaiseInSummary),
   });
 }

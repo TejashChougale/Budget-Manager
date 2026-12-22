@@ -70,6 +70,7 @@ import {
   sanitizeCreateEntryFields,
   validateStateInvariants,
 } from '../js/domain/validation.js';
+import { MAX_RECURRING_PROJECTION_STEPS, computeSmartSpendingInsights } from '../js/domain/insights.js';
 import {
   HISTORY_PAGE_SIZE,
   countAdvancedHistoryFilters,
@@ -77,11 +78,13 @@ import {
   prepareHistorySearchContext,
   selectCategoryBreakdown,
   selectDashboardViewModel,
+  selectFixedBillsViewModel,
   selectHistoryGroups,
   selectHistoryResults,
   selectPendingRecurringOccurrences,
   selectRecurringHistoryViewModel,
   selectRecurringOccurrencesHistory,
+  selectSmartSpendingInsights,
   selectUpcomingRecurringOccurrences,
 } from '../js/state/selectors.js';
 import { createStore } from '../js/state/store.js';
@@ -14505,6 +14508,818 @@ test('multi-color UI system: semantic Light/Dark palette tokens, transfer/saving
   } finally {
     iframe.remove();
   }
+});
+
+// --- Smart Spending Insights Phase 2 Tests ---
+test('smart insights: empty, un-onboarded, insufficient history, and zero-income states', () => {
+  const preStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+  preStore.init();
+  const emptyPre = selectSmartSpendingInsights(preStore.getState(), '2026-12-10');
+  assertEqual(emptyPre.hasPeriod, false);
+  assertEqual(emptyPre.hasData, false);
+  assertEqual(emptyPre.cards.length, 0);
+  assert(emptyPre.insufficiency.reasons.length > 0);
+
+  // Zero-income, zero-spending onboarded state on Day 1
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-10',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+    openingSavingsPaise: 20000,
+  });
+  const zeroActivity = selectSmartSpendingInsights(store.getState(), '2026-12-10');
+  assertEqual(zeroActivity.hasPeriod, true);
+  assertEqual(zeroActivity.hasData, false);
+  assertEqual(zeroActivity.metrics.totalSpentPaise, 0);
+  assertEqual(zeroActivity.metrics.allowanceBaselinePaise, 0);
+  assertEqual(zeroActivity.metrics.totalIncomePaise, 0);
+  assertEqual(zeroActivity.metrics.savings.savingsRatePct, null);
+  assertEqual(zeroActivity.metrics.projection.available, false);
+  assertEqual(zeroActivity.metrics.periodComparison.available, false);
+  assertEqual(zeroActivity.insufficiency.hasPreviousPeriod, false);
+  assertEqual(zeroActivity.insufficiency.hasSufficientElapsedDaysForProjection, false);
+
+  // Zero-income spending exclusively out of opening balances (2 elapsed days -> no projection yet, no NaN)
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 15000,
+    effectiveDate: '2026-12-10',
+    note: 'Meal',
+  });
+  const zeroIncomeSpent = computeSmartSpendingInsights(store.getState(), null, { today: '2026-12-11' });
+  assertEqual(zeroIncomeSpent.hasData, true);
+  assertEqual(zeroIncomeSpent.metrics.totalSpentPaise, 15000);
+  assertEqual(zeroIncomeSpent.metrics.activeElapsedDays, 2);
+  assertEqual(zeroIncomeSpent.metrics.projection.available, false);
+  assertEqual(zeroIncomeSpent.metrics.savings.savingsRatePct, null);
+  assertEqual(zeroIncomeSpent.metrics.commitments.committedShareOfBaselinePct, null);
+});
+
+test('smart insights: normal spending patterns, weekend vs weekday normalization, wallet distribution, and report parity', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-14' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 400000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 1200000,
+  });
+  store.logTransaction({
+    type: 'allowance',
+    bucket: 'upi',
+    amountPaise: 1200000,
+    effectiveDate: '2026-12-01',
+    note: 'Monthly Allowance',
+  });
+  // Weekdays: Tue Dec 01, Wed Dec 02, Mon Dec 07 (₹150 * 3 = ₹450 across 10 weekdays -> ₹45/day)
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 15000, effectiveDate: '2026-12-01', note: 'Lunch' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 15000, effectiveDate: '2026-12-02', note: 'Lunch' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'travel', amountPaise: 15000, effectiveDate: '2026-12-07', note: 'Bus' });
+  // Weekends: Sat Dec 05, Sun Dec 06, Sat Dec 12, Sun Dec 13 (₹400 * 4 = ₹1,600 across 4 weekend days -> ₹400/day)
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'entertainment', amountPaise: 40000, effectiveDate: '2026-12-05', note: 'Movies' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 40000, effectiveDate: '2026-12-06', note: 'Dinner' });
+  store.logTransaction({ type: 'expense', bucket: 'cash', category: 'food_mess', amountPaise: 40000, effectiveDate: '2026-12-12', note: 'Cash dinner' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 40000, effectiveDate: '2026-12-13', note: 'Cafe' });
+
+  const insights = selectSmartSpendingInsights(store.getState(), '2026-12-14');
+  const activeKey = insights.periodKey;
+  const report = buildMonthlyReportData(store.getState(), activeKey, { today: '2026-12-14' });
+
+  assertEqual(insights.metrics.totalSpentPaise, report.totalExpensesPaise, 'Insights spend must match buildMonthlyReportData exactly');
+  assertEqual(insights.metrics.walletDistribution.cashSpentPaise, report.cashSpentPaise);
+  assertEqual(insights.metrics.walletDistribution.upiSpentPaise, report.upiSpentPaise);
+  assertEqual(insights.metrics.walletDistribution.cashPercent + insights.metrics.walletDistribution.upiPercent, 100);
+  assertEqual(insights.metrics.topCategories[0].category, report.topCategory.category);
+  assertEqual(insights.metrics.topCategories[0].amountPaise, report.topCategory.amountPaise);
+  assertEqual(insights.metrics.activeElapsedDays, 14);
+  assertEqual(insights.metrics.weekendWeekday.available, true);
+  assertEqual(insights.metrics.weekendWeekday.weekdayDays, 10);
+  assertEqual(insights.metrics.weekendWeekday.weekendDays, 4);
+  assertEqual(insights.metrics.weekendWeekday.dominant, 'weekend');
+  assert(insights.cards.some((c) => c.id === 'weekend_weekday_pattern'), 'Should generate weekend pattern card');
+  assert(insights.cards.some((c) => c.id === 'wallet_distribution'), 'UPI > 70% should emit wallet distribution card');
+  for (const card of insights.cards) {
+    assert(typeof card.title === 'string' && card.title.length > 0);
+    assert(typeof card.summary === 'string' && card.summary.length > 0);
+    assert(typeof card.explanation === 'string' && card.explanation.length > 0);
+    assert(Number.isInteger(card.priority));
+  }
+  const priorities = insights.cards.map((c) => c.priority);
+  for (let i = 1; i < priorities.length; i += 1) {
+    assert(priorities[i - 1] >= priorities[i], 'Insight cards must be sorted by descending priority');
+  }
+});
+
+test('smart insights: linked & unlinked refunds, split spike suppression, and unusual outlier detection', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-18' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 500000,
+    openingUpiPaise: 1500000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 2000000,
+  });
+
+  // Establish 4 ordinary food expenses (~₹200) -> category median = ₹200
+  for (let d = 2; d <= 5; d += 1) {
+    store.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 20000,
+      effectiveDate: `2026-12-0${d}`,
+      note: 'Lunch',
+    });
+  }
+
+  // Group dinner of ₹5,000 split with Rahul owing ₹4,700 -> once Rahul settles, net personal cost is ₹300 (must NOT trigger spike)
+  const { split: splitRec } = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 500000,
+    effectiveDate: '2026-12-08',
+    note: 'Group dinner',
+    split: { friendName: 'Rahul', owedPaise: 470000 },
+  });
+  store.settleSplit({
+    splitId: splitRec.id,
+    amountPaise: 470000,
+    bucket: 'upi',
+    effectiveDate: '2026-12-09',
+    note: 'Rahul paid back',
+  });
+
+  // Genuine solo ₹4,200 outlier in food_mess
+  const { entry: spikeTx } = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 420000,
+    effectiveDate: '2026-12-12',
+    note: 'Birthday celebration dinner',
+  });
+
+  // Add an unlinked ₹100 food refund -> reduces net food total safely without double counting
+  store.logTransaction({
+    type: 'refund',
+    relatedEntryId: null,
+    relatedEffectiveDate: null,
+    confirmCrossBucket: false,
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 10000,
+    effectiveDate: '2026-12-13',
+    note: 'Cashback adjustment',
+  });
+
+  const insights = selectSmartSpendingInsights(store.getState(), '2026-12-18');
+  const report = buildMonthlyReportData(store.getState(), insights.periodKey, { today: '2026-12-18' });
+  // Total = 4*200 + (5000-4700) + 4200 - 100 = ₹5,200
+  assertEqual(insights.metrics.totalSpentPaise, 520000);
+  assertEqual(insights.metrics.totalSpentPaise, report.totalExpensesPaise);
+  assertEqual(
+    insights.metrics.discretionarySpentPaise + insights.metrics.postedRecurringExpensePaise + insights.metrics.paidFixedPaise,
+    insights.metrics.totalSpentPaise,
+    'Discretionary + recurring + fixed must equal totalSpentPaise even with unlinked refunds'
+  );
+  assertEqual(insights.metrics.unusualTransactions.length, 1, 'Only true solo ₹4,200 spike should trigger; repaid split must not');
+  assertEqual(insights.metrics.unusualTransactions[0].entryId, spikeTx.id);
+  assertEqual(insights.metrics.unusualTransactions[0].netAmountPaise, 420000);
+  assertEqual(insights.metrics.unusualTransactions[0].scope, 'category');
+  assert(insights.cards.some((c) => c.id === `unusual_tx_${spikeTx.id}`));
+});
+
+test('smart insights: custom cycle month/year boundaries, partial vs closed daily-rate normalization, and category shifts', () => {
+  let today = '2026-12-10';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-15',
+    cycleStartDay: 15,
+    openingCashPaise: 200000,
+    openingUpiPaise: 1000000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 1000000,
+  });
+
+  // Cycle 1: 2026-11-15 to 2026-12-14 (30 days). Log ₹3,000 total (₹100/day): ₹2,100 travel + ₹900 food_mess
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'travel', amountPaise: 210000, effectiveDate: '2026-11-20', note: 'Flight' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 90000, effectiveDate: '2026-12-01', note: 'Mess' });
+
+  // Advance across year boundary into partial active Cycle 2: 2026-12-15 to 2027-01-14 (31 days)
+  today = '2026-12-19'; // 5 active elapsed days (Dec 15..Dec 19)
+  store.syncPeriodsToDate(today);
+  // Log ₹1,000 total over 5 days -> ₹200/day (+100% daily rate vs Cycle 1's ₹100/day, even though ₹1,000 < ₹3,000 raw!)
+  // Category shift: food_mess = ₹600 over 5 days (₹120/day vs ₹30/day = +300%), entertainment = ₹400 (new category!)
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 60000, effectiveDate: '2026-12-17', note: 'Mess Dec' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'entertainment', amountPaise: 40000, effectiveDate: '2026-12-18', note: 'Outing' });
+
+  const partialActive = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(partialActive.periodKey, '2026-12-15');
+  assertEqual(partialActive.startDate, '2026-12-15');
+  assertEqual(partialActive.endDate, '2027-01-14');
+  assertEqual(partialActive.metrics.activeElapsedDays, 5);
+  assertEqual(partialActive.metrics.totalPeriodDays, 31);
+  assertEqual(partialActive.metrics.periodComparison.available, true);
+  assertEqual(partialActive.metrics.periodComparison.previousPeriodKey, '2026-11-15');
+  assertEqual(partialActive.metrics.periodComparison.dailyRateChangePct, 100, 'Partial 5d ₹1,000 vs closed 30d ₹3,000 must show +100% daily pace increase');
+  assertEqual(partialActive.metrics.periodComparison.direction, 'up');
+  assert(partialActive.cards.some((c) => c.id === 'period_pace_up'));
+
+  const entShift = partialActive.metrics.categoryChanges.find((c) => c.category === 'entertainment');
+  assertEqual(entShift?.status, 'new');
+  const foodShift = partialActive.metrics.categoryChanges.find((c) => c.category === 'food_mess');
+  assertEqual(foodShift?.status, 'up');
+  assertEqual(foodShift?.dailyRateChangePct, 300);
+
+  // Query closed prior period -> must stay closed with projection disabled regardless of later today
+  const closedPrev = selectSmartSpendingInsights(store.getState(), today, { periodKey: '2026-11-15' });
+  assertEqual(closedPrev.isActivePeriod, false);
+  assertEqual(closedPrev.metrics.activeElapsedDays, 30);
+  assertEqual(closedPrev.metrics.projection.available, false);
+  assertEqual(closedPrev.metrics.periodComparison.available, false);
+});
+
+test('smart insights: budget projection, recurring & fixed no-double-count, transfers, and savings rate isolation', async () => {
+  let today = '2026-12-05';
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => today,
+    locks: {
+      request: async (_name, cb) => cb(),
+    },
+  });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 200000,
+    openingUpiPaise: 800000,
+    openingSavingsPaise: 50000,
+    allowanceExpectedMonthlyPaise: 800000, // ₹8,000 baseline
+    monthlySavingsTargetPaise: 150000, // ₹1,500 target
+  });
+  store.logTransaction({ type: 'allowance', bucket: 'upi', amountPaise: 800000, effectiveDate: '2026-12-01', note: 'Allowance' });
+  store.addSavingsGoal({ name: 'Headphones', targetPaise: 100000 });
+
+  // Transfers & manual savings (must NEVER count as expenses!)
+  store.logTransaction({ type: 'transfer', transferKind: 'internal', fromBucket: 'upi', toBucket: 'cash', amountPaise: 300000, effectiveDate: '2026-12-02', note: 'ATM' });
+  store.logTransaction({ type: 'transfer', transferKind: 'save', fromBucket: 'upi', toBucket: 'savings', amountPaise: 100000, effectiveDate: '2026-12-03', note: 'Save ₹1,000' });
+
+  // Fixed bill ₹1,200 (pay ₹500 partial -> paidFixed=50000, unpaidFixed=70000)
+  const billRule = store.addFixedRule({ title: 'Hostel Wi-Fi', defaultAmountPaise: 120000, category: 'utilities_recharge', preferredBucket: 'upi', dueDay: 10 });
+  const billsVm = selectFixedBillsViewModel(store.getState());
+  const billInst = billsVm.instances.find((i) => i.instance.ruleId === billRule.id).instance;
+  store.payFixedBill({ instanceId: billInst.instanceId, amountPaise: 50000, bucket: 'upi', effectiveDate: '2026-12-03', settleOnPayment: false });
+
+  // Active recurring weekly expense ₹250 due on Dec 05, 12, 19, 26 (4 * ₹250 = ₹1,000 in Dec)
+  // Plus a paused expense rule and an active income rule (neither may be counted as recurring expense obligations)
+  const recExp = store.addRecurringRule({
+    title: 'Laundry Pass',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-05',
+    amountPaise: 25000,
+    bucket: 'cash',
+    category: 'other',
+  });
+  store.addRecurringRule({
+    title: 'Paused Gym',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-10',
+    amountPaise: 99900,
+    bucket: 'upi',
+    category: 'health',
+    status: 'paused',
+  });
+  store.addRecurringRule({
+    title: 'Monthly Tutoring',
+    kind: 'income',
+    frequency: 'monthly',
+    startDate: '2026-12-15',
+    amountPaise: 200000,
+    bucket: 'upi',
+    source: 'freelance',
+  });
+
+  // Discretionary expenses over 5 active days (Dec 01..Dec 05): ₹2,000 total -> ₹400/day -> 31d total ₹12,400!
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 200000, effectiveDate: '2026-12-04', note: 'Food' });
+
+  const beforeConfirm = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(beforeConfirm.metrics.paidFixedPaise, 50000);
+  assertEqual(beforeConfirm.metrics.unpaidFixedPaise, 70000);
+  assertEqual(beforeConfirm.metrics.postedRecurringExpensePaise, 0);
+  assertEqual(beforeConfirm.metrics.upcomingDueRecurringExpensePaise, 100000, '4 Dec weekly occurrences * ₹250 = ₹1,000');
+  assertEqual(beforeConfirm.metrics.totalCommittedPaise, 220000, '₹500 paid fixed + ₹700 unpaid fixed + ₹1,000 upcoming recurring');
+  assertEqual(beforeConfirm.metrics.discretionarySpentPaise, 200000, 'Transfers & fixed bills excluded from discretionary spend');
+  assertEqual(beforeConfirm.metrics.totalSpentPaise, 250000, 'Discretionary ₹2,000 + paid fixed ₹500 (transfers excluded)');
+  assertEqual(beforeConfirm.metrics.savings.netManualSavedPaise, 100000);
+  assertEqual(beforeConfirm.metrics.savings.savingsRatePct, 13, '₹1,000 / ₹8,000 = 12.5% -> rounded 13%');
+  assertEqual(beforeConfirm.metrics.projection.available, true);
+  assertEqual(beforeConfirm.metrics.projection.isProjectedOverspend, true);
+  assert(beforeConfirm.cards.some((c) => c.id === 'projection_overspend'));
+  assert(beforeConfirm.cards.some((c) => c.id === 'commitments_impact'));
+  assert(beforeConfirm.cards.some((c) => c.id === 'suggestion_meet_savings_target'));
+
+  // Confirm Dec 05 recurring occurrence -> posted rises to ₹250, upcoming drops to ₹750, totalCommitted conserved at ₹2,200!
+  await store.confirmRecurringOccurrence(recExp.id, '2026-12-05');
+  const afterConfirm = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(afterConfirm.metrics.postedRecurringExpensePaise, 25000);
+  assertEqual(afterConfirm.metrics.upcomingDueRecurringExpensePaise, 75000);
+  assertEqual(afterConfirm.metrics.totalCommittedPaise, 220000, 'Confirming recurring occurrence must not double-count');
+
+  // Edit recurring rule amount later -> posted ledger amount must remain ₹250 while 3 upcoming become ₹350*3 = ₹1,050
+  store.updateRecurringRule(recExp.id, { amountPaise: 35000 });
+  const afterRuleEdit = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(afterRuleEdit.metrics.postedRecurringExpensePaise, 25000);
+  assertEqual(afterRuleEdit.metrics.upcomingDueRecurringExpensePaise, 105000);
+
+  // Close period with sweep_to_savings -> verify rollover sweep does NOT inflate manual savingsRatePct in closed period
+  store.updateSettings({ rolloverMode: 'sweep_to_savings' });
+  today = '2027-01-02';
+  store.syncPeriodsToDate(today);
+  const closedDec = selectSmartSpendingInsights(store.getState(), today, { periodKey: '2026-12-01' });
+  assert(closedDec.metrics.savings.rolloverSweptPaise > 0, 'Closed Dec cycle must record leftover rollover sweep');
+  assertEqual(closedDec.metrics.savings.netManualSavedPaise, 100000, 'Rollover sweep must stay separate from manual saved amount');
+  assertEqual(closedDec.metrics.savings.savingsRatePct, 13, 'Savings rate must reflect manual saves only, not rollover sweep');
+  assertEqual(closedDec.metrics.unpaidFixedPaise, 0, 'Carried-over unpaid bill moved to Jan cycle; closed Dec unpaidFixedPaise must be 0');
+});
+
+test('smart insights: defensive validation rejects invalid states, entries, dates, and missing periods', () => {
+  assertThrows(() => computeSmartSpendingInsights(null, null, { today: '2026-12-10' }), 'Null state must throw');
+  assertThrows(() => computeSmartSpendingInsights({}, null, { today: '2026-13-01' }), 'Invalid today date must throw');
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1 });
+  assertThrows(() => computeSmartSpendingInsights(store.getState(), '2025-01-01', { today: '2026-12-10' }), 'Unknown periodKey must throw');
+
+  const badNeg = structuredClone(store.getState());
+  badNeg.ledger.push({
+    id: 'bad_1',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: -100,
+    effectiveDate: '2026-12-05',
+    periodKey: '2026-12-01',
+    note: '',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  assertThrows(() => computeSmartSpendingInsights(badNeg, null, { today: '2026-12-10' }), 'Negative amountPaise must throw');
+
+  const badDate = structuredClone(store.getState());
+  badDate.ledger.push({
+    id: 'bad_2',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 5000,
+    effectiveDate: '2026-02-30',
+    periodKey: '2026-12-01',
+    note: '',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  assertThrows(() => computeSmartSpendingInsights(badDate, null, { today: '2026-12-10' }), 'Invalid civil date must throw');
+
+  const badType = structuredClone(store.getState());
+  badType.ledger.push({
+    id: 'bad_3',
+    type: 'crypto_swap',
+    bucket: 'upi',
+    amountPaise: 5000,
+    effectiveDate: '2026-12-05',
+    periodKey: '2026-12-01',
+    note: '',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  assertThrows(() => computeSmartSpendingInsights(badType, null, { today: '2026-12-10' }), 'Invalid entry type must throw');
+});
+
+test('smart insights H1: lump-sum rent on Day 1, Day 3, and Day 15 never distorts daily pace; genuine food surges still trigger', () => {
+  const buildPreviousCycleStore = (initialToday) => {
+    let simToday = initialToday;
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => simToday });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-11-01',
+      cycleStartDay: 1,
+      openingCashPaise: 500000,
+      openingUpiPaise: 5000000,
+      openingSavingsPaise: 0,
+      allowanceExpectedMonthlyPaise: 2500000,
+    });
+    const rentRule = store.addFixedRule({
+      title: 'House Rent',
+      defaultAmountPaise: 1200000,
+      category: 'utilities_recharge',
+      preferredBucket: 'upi',
+      dueDay: 1,
+    });
+    const novInst = selectFixedBillsViewModel(store.getState()).instances.find((i) => i.instance.ruleId === rentRule.id).instance;
+    store.payFixedBill({ instanceId: novInst.instanceId, amountPaise: 1200000, bucket: 'upi', effectiveDate: '2026-11-01', settleOnPayment: true });
+    // Previous cycle discretionary food = ₹3,000 over 30 days -> ₹100/day discretionary (₹15,000 total)
+    store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 150000, effectiveDate: '2026-11-05', note: 'Groceries' });
+    store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 150000, effectiveDate: '2026-11-20', note: 'Groceries' });
+    return {
+      store,
+      rentRule,
+      setToday: (d) => {
+        simToday = d;
+      },
+    };
+  };
+
+  // Scenario A: Day 1 rent (₹0 discretionary) -> Day 3 rent+flat food -> genuine variable food surge
+  let today = '2026-11-30';
+  const s1 = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  s1.init();
+  s1.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 500000,
+    openingUpiPaise: 5000000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 2500000,
+  });
+  const rentRule = s1.addFixedRule({
+    title: 'House Rent',
+    defaultAmountPaise: 1200000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 1,
+  });
+  const novRent = selectFixedBillsViewModel(s1.getState()).instances.find((i) => i.instance.ruleId === rentRule.id).instance;
+  s1.payFixedBill({ instanceId: novRent.instanceId, amountPaise: 1200000, bucket: 'upi', effectiveDate: '2026-11-01', settleOnPayment: true });
+  s1.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 150000, effectiveDate: '2026-11-05', note: 'Nov food 1' });
+  s1.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 150000, effectiveDate: '2026-11-20', note: 'Nov food 2' });
+
+  // Day 1 of Cycle 2: Pay identical ₹12,000 rent with ₹0 discretionary spend
+  today = '2026-12-01';
+  s1.syncPeriodsToDate(today);
+  const decRentDay1 = selectFixedBillsViewModel(s1.getState()).instances.find((i) => i.instance.ruleId === rentRule.id).instance;
+  s1.payFixedBill({ instanceId: decRentDay1.instanceId, amountPaise: 1200000, bucket: 'upi', effectiveDate: '2026-12-01', settleOnPayment: true });
+
+  const day1Insights = selectSmartSpendingInsights(s1.getState(), today);
+  assert(day1Insights.metrics.periodComparison.dailyRateChangePct < 0, 'Day-1 rent must NEVER produce +2300% pace increase');
+  assertEqual(day1Insights.metrics.commitments.commitmentChangePaise, 0);
+  assertEqual(day1Insights.metrics.commitments.commitmentChangePct, 0);
+  assert(!day1Insights.cards.some((c) => c.id === 'period_pace_up'), 'Day-1 rent must not emit period_pace_up');
+  assert(!day1Insights.cards.some((c) => c.id === 'period_pace_down'), 'Day-1 rent with ₹0 variable spend must not celebrate pace drop');
+  const rentCatDay1 = day1Insights.metrics.categoryChanges.find((c) => c.category === 'utilities_recharge');
+  assertEqual(rentCatDay1?.status, 'flat', 'Identical fixed rent must not appear as category surge on Day 1');
+  assert(!day1Insights.cards.some((c) => c.id === 'category_shift_utilities_recharge'));
+
+  // Advance to Day 3 with variable food matching previous ₹100/day pace (₹300 over 3 days)
+  today = '2026-12-03';
+  s1.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 30000, effectiveDate: '2026-12-02', note: 'Normal food' });
+  const day3Flat = selectSmartSpendingInsights(s1.getState(), today);
+  assertEqual(day3Flat.metrics.periodComparison.dailyRateChangePct, 0);
+  assertEqual(day3Flat.metrics.periodComparison.direction, 'flat');
+  assert(!day3Flat.cards.some((c) => c.id === 'period_pace_up'));
+
+  // Scenario B: Rent paid on Day 3 + matching ₹100/day variable food
+  const { store: sDay3, rentRule: ruleDay3, setToday: setDay3 } = buildPreviousCycleStore('2026-11-30');
+  setDay3('2026-12-03');
+  sDay3.syncPeriodsToDate('2026-12-03');
+  const decInst3 = selectFixedBillsViewModel(sDay3.getState()).instances.find((i) => i.instance.ruleId === ruleDay3.id).instance;
+  sDay3.payFixedBill({ instanceId: decInst3.instanceId, amountPaise: 1200000, bucket: 'upi', effectiveDate: '2026-12-03', settleOnPayment: true });
+  sDay3.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 30000, effectiveDate: '2026-12-03', note: 'Day 3 food' });
+  const resDay3 = computeSmartSpendingInsights(sDay3.getState(), null, { today: '2026-12-03' });
+  assertEqual(resDay3.metrics.periodComparison.dailyRateChangePct, 0);
+  assertEqual(resDay3.metrics.periodComparison.direction, 'flat');
+  assert(!resDay3.cards.some((c) => c.id === 'period_pace_up'));
+
+  // Scenario C: Rent paid later in cycle (Day 15) + matching ₹100/day variable food (₹1,500)
+  const { store: sDay15, rentRule: ruleDay15, setToday: setDay15 } = buildPreviousCycleStore('2026-11-30');
+  setDay15('2026-12-15');
+  sDay15.syncPeriodsToDate('2026-12-15');
+  const decInst15 = selectFixedBillsViewModel(sDay15.getState()).instances.find((i) => i.instance.ruleId === ruleDay15.id).instance;
+  sDay15.payFixedBill({ instanceId: decInst15.instanceId, amountPaise: 1200000, bucket: 'upi', effectiveDate: '2026-12-15', settleOnPayment: true });
+  sDay15.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 150000, effectiveDate: '2026-12-10', note: 'Half-month food' });
+  const resDay15 = computeSmartSpendingInsights(sDay15.getState(), null, { today: '2026-12-15' });
+  assertEqual(resDay15.metrics.periodComparison.dailyRateChangePct, 0);
+  assertEqual(resDay15.metrics.periodComparison.direction, 'flat');
+  assert(!resDay15.cards.some((c) => c.id === 'period_pace_up'));
+
+  // Scenario D: Genuine increase in variable food (add ₹1,500 more -> ₹3,000 over 15d = ₹200/day vs ₹100/day = +100%)
+  sDay15.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 150000, effectiveDate: '2026-12-14', note: 'Extra dining' });
+  const resFoodSurge = computeSmartSpendingInsights(sDay15.getState(), null, { today: '2026-12-15' });
+  assertEqual(resFoodSurge.metrics.periodComparison.dailyRateChangePct, 100);
+  assertEqual(resFoodSurge.metrics.periodComparison.direction, 'up');
+  assert(resFoodSurge.cards.some((c) => c.id === 'period_pace_up'), 'Genuine variable food pace jump must emit period_pace_up');
+  assert(resFoodSurge.cards.some((c) => c.id === 'category_shift_food_mess'), 'Genuine variable food surge must emit category card');
+});
+
+test('smart insights H1: recurring expense payments and shared fixed/variable categories avoid false surges', async () => {
+  let today = '2026-11-30';
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => today,
+    locks: { request: async (_n, cb) => cb() },
+  });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 200000,
+    openingUpiPaise: 3000000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 2000000,
+  });
+
+  // Shared category `utilities_recharge`: Fixed ₹1,200 Wi-Fi + ₹300 variable recharge (₹10/day)
+  // Shared category `health`: Recurring ₹2,500 membership + ₹300 variable pharmacy (₹10/day)
+  const wifiRule = store.addFixedRule({
+    title: 'Fiber Wi-Fi',
+    defaultAmountPaise: 120000,
+    category: 'utilities_recharge',
+    preferredBucket: 'upi',
+    dueDay: 1,
+  });
+  const novWifi = selectFixedBillsViewModel(store.getState()).instances.find((i) => i.instance.ruleId === wifiRule.id).instance;
+  store.payFixedBill({ instanceId: novWifi.instanceId, amountPaise: 120000, bucket: 'upi', effectiveDate: '2026-11-01', settleOnPayment: true });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'utilities_recharge', amountPaise: 30000, effectiveDate: '2026-11-12', note: 'Nov topup' });
+
+  const gymRule = store.addRecurringRule({
+    title: 'Health Club',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-11-01',
+    amountPaise: 250000,
+    bucket: 'upi',
+    category: 'health',
+  });
+  await store.confirmRecurringOccurrence(gymRule.id, '2026-11-01');
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'health', amountPaise: 30000, effectiveDate: '2026-11-18', note: 'Nov pharmacy' });
+
+  // Cycle 2, Day 3: Pay both bills identically early in cycle + match ₹10/day variable in both shared categories
+  today = '2026-12-03';
+  store.syncPeriodsToDate(today);
+  const decWifi = selectFixedBillsViewModel(store.getState()).instances.find((i) => i.instance.ruleId === wifiRule.id).instance;
+  store.payFixedBill({ instanceId: decWifi.instanceId, amountPaise: 120000, bucket: 'upi', effectiveDate: '2026-12-01', settleOnPayment: true });
+  await store.confirmRecurringOccurrence(gymRule.id, '2026-12-01');
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'utilities_recharge', amountPaise: 3000, effectiveDate: '2026-12-02', note: 'Dec topup' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'health', amountPaise: 3000, effectiveDate: '2026-12-02', note: 'Dec pharmacy' });
+
+  const noSurge = selectSmartSpendingInsights(store.getState(), today);
+  const utilRow = noSurge.metrics.categoryChanges.find((c) => c.category === 'utilities_recharge');
+  const healthRow = noSurge.metrics.categoryChanges.find((c) => c.category === 'health');
+  assertEqual(utilRow?.currentCommittedPaise, 120000);
+  assertEqual(utilRow?.currentDiscretionaryPaise, 3000);
+  assertEqual(utilRow?.dailyRateChangePct, 0);
+  assertEqual(utilRow?.status, 'flat', 'Fixed bill sharing category must not trigger false category surge');
+  assertEqual(healthRow?.currentCommittedPaise, 250000);
+  assertEqual(healthRow?.currentDiscretionaryPaise, 3000);
+  assertEqual(healthRow?.dailyRateChangePct, 0);
+  assertEqual(healthRow?.status, 'flat', 'Posted recurring payment sharing category must not trigger false category surge');
+  assertEqual(noSurge.metrics.periodComparison.dailyRateChangePct, 0);
+  assert(!noSurge.cards.some((c) => c.id.startsWith('category_shift_') || c.id === 'period_pace_up'));
+
+  // Increase variable utilities_recharge from ₹30 to ₹300 over 3 days (₹100/day vs ₹10/day = +900%)
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'utilities_recharge', amountPaise: 27000, effectiveDate: '2026-12-03', note: 'Extra variable pack' });
+  const utilSurge = selectSmartSpendingInsights(store.getState(), today);
+  const surgedUtil = utilSurge.metrics.categoryChanges.find((c) => c.category === 'utilities_recharge');
+  assertEqual(surgedUtil?.currentDiscretionaryPaise, 30000);
+  assertEqual(surgedUtil?.dailyRateChangePct, 900);
+  assertEqual(surgedUtil?.status, 'up');
+  assert(utilSurge.cards.some((c) => c.id === 'category_shift_utilities_recharge'));
+});
+
+test('smart insights M1: preserves initial onboarding tracking start after period closes without shifting unrelated cycles', () => {
+  let today = '2026-12-31';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-20',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 1000000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 1500000,
+  });
+
+  // Spend ₹3,600 over Dec 20..31 (12 tracked days -> ₹300/day; weekend Sat/Sun = Dec 20,26,27 = 3 days, weekdays = 9 days)
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 120000, effectiveDate: '2026-12-20', note: 'First week' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 120000, effectiveDate: '2026-12-24', note: 'Mid week' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 120000, effectiveDate: '2026-12-28', note: 'Year end' });
+
+  const activeDec = selectSmartSpendingInsights(store.getState(), '2026-12-31');
+  assertEqual(activeDec.metrics.activeElapsedDays, 12);
+  assertEqual(activeDec.metrics.dailyAveragePaise, 30000);
+
+  // Advance into Jan 2027 (Dec period closes!) and spend ₹1,200 over 5 days (Jan 01..05 -> ₹240/day = -20% vs ₹300/day)
+  today = '2027-01-05';
+  store.syncPeriodsToDate(today);
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 120000, effectiveDate: '2027-01-03', note: 'Jan groceries' });
+
+  const closedDec = selectSmartSpendingInsights(store.getState(), today, { periodKey: '2026-12-01' });
+  assertEqual(closedDec.isActivePeriod, false);
+  assertEqual(closedDec.metrics.remainingDays, 0);
+  assertEqual(closedDec.metrics.totalPeriodDays, 31);
+  assertEqual(closedDec.metrics.activeElapsedDays, 12, 'Closed initial onboarding period must preserve 12 tracked days');
+  assertEqual(closedDec.metrics.dailyAveragePaise, 30000, 'Closed daily average must remain ₹300/day');
+  assertEqual(
+    closedDec.metrics.weekendWeekday.weekdayDays + closedDec.metrics.weekendWeekday.weekendDays,
+    12,
+    'Closed onboarding period weekend/weekday denominator must reflect only tracked days'
+  );
+
+  const activeJan = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(activeJan.metrics.periodComparison.previousDailyAveragePaise, 30000);
+  assertEqual(activeJan.metrics.periodComparison.dailyRateChangePct, -20, 'Jan ₹240/day vs Dec ₹300/day must be -20%, not +107%');
+  assertEqual(activeJan.metrics.periodComparison.direction, 'down');
+
+  // Later closed Jan period (when Feb starts) must use full 31 days (not onboardingDate)
+  today = '2027-02-04';
+  store.syncPeriodsToDate(today);
+  const closedJan = selectSmartSpendingInsights(store.getState(), today, { periodKey: '2027-01-01' });
+  assertEqual(closedJan.metrics.activeElapsedDays, 31, 'Subsequent closed cycle must retain full 31 calendar days');
+
+  // Backdated expense before onboardingDate inside initial period keeps intended start-date clamping after close
+  const backdatedState = structuredClone(store.getState());
+  backdatedState.ledger.push({
+    id: 'backdated_dec_15',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'other',
+    amountPaise: 50000,
+    effectiveDate: '2026-12-15',
+    periodKey: '2026-12-01',
+    note: 'Backdated expense',
+    createdAt: '2026-12-20T10:00:00.000Z',
+    updatedAt: '2026-12-20T10:00:00.000Z',
+  });
+  const closedWithBackdated = computeSmartSpendingInsights(backdatedState, '2026-12-01', { today: '2027-02-04' });
+  assertEqual(closedWithBackdated.metrics.activeElapsedDays, 17, 'Backdated Dec 15 expense inside Dec 01..31 must yield 17 tracked days');
+
+  // Synthetic unrelated historical closed period ending before onboardingDate must NOT be clamped by onboardingDate
+  const withEarlierPeriod = structuredClone(store.getState());
+  withEarlierPeriod.periods['2026-11-01'] = {
+    periodKey: '2026-11-01',
+    startDate: '2026-11-01',
+    endDate: '2026-11-30',
+    cycleStartDaySnapshot: 1,
+    status: 'closed',
+    rolloverApplied: true,
+    rolloverSweptPaise: 0,
+    closedAt: '2026-12-01T00:00:00.000Z',
+    summary: null,
+  };
+  const unrelatedClosed = computeSmartSpendingInsights(withEarlierPeriod, '2026-11-01', { today: '2027-02-04' });
+  assertEqual(unrelatedClosed.metrics.activeElapsedDays, 30, 'Historical period ending before onboardingDate must retain full 30 days');
+});
+
+test('smart insights M2: separates overdue recurring backlog from scheduled dues, honors skipped/posted records, and preserves store confirmation period', async () => {
+  let today = '2026-12-10';
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => today,
+    locks: { request: async (_n, cb) => cb() },
+  });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-20',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 2000000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 1500000,
+  });
+  store.syncPeriodsToDate('2026-12-10');
+
+  // Rule 1: One overdue occurrence from closed November cycle (2026-11-28) + Dec 28 scheduled in active Dec cycle
+  const monthlyOverdue = store.addRecurringRule({
+    title: 'Cloud Storage',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-11-28',
+    amountPaise: 50000,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+  });
+
+  const oneOverdue = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(oneOverdue.periodKey, '2026-12-01');
+  assertEqual(oneOverdue.metrics.commitments.overdueRecurringBacklogCount, 1);
+  assertEqual(oneOverdue.metrics.commitments.overdueRecurringBacklogPaise, 50000);
+  assertEqual(oneOverdue.metrics.commitments.upcomingDueRecurringCount, 1);
+  assertEqual(oneOverdue.metrics.commitments.upcomingDueRecurringExpensePaise, 50000, 'Upcoming must count Dec 28 only, not Nov 28 backlog');
+  assertEqual(oneOverdue.metrics.totalCommittedPaise, 50000);
+  assert(oneOverdue.cards.some((c) => c.id === 'overdue_recurring_backlog'));
+
+  // Confirm overdue Nov 28 occurrence on Dec 10 -> store posts into active Dec period & backlog clears without rewriting closed Nov
+  await store.confirmRecurringOccurrence(monthlyOverdue.id, '2026-11-28');
+  const afterOverdueConfirm = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(afterOverdueConfirm.metrics.postedRecurringExpensePaise, 50000);
+  assertEqual(afterOverdueConfirm.metrics.upcomingDueRecurringExpensePaise, 50000);
+  assertEqual(afterOverdueConfirm.metrics.commitments.overdueRecurringBacklogCount, 0);
+  assertEqual(afterOverdueConfirm.metrics.commitments.overdueRecurringBacklogPaise, 0);
+  assertEqual(afterOverdueConfirm.metrics.totalCommittedPaise, 100000);
+  const closedNovAfterConfirm = selectSmartSpendingInsights(store.getState(), today, { periodKey: '2026-11-01' });
+  assertEqual(closedNovAfterConfirm.metrics.postedRecurringExpensePaise, 0, 'Closed Nov must stay unaffected when overdue item confirms in Dec');
+
+  // Rule 2: Several overdue monthly cycles (Aug..Nov = 4 cycles, ₹400 each), then skip Aug & Sep and confirm Oct & Nov
+  const multiOverdue = store.addRecurringRule({
+    title: 'Journal Sub',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-08-05',
+    amountPaise: 40000,
+    bucket: 'upi',
+    category: 'academics',
+  });
+  const withMulti = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(withMulti.metrics.commitments.overdueRecurringBacklogCount, 4, 'Aug, Sep, Oct, Nov are overdue backlog');
+  assertEqual(withMulti.metrics.commitments.overdueRecurringBacklogPaise, 160000);
+  assertEqual(withMulti.metrics.commitments.upcomingDueRecurringExpensePaise, 90000, 'Dec 28 ₹500 + Dec 05 ₹400');
+
+  // Skip Aug 05 & Sep 05 -> backlog shrinks to 2; confirm Oct 05 & Nov 05 -> posted increases by ₹800, backlog hits 0, Dec 05 remains scheduled
+  await store.skipRecurringOccurrence(multiOverdue.id, '2026-08-05');
+  await store.skipRecurringOccurrence(multiOverdue.id, '2026-09-05');
+  const afterSkips = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(afterSkips.metrics.commitments.overdueRecurringBacklogCount, 2);
+  assertEqual(afterSkips.metrics.commitments.overdueRecurringBacklogPaise, 80000);
+  assertEqual(afterSkips.metrics.commitments.upcomingDueRecurringExpensePaise, 90000);
+
+  await store.confirmRecurringOccurrence(multiOverdue.id, '2026-10-05');
+  await store.confirmRecurringOccurrence(multiOverdue.id, '2026-11-05');
+  const afterPostedBacklog = selectSmartSpendingInsights(store.getState(), today);
+  assertEqual(afterPostedBacklog.metrics.commitments.overdueRecurringBacklogCount, 0);
+  assertEqual(afterPostedBacklog.metrics.commitments.overdueRecurringBacklogPaise, 0);
+  assertEqual(afterPostedBacklog.metrics.postedRecurringExpensePaise, 130000, 'Nov 28 (₹500) + Oct 05 (₹400) + Nov 05 (₹400)');
+  assertEqual(afterPostedBacklog.metrics.upcomingDueRecurringExpensePaise, 90000, 'Dec 28 (₹500) + Dec 05 (₹400) unaffected by skipped/posted records');
+});
+
+test('smart insights M2: multi-year weekly backlog advances accurately without silent 512 cap and flags MAX_RECURRING_PROJECTION_STEPS truncation explicitly', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-10' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 2000000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 2000000,
+  });
+
+  // Weekly rule starting 2016-01-01 (~570 weeks prior to Dec 2026, > old 512 limit!):
+  // 2016-01-01 is a Friday -> Dec 2026 Fridays are Dec 04, Dec 11, Dec 18, Dec 25 (4 occurrences * ₹200 = ₹800)
+  store.addRecurringRule({
+    title: 'Multi-Year Weekly',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2016-01-01',
+    amountPaise: 20000,
+    bucket: 'upi',
+    category: 'other',
+  });
+
+  const multiYearRes = selectSmartSpendingInsights(store.getState(), '2026-12-10');
+  assertEqual(multiYearRes.insufficiency.recurringProjectionTruncated, false);
+  assertEqual(multiYearRes.metrics.commitments.recurringProjectionTruncated, false);
+  assertEqual(multiYearRes.metrics.commitments.upcomingDueRecurringCount, 4, 'Must find all 4 Dec 2026 occurrences after multi-year backlog');
+  assertEqual(multiYearRes.metrics.commitments.upcomingDueRecurringExpensePaise, 80000, 'Current-period scheduled must exclude 569 prior-year weeks');
+  assert(multiYearRes.metrics.commitments.overdueRecurringBacklogCount > 550);
+  assertEqual(
+    multiYearRes.metrics.commitments.overdueRecurringBacklogPaise,
+    multiYearRes.metrics.commitments.overdueRecurringBacklogCount * 20000
+  );
+
+  // Add extreme weekly rule starting 1920-01-01 (> MAX_RECURRING_PROJECTION_STEPS = 4096 intervals before Dec 2026) -> explicit truncation warning
+  store.addRecurringRule({
+    title: 'Century Cap Rule',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '1920-01-01',
+    amountPaise: 10000,
+    bucket: 'cash',
+    category: 'other',
+  });
+
+  const truncatedRes = selectSmartSpendingInsights(store.getState(), '2026-12-10');
+  assertEqual(truncatedRes.insufficiency.recurringProjectionTruncated, true);
+  assertEqual(truncatedRes.metrics.commitments.recurringProjectionTruncated, true);
+  assert(
+    truncatedRes.insufficiency.reasons.some((r) => r.includes(String(MAX_RECURRING_PROJECTION_STEPS))),
+    'Insufficiency reasons must explicitly report safety-limit truncation'
+  );
+  // First rule's Dec occurrences remain preserved; truncated rule stops safely at cap without hanging or failing
+  assertEqual(truncatedRes.metrics.commitments.upcomingDueRecurringExpensePaise, 80000);
 });
 
 export async function runFoundationTests() {
