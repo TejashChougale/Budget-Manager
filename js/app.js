@@ -461,7 +461,7 @@ export function mountApp({
     labelSpan.textContent = 'Dark';
   }
 
-  function navigate(route) {
+  function navigate(route, options = null) {
     if (activeRoute !== route) {
       shouldAnimateRoute = true;
     }
@@ -469,6 +469,20 @@ export function mountApp({
     isDrawerOpen = false;
     settingsUiState.restoreError = null;
     settingsUiState.resetError = null;
+    if (route === 'history' && options && typeof options === 'object' && options.historyPreset) {
+      const preset = options.historyPreset;
+      const hasAdvancedPreset = Boolean(
+        (preset.bucketFilter && preset.bucketFilter !== 'all') ||
+          (preset.categoryFilter && preset.categoryFilter !== 'all') ||
+          preset.fromDate ||
+          preset.toDate ||
+          preset.minAmountText ||
+          preset.maxAmountText
+      );
+      Object.assign(historyFilters, createDefaultHistoryFilters(), preset, {
+        advancedOpen: Boolean(preset.advancedOpen ?? hasAdvancedPreset),
+      });
+    }
     syncSidebarState();
     render();
   }

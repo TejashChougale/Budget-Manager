@@ -2721,3 +2721,264 @@
     flex-wrap: wrap;
   }
 }
+
+/* ==========================================================================
+   Smart Spending Insights Cards & Expandable Explanations
+   ========================================================================== */
+
+.smart-insights-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.smart-insights-section .card-head {
+  margin-bottom: 0;
+}
+
+.smart-insights-head-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.smart-insights-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-3);
+}
+
+@media (min-width: 768px) {
+  .smart-insights-grid:not(.smart-insights-grid--compact) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .smart-insights-grid:not(.smart-insights-grid--compact) > .smart-insight-card:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+}
+
+.smart-insight-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-hairline);
+  border-left: 3px solid var(--color-analytics);
+  background: var(--color-surface-alt);
+  transition: border-color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.smart-insight-card--danger {
+  border-left-color: var(--color-negative);
+  background: var(--color-negative-soft);
+}
+
+.smart-insight-card--warning {
+  border-left-color: var(--color-warning-solid);
+  background: var(--color-warning-soft);
+}
+
+.smart-insight-card--positive {
+  border-left-color: var(--color-positive-solid);
+  background: var(--color-positive-soft);
+}
+
+.smart-insight-card--savings {
+  border-left-color: var(--color-savings);
+  background: var(--color-savings-soft);
+}
+
+.smart-insight-card--analytics {
+  border-left-color: var(--color-analytics);
+  background: var(--color-analytics-soft);
+}
+
+.smart-insight-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.smart-insight-pill {
+  white-space: nowrap;
+}
+
+.smart-insight-kind-tag {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.smart-insight-card__title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.smart-insight-card__summary {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--color-text-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.smart-insight-card__controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: auto;
+  padding-top: 0.15rem;
+}
+
+.smart-insight-why-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  min-height: 34px;
+  padding: 0.25rem 0.6rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-hairline);
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.smart-insight-why-btn:hover {
+  background: var(--color-surface-hover);
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+
+.smart-insight-why-btn svg {
+  flex: none;
+  transition: transform var(--transition-fast);
+}
+
+.smart-insight-why-btn[aria-expanded="true"] {
+  background: var(--color-surface-inset);
+  border-color: var(--color-border-strong);
+  color: var(--color-primary-text);
+}
+
+.smart-insight-why-btn[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.smart-insight-action-btn {
+  white-space: normal;
+  text-align: center;
+  max-width: 100%;
+}
+
+.smart-insight-why-panel {
+  padding: 0.55rem 0.7rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-hairline);
+  background: var(--color-surface);
+}
+
+.smart-insight-why-text {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.48;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.smart-insights-empty-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--color-border-strong);
+  background: var(--color-surface-inset);
+}
+
+.smart-insights-empty-box__title {
+  font-size: 0.92rem;
+  font-weight: 650;
+  color: var(--color-text);
+}
+
+.smart-insights-insufficiency {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-hairline);
+  background: var(--color-surface-inset);
+  color: var(--color-text-secondary);
+  font-size: 0.8rem;
+}
+
+.smart-insights-insufficiency--warning {
+  background: var(--color-warning-soft);
+  border-color: var(--color-warning-border);
+  color: var(--color-warning);
+}
+
+.smart-insights-insufficiency__head {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.smart-insights-reason-list {
+  margin: 0;
+  padding-left: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  font-size: 0.8rem;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.smart-insights-insufficiency--warning .smart-insights-reason-list {
+  color: var(--color-warning);
+}
+
+@media (max-width: 767px) {
+  .smart-insight-why-btn,
+  .smart-insight-action-btn,
+  .smart-insights-view-all-btn {
+    min-height: var(--tap-min);
+  }
+}
+
+@media (max-width: 420px) {
+  .smart-insight-card {
+    padding: var(--space-3);
+  }
+
+  .smart-insight-card__controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .smart-insight-why-btn,
+  .smart-insight-action-btn {
+    width: 100%;
+    justify-content: center;
+  }
+}

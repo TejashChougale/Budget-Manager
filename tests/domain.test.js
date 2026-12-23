@@ -101,6 +101,7 @@ import {
   prefersReducedMotion,
 } from '../js/ui/animate.js';
 import { openEntryModal } from '../js/ui/modals/entryModal.js';
+import { createSmartInsightsSection } from '../js/ui/smartInsights.js';
 import {
   THEME_META_COLORS,
   THEME_PREFERENCES,
@@ -6135,7 +6136,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v13 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v14 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6149,6 +6150,7 @@ test('serviceWorker script: v13 install asset caching, selective activate cleanu
     ['budget-manager-shell-v10', new Map([['./index.html', 'v10-index'], ['./js/app.js', 'v10-app']])],
     ['budget-manager-shell-v11', new Map([['./index.html', 'v11-index'], ['./css/components.css', 'v11-css']])],
     ['budget-manager-shell-v12', new Map([['./index.html', 'v12-index'], ['./css/tokens.css', 'v12-tokens']])],
+    ['budget-manager-shell-v13', new Map([['./index.html', 'v13-index'], ['./js/domain/analytics.js', 'v13-analytics']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6224,13 +6226,13 @@ test('serviceWorker script: v13 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v13 (NOT v12)
+  // 1. Install caches complete shell under budget-manager-shell-v14 (NOT v13)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v13'), 'Install must open budget-manager-shell-v13 cache');
+  assert(backingCaches.has('budget-manager-shell-v14'), 'Install must open budget-manager-shell-v14 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6238,6 +6240,8 @@ test('serviceWorker script: v13 install asset caching, selective activate cleanu
     './js/app.js',
     './js/state/store.js',
     './js/domain/recurring.js',
+    './js/domain/insights.js',
+    './js/ui/smartInsights.js',
     './js/ui/theme.js',
     './js/ui/animate.js',
     './js/ui/charts.js',
@@ -6246,11 +6250,11 @@ test('serviceWorker script: v13 install asset caching, selective activate cleanu
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v13 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v14 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
-  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v13 and unrelated caches untouched
+  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v14 and unrelated caches untouched
   let activatePromise = null;
   for (const fn of listeners.get('activate') || []) {
     fn({ waitUntil(p) { activatePromise = p; } });
@@ -6261,7 +6265,8 @@ test('serviceWorker script: v13 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v10'), false, 'Obsolete v10 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v11'), false, 'Obsolete v11 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v12'), false, 'Obsolete v12 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v13'), true, 'Active v13 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v13'), false, 'Obsolete v13 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v14'), true, 'Active v14 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6275,7 +6280,7 @@ test('serviceWorker script: v13 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v13');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v14');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -15320,6 +15325,414 @@ test('smart insights M2: multi-year weekly backlog advances accurately without s
   );
   // First rule's Dec occurrences remain preserved; truncated rule stops safely at cap without hanging or failing
   assertEqual(truncatedRes.metrics.commitments.upcomingDueRecurringExpensePaise, 80000);
+});
+
+test('smart insights phase3a: Analytics renders Smart Insights section below KPIs, keeps Period Insights intact, updates on period switch, and handles empty/insufficient states', () => {
+  if (typeof document === 'undefined') return;
+
+  // 1. Pre-onboarding & onboarded zero-expense states
+  const unonboardedStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-01' });
+  unonboardedStore.init();
+  const emptyUnonboarded = renderAnalyticsView(unonboardedStore);
+  assert(emptyUnonboarded.textContent.includes('No analytics data yet'));
+
+  // True zero-activity onboarded cycle (no savings target/goals/transactions): renders clear empty Smart Spending Insights box + insufficiency guide
+  const zeroOnlyStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-11-30' });
+  zeroOnlyStore.init();
+  zeroOnlyStore.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 200000,
+    openingUpiPaise: 1500000,
+    openingSavingsPaise: 0,
+    allowanceExpectedMonthlyPaise: 800000,
+    monthlySavingsTargetPaise: 0,
+  });
+
+  const zeroCycleView = renderAnalyticsView(zeroOnlyStore, { onNavigate: () => {} });
+  const zeroSmartSection = zeroCycleView.querySelector('.smart-insights-section');
+  assert(zeroSmartSection !== null, 'Analytics must render .smart-insights-section even with zero activity');
+  assert(zeroSmartSection.querySelector('.smart-insights-empty-box') !== null, 'Zero-card cycle must render .smart-insights-empty-box');
+  assert(zeroSmartSection.querySelectorAll('.smart-insights-reason-list li').length > 0, 'Zero-card cycle must list insufficiency reasons');
+
+  let today = '2026-11-30';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 200000,
+    openingUpiPaise: 1500000,
+    openingSavingsPaise: 100000,
+    allowanceExpectedMonthlyPaise: 800000,
+    monthlySavingsTargetPaise: 150000,
+  });
+
+  // Zero-expense cycle WITH an active monthly savings target still surfaces actionable Savings Target Opportunity card + insufficiency footer
+  const savingsTargetZeroSpendView = renderAnalyticsView(store, { onNavigate: () => {} });
+  assert(
+    savingsTargetZeroSpendView.querySelector('.smart-insight-card[data-insight-id="suggestion_meet_savings_target"]') !== null,
+    'Savings target shortfall with idle cash/UPI surplus should surface suggestion_meet_savings_target'
+  );
+  assert(
+    savingsTargetZeroSpendView.querySelector('.smart-insights-insufficiency') !== null,
+    'Active zero-spend cycle with savings suggestion card must still display insufficiency guidance'
+  );
+
+  // Also verify shared renderer handles explicit !hasPeriod input cleanly for compact/non-compact callers
+  const noPeriodEl = createSmartInsightsSection(selectSmartSpendingInsights(unonboardedStore.getState(), '2026-12-01'));
+  assert(noPeriodEl.querySelector('.smart-insights-empty') !== null);
+
+  // Populate Cycle 1 (Nov): variable baseline + income
+  store.logTransaction({ type: 'allowance', bucket: 'upi', amountPaise: 800000, effectiveDate: '2026-11-01', note: 'Nov allowance' });
+  for (let d = 2; d <= 5; d += 1) {
+    store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 20000, effectiveDate: `2026-11-0${d}`, note: 'Nov meal' });
+  }
+
+  // Advance to Cycle 2 (Dec 05 = 5 elapsed days): trigger multiple insight kinds (spending pace + category surge + outlier + savings suggestion + wallet)
+  today = '2026-12-05';
+  store.syncPeriodsToDate(today);
+  store.logTransaction({ type: 'allowance', bucket: 'upi', amountPaise: 800000, effectiveDate: '2026-12-01', note: 'Dec allowance' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 300000, effectiveDate: '2026-12-02', note: 'Big catering' });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'shopping', amountPaise: 100000, effectiveDate: '2026-12-04', note: 'Winter jacket' });
+  store.addSavingsGoal({ name: 'Desk Monitor', targetPaise: 200000 });
+
+  const sortedPeriods = getSortedPeriods(store.getState());
+  const novKey = sortedPeriods[0].periodKey;
+  const decKey = sortedPeriods[1].periodKey;
+
+  const expectedDec = selectSmartSpendingInsights(store.getState(), today, { periodKey: decKey });
+  const decView = renderAnalyticsView(store, { summaryPeriodKey: decKey, onNavigate: () => {} });
+
+  const children = Array.from(decView.children);
+  const kpiWrap = decView.querySelector('.analytics-kpis')?.parentElement;
+  const analyticsGrid = decView.querySelector('.analytics-grid');
+  assert(children.indexOf(kpiWrap) < children.indexOf(analyticsGrid), 'KPIs must precede Analytics grid');
+
+  const decSmart = analyticsGrid.querySelector('.smart-insights-section');
+  assert(decSmart !== null);
+  assertEqual(analyticsGrid.firstElementChild, decSmart, 'Smart Spending Insights must appear at top of .analytics-grid right below 4 KPIs');
+  assertEqual(decView.querySelectorAll('.analytics-kpis .metric-box').length, 4, '4 existing KPI cards must remain intact');
+
+  // Verify card count and descending domain priority order
+  const renderedCards = Array.from(decSmart.querySelectorAll('.smart-insight-card'));
+  assertEqual(renderedCards.length, expectedDec.cards.length, 'Analytics must render every prioritized Smart Insight card');
+  renderedCards.forEach((cardEl, idx) => {
+    assertEqual(cardEl.dataset.insightId, expectedDec.cards[idx].id);
+    assert(cardEl.textContent.includes(expectedDec.cards[idx].title));
+    assert(cardEl.textContent.includes(expectedDec.cards[idx].summary));
+  });
+
+  // Verify existing Period Insights + streak text preserved
+  const streaks = computeStreaks(store.getState(), today);
+  assert(decView.querySelector('.insight-list')?.textContent.includes(`Budget streaks: ${streaks.withinBudgetStreak} `));
+
+  // Switch selected period to closed Nov period -> cards update strictly to Nov's insights
+  const expectedNov = selectSmartSpendingInsights(store.getState(), today, { periodKey: novKey });
+  const novView = renderAnalyticsView(store, { summaryPeriodKey: novKey, onNavigate: () => {} });
+  const novSmart = novView.querySelector('.smart-insights-section');
+  const novCards = Array.from(novSmart.querySelectorAll('.smart-insight-card'));
+  assertEqual(novCards.length, expectedNov.cards.length, 'Period switch must re-compute insights for selected closed cycle');
+  assertEqual(
+    novSmart.querySelector('.smart-insights-head-right')?.textContent.includes('Closed cycle analysis'),
+    true,
+    'Closed cycle must display Closed cycle analysis label'
+  );
+  assert(novSmart.querySelector('.smart-insights-insufficiency') !== null, 'First cycle should show prior-period insufficiency notice');
+});
+
+test('smart insights phase3a: expandable Why explanations preserve ARIA state, focus, and compact preview mode', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-06' });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 1200000,
+    openingSavingsPaise: 50000,
+    allowanceExpectedMonthlyPaise: 500000,
+    monthlySavingsTargetPaise: 100000,
+  });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'shopping', amountPaise: 600000, effectiveDate: '2026-12-04', note: 'Laptop repair' });
+  store.addSavingsGoal({ name: 'Books Fund', targetPaise: 100000 });
+
+  const view = renderAnalyticsView(store, { onNavigate: () => {} });
+  document.body.appendChild(view);
+
+  try {
+    const whyBtns = Array.from(view.querySelectorAll('.smart-insight-why-btn'));
+    assert(whyBtns.length >= 2, 'Analytics must render expandable Why buttons for insights');
+
+    const firstBtn = whyBtns[0];
+    const controlsId = firstBtn.getAttribute('aria-controls');
+    const panel = view.querySelector(`#${controlsId}`);
+    assert(Boolean(controlsId) && panel !== null, 'Why button must reference valid explanation panel via aria-controls');
+    assertEqual(firstBtn.getAttribute('aria-expanded'), 'false');
+    assertEqual(panel.hidden, true);
+
+    firstBtn.focus();
+    firstBtn.click();
+    assertEqual(firstBtn.getAttribute('aria-expanded'), 'true');
+    assertEqual(panel.hidden, false);
+    assert(panel.textContent.trim().length > 10, 'Expanded panel must show domain explanation');
+    assertEqual(document.activeElement, firstBtn, 'Focus must remain on explanation button after expanding');
+
+    firstBtn.click();
+    assertEqual(firstBtn.getAttribute('aria-expanded'), 'false');
+    assertEqual(panel.hidden, true);
+
+    // Verify reusable compact preview mode limits visible cards cleanly while leaving full Dashboard untouched
+    const insights = selectSmartSpendingInsights(store.getState(), '2026-12-06');
+    let viewAllTriggered = false;
+    const compactSection = createSmartInsightsSection(insights, {
+      compact: true,
+      maxCards: 2,
+      onViewAll: () => {
+        viewAllTriggered = true;
+      },
+    });
+    assert(compactSection.classList.contains('smart-insights-section--compact'));
+    assert(compactSection.querySelectorAll('.smart-insight-card').length <= 2);
+    compactSection.querySelector('.smart-insights-view-all-btn')?.click();
+    assertEqual(viewAllTriggered, true);
+  } finally {
+    view.remove();
+  }
+});
+
+test('smart insights phase3a: insight actions apply History presets cleanly, navigate to Bills/Dashboard, and never mutate balances', () => {
+  if (typeof document === 'undefined') return;
+
+  const savedBody = Array.from(document.body.childNodes);
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <div id="app" class="app-shell app-shell--sidebar">
+      <aside id="app-sidebar" class="app-sidebar">
+        <div class="sidebar-top">
+          <div class="sidebar-brand"><div class="sidebar-brand__text"><span class="sidebar-brand__name">Budget Manager</span></div></div>
+          <button id="sidebar-toggle-btn" type="button"></button>
+        </div>
+        <button id="sidebar-new-tx-btn" type="button"></button>
+        <nav id="side-nav"></nav>
+        <div id="sidebar-footer"></div>
+      </aside>
+      <div id="sidebar-backdrop"></div>
+      <div class="app-workspace">
+        <header class="app-header">
+          <div class="app-header__inner">
+            <div class="app-header__brand"><span class="app-header__title">Budget Manager</span></div>
+            <div class="app-header__context">
+              <span id="header-page-title"></span>
+              <span id="header-period-chip" hidden></span>
+            </div>
+            <div id="header-actions" class="app-header__actions">
+              <nav id="top-nav"></nav>
+              <button id="header-quick-add-btn" type="button"></button>
+              <div id="theme-toggle-mount"></div>
+            </div>
+          </div>
+        </header>
+        <main id="app-main"></main>
+      </div>
+      <nav id="bottom-nav" hidden></nav>
+      <div id="modal-root"></div>
+      <div id="modal-closing-layer"></div>
+      <div id="toast-region"></div>
+    </div>
+  `;
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  let app = null;
+  try {
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-08' });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 1000000,
+      openingSavingsPaise: 50000,
+      allowanceExpectedMonthlyPaise: 600000,
+      monthlySavingsTargetPaise: 150000,
+    });
+    const foodTx = store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 180000, effectiveDate: '2026-12-03', note: 'Mess fee' });
+    store.logTransaction({ type: 'expense', bucket: 'cash', category: 'travel', amountPaise: 20000, effectiveDate: '2026-12-04', note: 'Bus pass' });
+    store.logTransaction({ type: 'expense', bucket: 'upi', category: 'shopping', amountPaise: 60000, effectiveDate: '2026-12-06', note: 'Clothes', split: { friendName: 'Asha', owedPaise: 30000 } });
+    store.addFixedRule({ title: 'Rent', defaultAmountPaise: 200000, category: 'rent_hostel', preferredBucket: 'upi', dueDay: 10 });
+    store.addSavingsGoal({ name: 'Headphones', targetPaise: 150000 });
+    // Suppress extra unused variable warning while ensuring valid setup
+    assert(Boolean(foodTx.entry.id));
+
+    const balancesBefore = JSON.stringify(store.getBalances());
+    const ledgerCountBefore = store.getState().ledger.length;
+
+    app = mountApp({ store });
+
+    // Pre-seed stale search in History before jumping from Analytics to verify preset cleans prior state
+    app.navigate('history');
+    const historySearch = document.querySelector('#app-main input[type="search"]');
+    historySearch.value = 'unrelated_stale_query';
+    historySearch.dispatchEvent(new Event('input', { bubbles: true }));
+
+    // Go to Analytics and click History preset action (Filter Food & Mess / View Food & Mess or Filter UPI)
+    app.navigate('analytics');
+    const historyActionBtn = Array.from(document.querySelectorAll('.smart-insight-action-btn')).find(
+      (b) => b.dataset.insightRoute === 'history'
+    );
+    assert(historyActionBtn !== null, 'Analytics must render at least one History insight action');
+    historyActionBtn.click();
+    assertEqual(document.getElementById('header-page-title').textContent, 'Transactions');
+    assertEqual(document.querySelector('#app-main input[type="search"]').value, '', 'History preset navigation must clear stale search query');
+    assert(document.querySelectorAll('.tx-row--history').length >= 1, 'Preset filter must show matching transactions cleanly');
+
+    // Verify Bills action navigation
+    app.navigate('analytics');
+    const billsActionBtn = Array.from(document.querySelectorAll('.smart-insight-action-btn')).find(
+      (b) => b.dataset.insightRoute === 'bills'
+    );
+    assert(billsActionBtn !== null, 'Analytics must render Bills insight action when fixed bills or splits exist');
+    billsActionBtn.click();
+    assertEqual(document.getElementById('header-page-title').textContent, 'Bills & Splits');
+
+    // Verify Dashboard action navigation without auto-mutating savings/ledger
+    app.navigate('analytics');
+    const dashActionBtn = Array.from(document.querySelectorAll('.smart-insight-action-btn')).find(
+      (b) => b.dataset.insightRoute === 'dashboard'
+    );
+    assert(dashActionBtn !== null, 'Analytics must render Dashboard savings action when surplus + goal exist');
+    dashActionBtn.click();
+    assertEqual(document.getElementById('header-page-title').textContent, 'Dashboard');
+
+    // Balances & ledger strictly untouched across all insight navigations
+    assertEqual(JSON.stringify(store.getBalances()), balancesBefore);
+    assertEqual(store.getState().ledger.length, ledgerCountBefore);
+  } finally {
+    app?.destroy();
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('smart insights phase3a: Light & Dark themes, 44px mobile touch targets, non-blur solid styling, and zero horizontal overflow across 320-1440px', async () => {
+  if (typeof document === 'undefined' || !document.body) return;
+
+  let today = '2026-11-30';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-01',
+    cycleStartDay: 1,
+    openingCashPaise: 100000,
+    openingUpiPaise: 2500000,
+    openingSavingsPaise: 50000,
+    allowanceExpectedMonthlyPaise: 1000000,
+    monthlySavingsTargetPaise: 150000,
+  });
+  for (let d = 2; d <= 5; d += 1) {
+    store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 25000, effectiveDate: `2026-11-0${d}`, note: 'Meal' });
+  }
+  today = '2026-12-08';
+  store.syncPeriodsToDate(today);
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 650000, effectiveDate: '2026-12-05', note: 'Long celebratory hostel banquet dinner with extended group' });
+  store.addFixedRule({ title: 'Internet Subscription', defaultAmountPaise: 99900, category: 'utilities_recharge', preferredBucket: 'upi', dueDay: 12 });
+  store.addSavingsGoal({ name: 'Laptop Replacement Fund', targetPaise: 500000 });
+
+  const iframe = document.createElement('iframe');
+  iframe.style.cssText = 'position:fixed;left:-10000px;top:0;width:1440px;height:900px;border:0;visibility:hidden;';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument;
+    const iframeWin = iframe.contentWindow;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en" data-theme="light"><head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/layout.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div id="app" class="app-shell app-shell--sidebar">
+        <aside id="app-sidebar" class="app-sidebar">
+          <div class="sidebar-top"><div class="sidebar-brand"><div class="sidebar-brand__text"><span class="sidebar-brand__name">Budget Manager</span></div></div></div>
+          <nav id="side-nav" class="side-nav"><button type="button" class="side-nav__item side-nav__item--active"><span class="side-nav__label">Analytics</span></button></nav>
+        </aside>
+        <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+        <div class="app-workspace">
+          <header class="app-header"><div class="app-header__inner"><div class="app-header__context"><span id="header-page-title" class="app-header__page-title">Analytics &amp; Insights</span></div></div></header>
+          <main id="app-main" class="app-main"></main>
+        </div>
+        <nav id="bottom-nav" class="bottom-nav"><button type="button" class="bottom-nav__item bottom-nav__item--active"><span>Analytics</span></button></nav>
+      </div>
+    </body></html>`);
+    iframeDoc.close();
+
+    const styleLinks = Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.all(
+      styleLinks.map((link) =>
+        link.sheet
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+              link.addEventListener('load', resolve, { once: true });
+              link.addEventListener('error', resolve, { once: true });
+            })
+      )
+    );
+    for (const link of styleLinks) {
+      assert(Boolean(link.sheet), `Stylesheet failed to load: ${link.getAttribute('href')}`);
+    }
+
+    const appMain = iframeDoc.getElementById('app-main');
+    const view = renderAnalyticsView(store, { onNavigate: () => {} });
+    appMain.appendChild(iframeDoc.adoptNode(view));
+
+    // Expand the first insight explanation panel before responsive measurements to verify expanded state doesn't overflow
+    const firstWhyBtn = appMain.querySelector('.smart-insight-why-btn');
+    assert(firstWhyBtn !== null);
+    firstWhyBtn.click();
+    assertEqual(firstWhyBtn.getAttribute('aria-expanded'), 'true');
+
+    const waitFrame = () =>
+      new Promise((resolve) => iframeWin.requestAnimationFrame(() => iframeWin.requestAnimationFrame(resolve)));
+
+    const surfaceBgs = {};
+    for (const themeName of ['light', 'dark']) {
+      iframeDoc.documentElement.dataset.theme = themeName;
+      iframe.style.width = '1280px';
+      await waitFrame();
+
+      const cardEl = appMain.querySelector('.smart-insight-card');
+      const cardStyle = iframeWin.getComputedStyle(cardEl);
+      assertEqual(cardStyle.backgroundImage, 'none', `${themeName} insight card must not use gradient backgrounds`);
+      assertEqual(cardStyle.backdropFilter || 'none', 'none', `${themeName} insight card must not use blur`);
+      surfaceBgs[themeName] = cardStyle.backgroundColor;
+
+      for (const vpWidth of [320, 360, 375, 768, 1024, 1440]) {
+        iframe.style.width = `${vpWidth}px`;
+        await waitFrame();
+        const layoutWidth = iframeDoc.documentElement.clientWidth;
+        assert(
+          iframeDoc.documentElement.scrollWidth <= layoutWidth,
+          `Analytics Smart Insights (${themeName}) overflowed at ${vpWidth}px: ${iframeDoc.documentElement.scrollWidth} > ${layoutWidth}`
+        );
+        if (vpWidth <= 375) {
+          const touchTargets = Array.from(appMain.querySelectorAll('.smart-insight-why-btn, .smart-insight-action-btn'));
+          for (const btn of touchTargets) {
+            const rect = btn.getBoundingClientRect();
+            assert(rect.height >= 44, `${themeName} at ${vpWidth}px mobile touch target height ${rect.height} < 44`);
+            assert(rect.right <= layoutWidth + 0.5, `${themeName} at ${vpWidth}px button clipped/overflowed right edge`);
+          }
+        }
+      }
+    }
+    assert(surfaceBgs.light !== surfaceBgs.dark, 'Light and dark Smart Insight surfaces must visibly respond to theme tokens');
+  } finally {
+    iframe.remove();
+  }
 });
 
 export async function runFoundationTests() {

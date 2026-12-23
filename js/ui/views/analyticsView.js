@@ -2,7 +2,7 @@ import { buildMonthlyReportData, computeStreaks } from '../../domain/analytics.j
 import { computePeriodCashflow } from '../../domain/balances.js';
 import { formatPaiseINR } from '../../domain/money.js';
 import { getActivePeriod, getSortedPeriods } from '../../domain/periods.js';
-import { selectSavingsGoalsViewModel } from '../../state/selectors.js';
+import { selectSavingsGoalsViewModel, selectSmartSpendingInsights } from '../../state/selectors.js';
 import { generateMonthlyReportPdf } from '../../storage/pdfReport.js';
 import { animateCountUpPaise, applyRouteEntrance } from '../animate.js';
 import {
@@ -13,6 +13,7 @@ import {
 import { downloadBlob, el, showToast } from '../dom.js';
 import { CATEGORY_LABELS, formatCivilDateHuman } from '../formatters.js';
 import { createIcon } from '../icons.js';
+import { createSmartInsightsSection } from '../smartInsights.js';
 
 function shortPeriodLabel(period) {
   const parts = formatCivilDateHuman(period.startDate).split(' ');
@@ -71,6 +72,21 @@ export function renderAnalyticsView(
   const report = buildMonthlyReportData(state, selectedKey, { today });
   const streaks = computeStreaks(state, today);
   const goalsVm = selectSavingsGoalsViewModel(state);
+  const smartInsights = selectSmartSpendingInsights(state, today, { periodKey: selectedKey });
+  const handleInsightAction = onNavigate
+    ? (action) => {
+        if (!action?.route) return;
+        onNavigate(
+          action.route,
+          action.historyPreset ? { historyPreset: action.historyPreset } : undefined
+        );
+      }
+    : null;
+  const smartInsightsSection = createSmartInsightsSection(smartInsights, {
+    wide: true,
+    idPrefix: 'analytics-insights',
+    onAction: handleInsightAction,
+  });
 
   const periodSelect = el('select', {
     id: 'analytics-period-select',
@@ -444,7 +460,16 @@ export function renderAnalyticsView(
   );
 
   root.appendChild(
-    el('div', { className: 'analytics-grid' }, comparisonCard, dailyCard, catCard, weekdayCard, insightsCard)
+    el(
+      'div',
+      { className: 'analytics-grid' },
+      smartInsightsSection,
+      comparisonCard,
+      dailyCard,
+      catCard,
+      weekdayCard,
+      insightsCard
+    )
   );
 
   applyRouteEntrance(root, { animateEntrance });
