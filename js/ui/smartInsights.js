@@ -122,7 +122,7 @@ export function renderSmartInsightCard(
             type: 'button',
             className: 'btn btn--xs btn--secondary smart-insight-action-btn',
             dataset: { insightRoute: card.action.route || '' },
-            onClick: () => onAction(card.action, card),
+            onClick: (e) => onAction(card.action, card, e.currentTarget),
           },
           el('span', {}, card.action.label),
           createIcon('chevronRight', 13)
@@ -297,12 +297,13 @@ export function createSmartInsightsSection(
       el('p', { className: 'empty-hint' }, emptyBody)
     );
 
-    if (reasons.length > 0) {
+    const displayedReasons = compact ? reasons.slice(0, 2) : reasons;
+    if (displayedReasons.length > 0) {
       emptyBox.appendChild(
         el(
           'ul',
           { className: 'smart-insights-reason-list' },
-          ...reasons.map((r) => el('li', {}, r))
+          ...displayedReasons.map((r) => el('li', {}, r))
         )
       );
     }

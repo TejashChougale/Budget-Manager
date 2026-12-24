@@ -2736,17 +2736,42 @@
   margin-bottom: 0;
 }
 
+.smart-insights-section .card-title-wrap {
+  flex-wrap: wrap;
+}
+
+.smart-insights-section--compact {
+  gap: 0.65rem;
+}
+
+.smart-insights-section--compact .card-head {
+  align-items: flex-start;
+  gap: 0.45rem var(--space-2);
+}
+
 .smart-insights-head-right {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.smart-insights-view-all-btn {
+  white-space: nowrap;
+  flex: none;
+  padding: 0 0.15rem;
 }
 
 .smart-insights-grid {
   display: grid;
   grid-template-columns: 1fr;
   gap: var(--space-3);
+}
+
+.smart-insights-grid--compact {
+  gap: 0.65rem;
 }
 
 @media (min-width: 768px) {
@@ -2795,6 +2820,20 @@
 .smart-insight-card--analytics {
   border-left-color: var(--color-analytics);
   background: var(--color-analytics-soft);
+}
+
+.smart-insight-card--compact {
+  padding: 0.7rem 0.85rem;
+  gap: 0.42rem;
+}
+
+.smart-insight-card--compact .smart-insight-card__title {
+  font-size: 0.91rem;
+}
+
+.smart-insight-card--compact .smart-insight-card__summary {
+  font-size: 0.83rem;
+  line-height: 1.42;
 }
 
 .smart-insight-card__head {
@@ -2962,7 +3001,9 @@
   .smart-insight-why-btn,
   .smart-insight-action-btn,
   .smart-insights-view-all-btn {
-    min-height: var(--tap-min);
+    /* +1px guards against sub-pixel fractional DPI rounding dropping slightly below 44px */
+    min-height: calc(var(--tap-min) + 1px);
+    padding-block: 0.55rem;
   }
 }
 

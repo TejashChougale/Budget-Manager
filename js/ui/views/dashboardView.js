@@ -2,7 +2,7 @@ import { buildMonthlyReportData } from '../../domain/analytics.js';
 import { MAX_GOAL_NAME_LENGTH, QUICK_EXPENSE_SHORTCUTS } from '../../domain/constants.js';
 import { diffDays } from '../../domain/dates.js';
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
-import { selectDashboardViewModel } from '../../state/selectors.js';
+import { selectDashboardViewModel, selectSmartSpendingInsights } from '../../state/selectors.js';
 import { generateMonthlyReportPdf } from '../../storage/pdfReport.js';
 import { animateCountUpPaise, applyRouteEntrance } from '../animate.js';
 import { createIncomeExpenseBarChart, createSpendingRing } from '../charts.js';
@@ -18,6 +18,7 @@ import {
   paiseToEditableString,
 } from '../formatters.js';
 import { createIcon } from '../icons.js';
+import { createSmartInsightsSection } from '../smartInsights.js';
 
 const PACE_TEXT = Object.freeze({
   green: 'On track · Comfortably within daily limit',
@@ -646,6 +647,7 @@ export function renderDashboardView(
         {
           type: 'button',
           className: 'btn btn--xs btn--primary',
+          dataset: { goalAction: 'create' },
           onClick: () => {
             showAddGoalForm = !showAddGoalForm;
             showLeftoverConfirm = false;
@@ -833,6 +835,10 @@ export function renderDashboardView(
             {
               type: 'button',
               className: 'btn btn--xs btn--secondary',
+              dataset: {
+                goalAction: 'add',
+                goalIncomplete: progress.isCompleted ? 'false' : 'true',
+              },
               onClick: () => {
                 activeGoalAction =
                   activeGoalAction?.goalId === goal.id && activeGoalAction.mode === 'add'
@@ -1641,6 +1647,67 @@ export function renderDashboardView(
   }
   renderRecurringCard();
 
+  const activeInsights = selectSmartSpendingInsights(state, today, {
+    periodKey: vm.activePeriod?.periodKey ?? null,
+  });
+
+  function focusGoalAllocationControl() {
+    const targetControl =
+      goalsCard.querySelector('button[data-goal-action="add"][data-goal-incomplete="true"]') ||
+      goalsCard.querySelector('button[data-goal-action="add"]') ||
+      goalsCard.querySelector('button[data-goal-action="create"]') ||
+      goalsCard;
+    if (typeof goalsCard.scrollIntoView === 'function') {
+      try {
+        goalsCard.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+      } catch {
+        goalsCard.scrollIntoView();
+      }
+    }
+    if (targetControl && typeof targetControl.focus === 'function') {
+      if (targetControl === goalsCard && !goalsCard.hasAttribute('tabindex')) {
+        goalsCard.setAttribute('tabindex', '-1');
+      }
+      targetControl.focus();
+    }
+  }
+
+  function handleDashboardInsightAction(action, card, sourceBtn) {
+    if (!action || typeof action !== 'object' || typeof action.route !== 'string') {
+      return;
+    }
+    if (action.route === 'history') {
+      onNavigate?.(
+        'history',
+        action.historyPreset ? { historyPreset: action.historyPreset } : undefined
+      );
+      return;
+    }
+    if (action.route === 'bills') {
+      onNavigate?.('bills');
+      return;
+    }
+    if (action.route === 'dashboard') {
+      if (card?.id === 'suggestion_meet_savings_target') {
+        onOpenEntryModal?.({ mode: 'transfer', sourceButton: sourceBtn || null });
+        return;
+      }
+      if (card?.id === 'suggestion_allocate_goal') {
+        focusGoalAllocationControl();
+      }
+    }
+  }
+
+  const dashInsightsSection = createSmartInsightsSection(activeInsights, {
+    compact: true,
+    maxCards: 2,
+    idPrefix: 'dash-insights',
+    showInsufficiency: false,
+    onAction: handleDashboardInsightAction,
+    onViewAll: onNavigate ? () => onNavigate('analytics') : null,
+    viewAllLabel: 'See all insights',
+  });
+
   const leftCol = el(
     'div',
     { className: 'dashboard-col' },
@@ -1655,6 +1722,7 @@ export function renderDashboardView(
     'div',
     { className: 'dashboard-col' },
     recurringCard,
+    dashInsightsSection,
     overviewCard,
     monthlySummaryCard,
     catCard,
