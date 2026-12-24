@@ -2982,3 +2982,11 @@
     justify-content: center;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .smart-insight-card,
+  .smart-insight-why-btn,
+  .smart-insight-why-btn svg {
+    transition: none;
+  }
+}

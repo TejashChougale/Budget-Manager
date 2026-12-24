@@ -15469,6 +15469,8 @@ test('smart insights phase3a: expandable Why explanations preserve ARIA state, f
     const controlsId = firstBtn.getAttribute('aria-controls');
     const panel = view.querySelector(`#${controlsId}`);
     assert(Boolean(controlsId) && panel !== null, 'Why button must reference valid explanation panel via aria-controls');
+    assertEqual(panel.getAttribute('role'), 'region', 'Expanded explanation panel must expose region role');
+    assertEqual(panel.getAttribute('aria-labelledby'), firstBtn.id, 'Explanation panel must be labelled by its toggle button');
     assertEqual(firstBtn.getAttribute('aria-expanded'), 'false');
     assertEqual(panel.hidden, true);
 
@@ -15483,6 +15485,23 @@ test('smart insights phase3a: expandable Why explanations preserve ARIA state, f
     assertEqual(firstBtn.getAttribute('aria-expanded'), 'false');
     assertEqual(panel.hidden, true);
 
+    // Verify shared renderer enforces priority-based ordering even when passed unsorted cards
+    const unorderedInsights = {
+      hasPeriod: true,
+      hasData: true,
+      isActivePeriod: true,
+      metrics: { activeElapsedDays: 6, totalPeriodDays: 31 },
+      insufficiency: { reasons: [] },
+      cards: [
+        { id: 'low_card', kind: 'pattern', severity: 'analytics', priority: 20, title: 'Low Card', summary: 'Low', explanation: 'Low exp' },
+        { id: 'high_card', kind: 'warning', severity: 'danger', priority: 95, title: 'High Card', summary: 'High', explanation: 'High exp' },
+        { id: 'mid_card', kind: 'suggestion', severity: 'savings', priority: 60, title: 'Mid Card', summary: 'Mid', explanation: 'Mid exp' },
+      ],
+    };
+    const orderedSection = createSmartInsightsSection(unorderedInsights, { idPrefix: 'priority-test' });
+    const orderedIds = Array.from(orderedSection.querySelectorAll('.smart-insight-card')).map((c) => c.dataset.insightId);
+    assertEqual(orderedIds.join(','), 'high_card,mid_card,low_card', 'Renderer must order cards by descending priority');
+
     // Verify reusable compact preview mode limits visible cards cleanly while leaving full Dashboard untouched
     const insights = selectSmartSpendingInsights(store.getState(), '2026-12-06');
     let viewAllTriggered = false;
@@ -15494,7 +15513,12 @@ test('smart insights phase3a: expandable Why explanations preserve ARIA state, f
       },
     });
     assert(compactSection.classList.contains('smart-insights-section--compact'));
-    assert(compactSection.querySelectorAll('.smart-insight-card').length <= 2);
+    const compactRendered = Array.from(compactSection.querySelectorAll('.smart-insight-card'));
+    assert(compactRendered.length <= 2);
+    if (compactRendered.length === 2) {
+      assertEqual(compactRendered[0].dataset.insightId, insights.cards[0].id);
+      assertEqual(compactRendered[1].dataset.insightId, insights.cards[1].id);
+    }
     compactSection.querySelector('.smart-insights-view-all-btn')?.click();
     assertEqual(viewAllTriggered, true);
   } finally {
@@ -15546,11 +15570,12 @@ test('smart insights phase3a: insight actions apply History presets cleanly, nav
   document.body.appendChild(host);
 
   let app = null;
+  let today = '2026-11-30';
   try {
-    const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-08' });
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
     store.init();
     store.completeOnboarding({
-      onboardingDate: '2026-12-01',
+      onboardingDate: '2026-11-01',
       cycleStartDay: 1,
       openingCashPaise: 50000,
       openingUpiPaise: 1000000,
@@ -15558,6 +15583,9 @@ test('smart insights phase3a: insight actions apply History presets cleanly, nav
       allowanceExpectedMonthlyPaise: 600000,
       monthlySavingsTargetPaise: 150000,
     });
+    store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 20000, effectiveDate: '2026-11-05', note: 'Nov baseline' });
+    today = '2026-12-08';
+    store.syncPeriodsToDate(today);
     const foodTx = store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 180000, effectiveDate: '2026-12-03', note: 'Mess fee' });
     store.logTransaction({ type: 'expense', bucket: 'cash', category: 'travel', amountPaise: 20000, effectiveDate: '2026-12-04', note: 'Bus pass' });
     store.logTransaction({ type: 'expense', bucket: 'upi', category: 'shopping', amountPaise: 60000, effectiveDate: '2026-12-06', note: 'Clothes', split: { friendName: 'Asha', owedPaise: 30000 } });
@@ -15566,6 +15594,7 @@ test('smart insights phase3a: insight actions apply History presets cleanly, nav
     // Suppress extra unused variable warning while ensuring valid setup
     assert(Boolean(foodTx.entry.id));
 
+    const stateBefore = JSON.stringify(store.getState());
     const balancesBefore = JSON.stringify(store.getBalances());
     const ledgerCountBefore = store.getState().ledger.length;
 
@@ -15577,15 +15606,45 @@ test('smart insights phase3a: insight actions apply History presets cleanly, nav
     historySearch.value = 'unrelated_stale_query';
     historySearch.dispatchEvent(new Event('input', { bubbles: true }));
 
-    // Go to Analytics and click History preset action (Filter Food & Mess / View Food & Mess or Filter UPI)
+    // Go to Analytics, switch period via #analytics-period-select DOM control, then switch back to active cycle
     app.navigate('analytics');
-    const historyActionBtn = Array.from(document.querySelectorAll('.smart-insight-action-btn')).find(
-      (b) => b.dataset.insightRoute === 'history'
+    const periodSelect = document.getElementById('analytics-period-select');
+    assert(periodSelect !== null && periodSelect.options.length >= 2, 'Analytics must render period switcher');
+    const sortedPeriods = getSortedPeriods(store.getState());
+    const novKey = sortedPeriods[0].periodKey;
+    const decKey = sortedPeriods[1].periodKey;
+    periodSelect.value = novKey;
+    periodSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    assert(
+      document.querySelector('.smart-insights-head-right')?.textContent.includes('Closed cycle analysis'),
+      'Changing #analytics-period-select must refresh Smart Insights in live app'
     );
-    assert(historyActionBtn !== null, 'Analytics must render at least one History insight action');
+    const activeSelectAgain = document.getElementById('analytics-period-select');
+    activeSelectAgain.value = decKey;
+    activeSelectAgain.dispatchEvent(new Event('change', { bubbles: true }));
+
+    // Click History preset action (e.g. Filter Category or Filter Wallet) and confirm actual History filter controls update
+    const decInsights = selectSmartSpendingInsights(store.getState(), today, { periodKey: decKey });
+    const expectedHistoryCard = decInsights.cards.find((c) => c.action?.route === 'history');
+    assert(expectedHistoryCard !== undefined, 'Active insights must include at least one History action');
+    const historyActionBtn = document.querySelector(
+      `.smart-insight-card[data-insight-id="${expectedHistoryCard.id}"] .smart-insight-action-btn`
+    );
+    assert(historyActionBtn !== null, 'Analytics must render History insight action button');
     historyActionBtn.click();
     assertEqual(document.getElementById('header-page-title').textContent, 'Transactions');
     assertEqual(document.querySelector('#app-main input[type="search"]').value, '', 'History preset navigation must clear stale search query');
+    const preset = expectedHistoryCard.action.historyPreset || {};
+    if (preset.typeFilter) {
+      const selectedTypeBtn = document.querySelector(`[data-type-filter="${preset.typeFilter}"]`);
+      assertEqual(selectedTypeBtn?.getAttribute('aria-pressed'), 'true', 'History preset must apply typeFilter pill');
+    }
+    if (preset.categoryFilter) {
+      assertEqual(document.getElementById('history-filter-category')?.value, preset.categoryFilter, 'History preset must apply categoryFilter');
+    }
+    if (preset.bucketFilter) {
+      assertEqual(document.getElementById('history-filter-bucket')?.value, preset.bucketFilter, 'History preset must apply bucketFilter');
+    }
     assert(document.querySelectorAll('.tx-row--history').length >= 1, 'Preset filter must show matching transactions cleanly');
 
     // Verify Bills action navigation
@@ -15606,7 +15665,8 @@ test('smart insights phase3a: insight actions apply History presets cleanly, nav
     dashActionBtn.click();
     assertEqual(document.getElementById('header-page-title').textContent, 'Dashboard');
 
-    // Balances & ledger strictly untouched across all insight navigations
+    // Complete store state, balances & ledger strictly untouched across all insight navigations & period switches
+    assertEqual(JSON.stringify(store.getState()), stateBefore);
     assertEqual(JSON.stringify(store.getBalances()), balancesBefore);
     assertEqual(store.getState().ledger.length, ledgerCountBefore);
   } finally {
@@ -15704,6 +15764,11 @@ test('smart insights phase3a: Light & Dark themes, 44px mobile touch targets, no
       iframeDoc.documentElement.dataset.theme = themeName;
       iframe.style.width = '1280px';
       await waitFrame();
+
+      const sectionEl = appMain.querySelector('.smart-insights-section');
+      const sectionStyle = iframeWin.getComputedStyle(sectionEl);
+      assertEqual(sectionStyle.backgroundImage, 'none', `${themeName} insight section must not use gradient backgrounds`);
+      assertEqual(sectionStyle.backdropFilter || 'none', 'none', `${themeName} insight section must not use blur`);
 
       const cardEl = appMain.querySelector('.smart-insight-card');
       const cardStyle = iframeWin.getComputedStyle(cardEl);

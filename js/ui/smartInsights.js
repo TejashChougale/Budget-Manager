@@ -79,13 +79,18 @@ export function renderSmartInsightCard(
   { onAction = null, idPrefix = 'insight', index = 0, compact = false } = {}
 ) {
   const meta = getInsightBadgeMeta(card);
-  const panelId = `${sanitizeDomIdPart(idPrefix)}-why-${index}-${sanitizeDomIdPart(card.id)}`;
+  const safePrefix = sanitizeDomIdPart(idPrefix);
+  const safeId = sanitizeDomIdPart(card.id);
+  const panelId = `${safePrefix}-why-${index}-${safeId}`;
+  const whyBtnId = `${panelId}-btn`;
 
   const whyPanel = el(
     'div',
     {
       id: panelId,
       className: 'smart-insight-why-panel',
+      role: 'region',
+      'aria-labelledby': whyBtnId,
       hidden: true,
     },
     el('p', { className: 'smart-insight-why-text' }, card.explanation || card.summary || '')
@@ -94,6 +99,7 @@ export function renderSmartInsightCard(
   const whyBtn = el(
     'button',
     {
+      id: whyBtnId,
       type: 'button',
       className: 'smart-insight-why-btn',
       'aria-expanded': 'false',
@@ -187,7 +193,13 @@ export function createSmartInsightsSection(
     viewAllLabel = 'See all insights',
   } = {}
 ) {
-  const allCards = Array.isArray(insights?.cards) ? insights.cards : [];
+  const allCards = Array.isArray(insights?.cards)
+    ? [...insights.cards].sort(
+        (a, b) =>
+          (Number(b?.priority) || 0) - (Number(a?.priority) || 0) ||
+          String(a?.id ?? '').localeCompare(String(b?.id ?? ''))
+      )
+    : [];
   const visibleCards =
     Number.isInteger(maxCards) && maxCards > 0 ? allCards.slice(0, maxCards) : allCards;
 
