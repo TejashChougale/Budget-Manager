@@ -462,7 +462,8 @@ export function mountApp({
   }
 
   function navigate(route, options = null) {
-    if (activeRoute !== route) {
+    const routeChanged = activeRoute !== route;
+    if (routeChanged) {
       shouldAnimateRoute = true;
     }
     activeRoute = route;
@@ -485,6 +486,13 @@ export function mountApp({
     }
     syncSidebarState();
     render();
+    if (routeChanged && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      try {
+        window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      } catch {
+        window.scrollTo(0, 0);
+      }
+    }
   }
 
   function handleOpenEntryModal(opts) {

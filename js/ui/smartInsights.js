@@ -81,6 +81,7 @@ export function renderSmartInsightCard(
   const meta = getInsightBadgeMeta(card);
   const safePrefix = sanitizeDomIdPart(idPrefix);
   const safeId = sanitizeDomIdPart(card.id);
+  const titleId = `${safePrefix}-title-${index}-${safeId}`;
   const panelId = `${safePrefix}-why-${index}-${safeId}`;
   const whyBtnId = `${panelId}-btn`;
 
@@ -104,6 +105,7 @@ export function renderSmartInsightCard(
       className: 'smart-insight-why-btn',
       'aria-expanded': 'false',
       'aria-controls': panelId,
+      'aria-describedby': titleId,
       onClick: () => {
         const nextExpanded = whyBtn.getAttribute('aria-expanded') !== 'true';
         whyBtn.setAttribute('aria-expanded', String(nextExpanded));
@@ -122,6 +124,7 @@ export function renderSmartInsightCard(
             type: 'button',
             className: 'btn btn--xs btn--secondary smart-insight-action-btn',
             dataset: { insightRoute: card.action.route || '' },
+            'aria-describedby': titleId,
             onClick: (e) => onAction(card.action, card, e.currentTarget),
           },
           el('span', {}, card.action.label),
@@ -133,6 +136,7 @@ export function renderSmartInsightCard(
     'article',
     {
       className: `smart-insight-card ${meta.cardClass}${compact ? ' smart-insight-card--compact' : ''}`,
+      'aria-labelledby': titleId,
       dataset: {
         insightId: card.id,
         insightKind: card.kind || 'pattern',
@@ -152,7 +156,7 @@ export function renderSmartInsightCard(
         ? el('span', { className: 'smart-insight-kind-tag' }, meta.kindLabel)
         : null
     ),
-    el('h3', { className: 'smart-insight-card__title' }, card.title),
+    el('h3', { id: titleId, className: 'smart-insight-card__title' }, card.title),
     el('p', { className: 'smart-insight-card__summary tabular' }, card.summary),
     el('div', { className: 'smart-insight-card__controls' }, whyBtn, actionBtn),
     whyPanel
