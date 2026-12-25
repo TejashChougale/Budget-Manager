@@ -13,7 +13,7 @@ import {
 import { downloadBlob, el, showToast } from '../dom.js';
 import { CATEGORY_LABELS, formatCivilDateHuman } from '../formatters.js';
 import { createIcon } from '../icons.js';
-import { createSmartInsightsSection } from '../smartInsights.js';
+import { createSmartInsightsSection, resolveInsightHistoryPreset } from '../smartInsights.js';
 
 function shortPeriodLabel(period) {
   const parts = formatCivilDateHuman(period.startDate).split(' ');
@@ -74,12 +74,25 @@ export function renderAnalyticsView(
   const goalsVm = selectSavingsGoalsViewModel(state);
   const smartInsights = selectSmartSpendingInsights(state, today, { periodKey: selectedKey });
   const handleInsightAction = onNavigate
-    ? (action) => {
-        if (!action?.route) return;
-        onNavigate(
-          action.route,
-          action.historyPreset ? { historyPreset: action.historyPreset } : undefined
-        );
+    ? (action, card) => {
+        if (!action || typeof action !== 'object' || !action.route) return;
+        if (action.route === 'history') {
+          onNavigate('history', {
+            historyPreset: resolveInsightHistoryPreset(action, card, smartInsights),
+          });
+          return;
+        }
+        if (action.route === 'dashboard') {
+          if (card?.id === 'suggestion_meet_savings_target') {
+            onNavigate('dashboard', { dashboardIntent: 'transfer' });
+            return;
+          }
+          if (card?.id === 'suggestion_allocate_goal') {
+            onNavigate('dashboard', { dashboardIntent: 'allocate_goal' });
+            return;
+          }
+        }
+        onNavigate(action.route);
       }
     : null;
   const smartInsightsSection = createSmartInsightsSection(smartInsights, {

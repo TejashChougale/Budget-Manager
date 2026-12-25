@@ -273,6 +273,7 @@ export function mountApp({
   let summaryPeriodKey = null;
   let selectedQuickBucket = null;
   let activeViewCleanup = null;
+  let lastRenderedToday = store.getToday();
   let shouldAnimateRoute = true;
   let newlyAddedEntryId = null;
   let isDrawerOpen = false;
@@ -461,8 +462,73 @@ export function mountApp({
     labelSpan.textContent = 'Dark';
   }
 
+  function applyDashboardIntent(intent) {
+    if (!intent || !mainEl || activeRoute !== 'dashboard') return false;
+    if (intent === 'transfer') {
+      const transferBtn = mainEl.querySelector('.quick-action[data-quick-action="transfer"]');
+      handleOpenEntryModal({ mode: 'transfer', sourceButton: transferBtn || null });
+      return true;
+    }
+    if (intent === 'allocate_goal') {
+      const goalTarget =
+        mainEl.querySelector('button[data-goal-action="add"][data-goal-incomplete="true"]') ||
+        mainEl.querySelector('button[data-goal-action="add"]') ||
+        mainEl.querySelector('button[data-goal-action="create"]');
+      if (goalTarget) {
+        const goalCard = goalTarget.closest('.summary-card');
+        if (typeof goalCard?.scrollIntoView === 'function') {
+          try {
+            goalCard.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+          } catch {
+            goalCard.scrollIntoView();
+          }
+        }
+        if (typeof goalTarget.focus === 'function') {
+          try {
+            goalTarget.focus({ preventScroll: true });
+          } catch {
+            goalTarget.focus();
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function focusDestinationHeading() {
+    if (!mainEl) return;
+    const focusTarget =
+      mainEl.querySelector('h1') ||
+      mainEl.querySelector('.page-title, .card-title') ||
+      mainEl;
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+      if (!focusTarget.hasAttribute('tabindex')) {
+        focusTarget.setAttribute('tabindex', '-1');
+      }
+      try {
+        focusTarget.focus({ preventScroll: true });
+      } catch {
+        focusTarget.focus();
+      }
+    }
+  }
+
   function navigate(route, options = null) {
     const routeChanged = activeRoute !== route;
+    const prevFocused =
+      typeof document !== 'undefined' ? document.activeElement : null;
+    const shouldMoveFocus = Boolean(
+      routeChanged && prevFocused && mainEl && mainEl.contains(prevFocused)
+    );
+    const dashboardIntent =
+      route === 'dashboard' &&
+      options &&
+      typeof options === 'object' &&
+      typeof options.dashboardIntent === 'string'
+        ? options.dashboardIntent
+        : null;
+
     if (routeChanged) {
       shouldAnimateRoute = true;
     }
@@ -493,6 +559,10 @@ export function mountApp({
         window.scrollTo(0, 0);
       }
     }
+    const handledIntent = applyDashboardIntent(dashboardIntent);
+    if (shouldMoveFocus && !handledIntent) {
+      focusDestinationHeading();
+    }
   }
 
   function handleOpenEntryModal(opts) {
@@ -511,11 +581,34 @@ export function mountApp({
     render();
   }
 
+  function syncNavContainer(containerEl, items, baseClass, activeClass, createBtn) {
+    if (!containerEl) return;
+    const existing = Array.from(containerEl.children);
+    const canReuse =
+      existing.length === items.length &&
+      existing.every((btn, idx) => btn.dataset?.navRoute === items[idx][0]);
+    if (canReuse) {
+      items.forEach(([route], idx) => {
+        const active = activeRoute === route;
+        const btn = existing[idx];
+        btn.classList.toggle(activeClass, active);
+        if (active) btn.setAttribute('aria-current', 'page');
+        else btn.removeAttribute('aria-current');
+      });
+      return;
+    }
+    containerEl.textContent = '';
+    for (const item of items) {
+      const [route] = item;
+      const active = activeRoute === route;
+      containerEl.appendChild(
+        createBtn(item, active, active ? `${baseClass} ${activeClass}` : baseClass)
+      );
+    }
+  }
+
   function renderNav(state) {
     const isOnboarded = Boolean(state.onboardingCompleted);
-    if (topNavEl) topNavEl.textContent = '';
-    if (sideNavEl) sideNavEl.textContent = '';
-    if (bottomNavEl) bottomNavEl.textContent = '';
     if (sidebarFooterEl) sidebarFooterEl.textContent = '';
 
     if (appShellEl) {
@@ -527,7 +620,12 @@ export function mountApp({
     }
 
     if (!isOnboarded) {
-      if (bottomNavEl) bottomNavEl.hidden = true;
+      if (topNavEl) topNavEl.textContent = '';
+      if (sideNavEl) sideNavEl.textContent = '';
+      if (bottomNavEl) {
+        bottomNavEl.textContent = '';
+        bottomNavEl.hidden = true;
+      }
       if (sidebarNewTxBtn) sidebarNewTxBtn.hidden = true;
       if (headerQuickAddBtn) headerQuickAddBtn.hidden = true;
       if (headerPeriodEl) headerPeriodEl.hidden = true;
@@ -568,56 +666,52 @@ export function mountApp({
       ['settings', 'Settings', 'settings', 'Settings'],
     ];
 
-    for (const [route, label, icon, mobileLabel] of items) {
-      const active = activeRoute === route;
-      if (topNavEl) {
-        topNavEl.appendChild(
-          el(
-            'button',
-            {
-              type: 'button',
-              className: `nav-pill ${active ? 'nav-pill--active' : ''}`,
-              'aria-current': active ? 'page' : undefined,
-              onClick: () => navigate(route),
-            },
-            createIcon(icon, 16),
-            label
-          )
-        );
-      }
-      if (sideNavEl) {
-        sideNavEl.appendChild(
-          el(
-            'button',
-            {
-              type: 'button',
-              className: `side-nav__item ${active ? 'side-nav__item--active' : ''}`,
-              'aria-current': active ? 'page' : undefined,
-              title: label,
-              onClick: () => navigate(route),
-            },
-            createIcon(icon, 18),
-            el('span', { className: 'side-nav__label' }, label)
-          )
-        );
-      }
-      if (bottomNavEl) {
-        bottomNavEl.appendChild(
-          el(
-            'button',
-            {
-              type: 'button',
-              className: `bottom-nav__item ${active ? 'bottom-nav__item--active' : ''}`,
-              'aria-current': active ? 'page' : undefined,
-              'aria-label': label,
-              onClick: () => navigate(route),
-            },
-            createIcon(icon, 20),
-            el('span', {}, mobileLabel)
-          )
-        );
-      }
-    }
+    syncNavContainer(topNavEl, items, 'nav-pill', 'nav-pill--active', ([route, label, icon], active, className) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          className,
+          dataset: { navRoute: route },
+          'aria-current': active ? 'page' : undefined,
+          onClick: () => navigate(route),
+        },
+        createIcon(icon, 16),
+        label
+      )
+    );
+
+    syncNavContainer(sideNavEl, items, 'side-nav__item', 'side-nav__item--active', ([route, label, icon], active, className) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          className,
+          dataset: { navRoute: route },
+          'aria-current': active ? 'page' : undefined,
+          title: label,
+          onClick: () => navigate(route),
+        },
+        createIcon(icon, 18),
+        el('span', { className: 'side-nav__label' }, label)
+      )
+    );
+
+    syncNavContainer(bottomNavEl, items, 'bottom-nav__item', 'bottom-nav__item--active', ([route, label, icon, mobileLabel], active, className) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          className,
+          dataset: { navRoute: route },
+          'aria-current': active ? 'page' : undefined,
+          'aria-label': label,
+          onClick: () => navigate(route),
+        },
+        createIcon(icon, 20),
+        el('span', {}, mobileLabel)
+      )
+    );
   }
 
   function renderQuarantineRecovery(notice) {
@@ -704,6 +798,7 @@ export function mountApp({
 
   function render() {
     if (!mainEl) return;
+    lastRenderedToday = store.getToday();
     const state = store.getState();
     const notice = store.getStartupNotice();
 
@@ -829,8 +924,24 @@ export function mountApp({
     render();
   }
 
+  function onVisibilityChange() {
+    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+    if (document.querySelector('#modal-root .modal-card')) return;
+    const currentToday = store.getToday();
+    if (
+      currentToday !== lastRenderedToday &&
+      (activeRoute === 'dashboard' || activeRoute === 'analytics') &&
+      store.getState().onboardingCompleted
+    ) {
+      render();
+    }
+  }
+
   if (typeof window !== 'undefined') {
     window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
   }
 
   const unsubStore = store.subscribe((nextState, meta) => {
@@ -904,6 +1015,9 @@ export function mountApp({
       window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
       window.removeEventListener('keydown', onShellKeyDown);
       window.removeEventListener('resize', onShellResize);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     }
     if (ownsThemeController) {
       themeController.destroy();

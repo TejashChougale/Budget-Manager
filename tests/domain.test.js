@@ -101,7 +101,7 @@ import {
   prefersReducedMotion,
 } from '../js/ui/animate.js';
 import { openEntryModal } from '../js/ui/modals/entryModal.js';
-import { createSmartInsightsSection } from '../js/ui/smartInsights.js';
+import { createSmartInsightsSection, resolveInsightHistoryPreset } from '../js/ui/smartInsights.js';
 import {
   THEME_META_COLORS,
   THEME_PREFERENCES,
@@ -6136,7 +6136,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v16 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v17 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6153,6 +6153,7 @@ test('serviceWorker script: v16 install asset caching, selective activate cleanu
     ['budget-manager-shell-v13', new Map([['./index.html', 'v13-index'], ['./js/domain/analytics.js', 'v13-analytics']])],
     ['budget-manager-shell-v14', new Map([['./index.html', 'v14-index'], ['./js/ui/smartInsights.js', 'v14-insights']])],
     ['budget-manager-shell-v15', new Map([['./index.html', 'v15-index'], ['./js/ui/views/dashboardView.js', 'v15-dash']])],
+    ['budget-manager-shell-v16', new Map([['./index.html', 'v16-index'], ['./js/app.js', 'v16-app']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6228,13 +6229,13 @@ test('serviceWorker script: v16 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v16 (NOT v15)
+  // 1. Install caches complete shell under budget-manager-shell-v17 (NOT v16)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v16'), 'Install must open budget-manager-shell-v16 cache');
+  assert(backingCaches.has('budget-manager-shell-v17'), 'Install must open budget-manager-shell-v17 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6252,11 +6253,11 @@ test('serviceWorker script: v16 install asset caching, selective activate cleanu
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v16 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v17 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
-  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v16 and unrelated caches untouched
+  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v17 and unrelated caches untouched
   let activatePromise = null;
   for (const fn of listeners.get('activate') || []) {
     fn({ waitUntil(p) { activatePromise = p; } });
@@ -6270,7 +6271,8 @@ test('serviceWorker script: v16 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v13'), false, 'Obsolete v13 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v14'), false, 'Obsolete v14 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v15'), false, 'Obsolete v15 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v16'), true, 'Active v16 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v16'), false, 'Obsolete v16 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v17'), true, 'Active v17 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6284,7 +6286,7 @@ test('serviceWorker script: v16 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v16');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v17');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -15349,7 +15351,7 @@ test('smart insights phase3a: Analytics renders Smart Insights section below KPI
     openingCashPaise: 200000,
     openingUpiPaise: 1500000,
     openingSavingsPaise: 0,
-    allowanceExpectedMonthlyPaise: 800000,
+    expectedMonthlyAllowancePaise: 800000,
     monthlySavingsTargetPaise: 0,
   });
 
@@ -15368,7 +15370,7 @@ test('smart insights phase3a: Analytics renders Smart Insights section below KPI
     openingCashPaise: 200000,
     openingUpiPaise: 1500000,
     openingSavingsPaise: 100000,
-    allowanceExpectedMonthlyPaise: 800000,
+    expectedMonthlyAllowancePaise: 800000,
     monthlySavingsTargetPaise: 150000,
   });
 
@@ -15456,7 +15458,7 @@ test('smart insights phase3a: expandable Why explanations preserve ARIA state, f
     openingCashPaise: 50000,
     openingUpiPaise: 1200000,
     openingSavingsPaise: 50000,
-    allowanceExpectedMonthlyPaise: 500000,
+    expectedMonthlyAllowancePaise: 500000,
     monthlySavingsTargetPaise: 100000,
   });
   store.logTransaction({ type: 'expense', bucket: 'upi', category: 'shopping', amountPaise: 600000, effectiveDate: '2026-12-04', note: 'Laptop repair' });
@@ -15466,6 +15468,10 @@ test('smart insights phase3a: expandable Why explanations preserve ARIA state, f
   document.body.appendChild(view);
 
   try {
+    assert(
+      view.querySelector('.smart-insight-card[data-insight-id="budget_exceeded"]') !== null,
+      'budget_exceeded insight must trigger genuinely when expenses exceed expectedMonthlyAllowancePaise'
+    );
     const whyBtns = Array.from(view.querySelectorAll('.smart-insight-why-btn'));
     assert(whyBtns.length >= 2, 'Analytics must render expandable Why buttons for insights');
 
@@ -15584,7 +15590,7 @@ test('smart insights phase3a: insight actions apply History presets cleanly, nav
       openingCashPaise: 50000,
       openingUpiPaise: 1000000,
       openingSavingsPaise: 50000,
-      allowanceExpectedMonthlyPaise: 600000,
+      expectedMonthlyAllowancePaise: 600000,
       monthlySavingsTargetPaise: 150000,
     });
     store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 20000, effectiveDate: '2026-11-05', note: 'Nov baseline' });
@@ -15692,7 +15698,7 @@ test('smart insights phase3a: Light & Dark themes, 44px mobile touch targets, no
     openingCashPaise: 100000,
     openingUpiPaise: 2500000,
     openingSavingsPaise: 50000,
-    allowanceExpectedMonthlyPaise: 1000000,
+    expectedMonthlyAllowancePaise: 1000000,
     monthlySavingsTargetPaise: 150000,
   });
   for (let d = 2; d <= 5; d += 1) {
@@ -15816,7 +15822,7 @@ test('smart insights phase3b: Dashboard renders compact top-2 insights for activ
     openingCashPaise: 50000,
     openingUpiPaise: 200000,
     openingSavingsPaise: 0,
-    allowanceExpectedMonthlyPaise: 500000,
+    expectedMonthlyAllowancePaise: 500000,
     monthlySavingsTargetPaise: 0,
   });
 
@@ -15863,7 +15869,7 @@ test('smart insights phase3b: Dashboard renders compact top-2 insights for activ
     openingCashPaise: 100000,
     openingUpiPaise: 2500000,
     openingSavingsPaise: 100000,
-    allowanceExpectedMonthlyPaise: 600000,
+    expectedMonthlyAllowancePaise: 600000,
     monthlySavingsTargetPaise: 150000,
   });
   for (let d = 2; d <= 5; d += 1) {
@@ -15922,6 +15928,7 @@ test('smart insights phase3b: Dashboard renders compact top-2 insights for activ
 
   const renderedCards = Array.from(dashInsightsEl.querySelectorAll('.smart-insight-card'));
   assertEqual(renderedCards.length, 2, 'Dashboard preview must cap cards at maximum 2');
+  assertEqual(renderedCards[0].dataset.insightId, 'budget_exceeded', 'budget_exceeded must lead Dashboard preview when baseline exceeded');
   assertEqual(renderedCards[0].dataset.insightId, expectedActive.cards[0].id);
   assertEqual(renderedCards[1].dataset.insightId, expectedActive.cards[1].id);
   assert(
@@ -15988,7 +15995,7 @@ test('smart insights phase3b: Dashboard See All, History/Bills/Transfer/Goal act
       openingCashPaise: 50000,
       openingUpiPaise: 2000000,
       openingSavingsPaise: 50000,
-      allowanceExpectedMonthlyPaise: 400000,
+      expectedMonthlyAllowancePaise: 400000,
       monthlySavingsTargetPaise: 150000,
     });
     // Triggers budget_exceeded (priority 96, route history) and suggestion_meet_savings_target (priority 74, route dashboard)
@@ -16000,6 +16007,10 @@ test('smart insights phase3b: Dashboard See All, History/Bills/Transfer/Goal act
     app = mountApp({ store: storeA });
     const dashInsights = document.querySelector('.smart-insights-section--compact');
     assert(dashInsights !== null, 'Mounted Dashboard must render compact Smart Insights section');
+    assert(
+      dashInsights.querySelector('.smart-insight-card[data-insight-id="budget_exceeded"]') !== null,
+      'budget_exceeded insight must genuinely trigger with corrected expectedMonthlyAllowancePaise fixture'
+    );
 
     // Expand Why explanation on Dashboard & verify focus + ARIA
     const dashWhyBtn = dashInsights.querySelector('.smart-insight-why-btn');
@@ -16051,7 +16062,7 @@ test('smart insights phase3b: Dashboard See All, History/Bills/Transfer/Goal act
       openingCashPaise: 50000,
       openingUpiPaise: 500000,
       openingSavingsPaise: 250000,
-      allowanceExpectedMonthlyPaise: 0,
+      expectedMonthlyAllowancePaise: 0,
       monthlySavingsTargetPaise: 0,
     });
     // Completed goal first, incomplete goal second -> Allocate action must target incomplete goal!
@@ -16145,7 +16156,7 @@ test('smart insights phase3b: Dashboard preview Light & Dark themes, 44px mobile
     openingCashPaise: 100000,
     openingUpiPaise: 2500000,
     openingSavingsPaise: 50000,
-    allowanceExpectedMonthlyPaise: 800000,
+    expectedMonthlyAllowancePaise: 800000,
     monthlySavingsTargetPaise: 150000,
   });
   for (let d = 2; d <= 5; d += 1) {
@@ -16294,7 +16305,7 @@ test('smart insights phase3c: card ARIA title labelling, button describedby link
     openingCashPaise: 50000,
     openingUpiPaise: 2500000,
     openingSavingsPaise: 100000,
-    allowanceExpectedMonthlyPaise: 400000,
+    expectedMonthlyAllowancePaise: 400000,
     monthlySavingsTargetPaise: 150000,
   });
   for (let d = 2; d <= 5; d += 1) {
@@ -16464,7 +16475,7 @@ test('smart insights phase3c: route navigation resets scroll cleanly with non-sm
       openingCashPaise: 50000,
       openingUpiPaise: 500000,
       openingSavingsPaise: 250000,
-      allowanceExpectedMonthlyPaise: 0,
+      expectedMonthlyAllowancePaise: 0,
       monthlySavingsTargetPaise: 0,
     });
     storeBills.addFixedRule({ title: 'Rent', defaultAmountPaise: 150000, category: 'rent_hostel', preferredBucket: 'upi', dueDay: 15 });
@@ -16636,6 +16647,400 @@ test('smart insights phase3c: unbroken long text wraps cleanly without horizonta
     }
   } finally {
     iframe.remove();
+  }
+});
+
+test('smart insights phase3d: History drill-downs scope to analyzed cycle, preserve single-day ranges, and wallet_distribution filters expenses only', () => {
+  if (typeof document === 'undefined') return;
+
+  const savedBody = Array.from(document.body.childNodes);
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <div id="app" class="app-shell app-shell--sidebar">
+      <aside id="app-sidebar" class="app-sidebar">
+        <div class="sidebar-top">
+          <div class="sidebar-brand"><div class="sidebar-brand__text"><span class="sidebar-brand__name">Budget Manager</span></div></div>
+          <button id="sidebar-toggle-btn" type="button"></button>
+        </div>
+        <button id="sidebar-new-tx-btn" type="button"></button>
+        <nav id="side-nav"></nav>
+        <div id="sidebar-footer"></div>
+      </aside>
+      <div id="sidebar-backdrop"></div>
+      <div class="app-workspace">
+        <header class="app-header">
+          <div class="app-header__inner">
+            <div class="app-header__brand"><span class="app-header__title">Budget Manager</span></div>
+            <div class="app-header__context">
+              <span id="header-page-title"></span>
+              <span id="header-period-chip" hidden></span>
+            </div>
+            <div id="header-actions" class="app-header__actions">
+              <nav id="top-nav"></nav>
+              <button id="header-quick-add-btn" type="button"></button>
+              <div id="theme-toggle-mount"></div>
+            </div>
+          </div>
+        </header>
+        <main id="app-main"></main>
+      </div>
+      <nav id="bottom-nav" hidden></nav>
+      <div id="modal-root"></div>
+      <div id="modal-closing-layer"></div>
+      <div id="toast-region"></div>
+    </div>
+  `;
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  let app = null;
+  try {
+    // 1. Unit check: resolveInsightHistoryPreset preserves explicit single-day unusual_day range and adds typeFilter:'expense' to wallet_distribution
+    const singleDayPreset = resolveInsightHistoryPreset(
+      { route: 'history', historyPreset: { typeFilter: 'expense', fromDate: '2026-12-05', toDate: '2026-12-05' } },
+      { id: 'unusual_day_2026-12-05' },
+      { hasPeriod: true, startDate: '2026-12-01', endDate: '2026-12-31' }
+    );
+    assertEqual(singleDayPreset.fromDate, '2026-12-05', 'Explicit single-day fromDate must be preserved');
+    assertEqual(singleDayPreset.toDate, '2026-12-05', 'Explicit single-day toDate must be preserved');
+
+    const walletPreset = resolveInsightHistoryPreset(
+      { route: 'history', historyPreset: { bucketFilter: 'upi' } },
+      { id: 'wallet_distribution' },
+      { hasPeriod: true, startDate: '2026-11-01', endDate: '2026-11-30' }
+    );
+    assertEqual(walletPreset.bucketFilter, 'upi');
+    assertEqual(walletPreset.typeFilter, 'expense');
+    assertEqual(walletPreset.fromDate, '2026-11-01');
+    assertEqual(walletPreset.toDate, '2026-11-30');
+
+    // 2. Live integration: Closed Nov cycle vs Active Dec cycle with UPI income/transfer + Cash/UPI expenses
+    let today = '2026-11-30';
+    const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-11-01',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 2500000,
+      openingSavingsPaise: 50000,
+      expectedMonthlyAllowancePaise: 200000,
+      monthlySavingsTargetPaise: 0,
+    });
+    store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 300000, effectiveDate: '2026-11-10', note: 'Nov Mess Overrun' });
+    today = '2026-12-08';
+    store.syncPeriodsToDate(today);
+    store.logTransaction({ type: 'income', bucket: 'upi', source: 'freelance', amountPaise: 400000, effectiveDate: '2026-12-02', note: 'Dec UPI Freelance' });
+    store.logTransaction({ type: 'transfer', transferKind: 'internal', fromBucket: 'upi', toBucket: 'cash', amountPaise: 100000, effectiveDate: '2026-12-03', note: 'Dec UPI ATM' });
+    store.logTransaction({ type: 'expense', bucket: 'upi', category: 'travel', amountPaise: 320000, effectiveDate: '2026-12-04', note: 'Dec UPI Flight' });
+    store.logTransaction({ type: 'expense', bucket: 'cash', category: 'food_mess', amountPaise: 20000, effectiveDate: '2026-12-05', note: 'Dec Cash Snack' });
+
+    const periods = getSortedPeriods(store.getState());
+    const novKey = periods[0].periodKey;
+    const decKey = periods[1].periodKey;
+    const stateBefore = JSON.stringify(store.getState());
+
+    app = mountApp({ store });
+
+    // A) Switch Analytics to closed Nov period -> Review Spending must scope History ONLY to Nov
+    app.navigate('analytics');
+    const periodSel = document.getElementById('analytics-period-select');
+    periodSel.value = novKey;
+    periodSel.dispatchEvent(new Event('change', { bubbles: true }));
+    const novBudgetBtn = document.querySelector('.smart-insight-card[data-insight-id="budget_exceeded"] .smart-insight-action-btn');
+    assert(novBudgetBtn !== null, 'Closed Nov cycle must show budget_exceeded action');
+    novBudgetBtn.click();
+    assertEqual(document.getElementById('header-page-title').textContent, 'Transactions');
+    assertEqual(document.getElementById('history-filter-period')?.value, novKey, 'Closed-cycle drill-down must select matching Nov period');
+    assertEqual(document.getElementById('history-filter-from')?.value, '2026-11-01');
+    assertEqual(document.getElementById('history-filter-to')?.value, '2026-11-30');
+    const novRowsText = Array.from(document.querySelectorAll('.tx-row--history')).map((r) => r.textContent).join('\n');
+    assert(novRowsText.includes('Nov Mess Overrun'), 'Nov History drill-down must include Nov entry');
+    assert(!novRowsText.includes('Dec UPI Flight'), 'Nov History drill-down must exclude active Dec entries');
+
+    // B) Closed-cycle wallet_distribution must set bucketFilter=upi AND typeFilter=expense AND scope dates
+    app.navigate('analytics');
+    const periodSelAgain = document.getElementById('analytics-period-select');
+    periodSelAgain.value = decKey;
+    periodSelAgain.dispatchEvent(new Event('change', { bubbles: true }));
+    const decWalletBtn = document.querySelector('.smart-insight-card[data-insight-id="wallet_distribution"] .smart-insight-action-btn');
+    assert(decWalletBtn !== null, 'Dec period must emit UPI-primary wallet_distribution insight');
+    decWalletBtn.click();
+    assertEqual(document.getElementById('history-filter-period')?.value, decKey);
+    assertEqual(document.getElementById('history-filter-bucket')?.value, 'upi');
+    assertEqual(document.querySelector('[data-type-filter="expense"]')?.getAttribute('aria-pressed'), 'true', 'wallet_distribution must filter Expenses only');
+    const walletRowsText = Array.from(document.querySelectorAll('.tx-row--history')).map((r) => r.textContent).join('\n');
+    assert(walletRowsText.includes('Dec UPI Flight'), 'Filtered UPI expenses must include Dec UPI Flight');
+    assert(!walletRowsText.includes('Dec UPI Freelance'), 'wallet_distribution must exclude UPI income');
+    assert(!walletRowsText.includes('Dec UPI ATM'), 'wallet_distribution must exclude UPI transfers');
+    assert(!walletRowsText.includes('Dec Cash Snack'), 'wallet_distribution must exclude Cash expenses');
+    assert(!walletRowsText.includes('Nov Mess Overrun'), 'Active-cycle drill-down must exclude closed Nov entries');
+
+    // C) Dashboard active-cycle History drill-down must scope to active Dec period cleanly
+    app.navigate('dashboard');
+    const dashBudgetBtn = document.querySelector('.smart-insights-section--compact .smart-insight-card[data-insight-id="budget_exceeded"] .smart-insight-action-btn');
+    assert(dashBudgetBtn !== null, 'Dashboard preview must render budget_exceeded action');
+    dashBudgetBtn.click();
+    assertEqual(document.getElementById('history-filter-period')?.value, decKey, 'Dashboard drill-down must scope History to active cycle');
+    assertEqual(document.getElementById('history-filter-from')?.value, '2026-12-01');
+    assertEqual(document.getElementById('history-filter-to')?.value, '2026-12-31');
+    const decHistText = Array.from(document.querySelectorAll('.tx-row--history')).map((r) => r.textContent).join('\n');
+    assert(decHistText.includes('Dec UPI Flight') && !decHistText.includes('Nov Mess Overrun'));
+
+    // D) Analytics unusual_day single-day filter remains single-day without broadening to full month
+    let todayOutlier = '2026-12-07';
+    const dayStore = createStore({ storage: createMemoryStorage(), getToday: () => todayOutlier });
+    dayStore.init();
+    dayStore.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 2000000,
+      openingSavingsPaise: 0,
+      expectedMonthlyAllowancePaise: 2500000,
+      monthlySavingsTargetPaise: 0,
+    });
+    for (let d = 1; d <= 5; d += 1) {
+      dayStore.logTransaction({ type: 'expense', bucket: 'upi', category: d % 2 ? 'food_mess' : 'travel', amountPaise: 15000, effectiveDate: `2026-12-0${d}`, note: `Quiet day ${d}` });
+    }
+    for (const [cat, note] of [
+      ['food_mess', 'Morning brunch'],
+      ['travel', 'Cab fare'],
+      ['shopping', 'Accessories'],
+      ['entertainment', 'Cinema'],
+    ]) {
+      dayStore.logTransaction({ type: 'expense', bucket: 'upi', category: cat, amountPaise: 30000, effectiveDate: '2026-12-06', note });
+    }
+    let capturedDayPreset = null;
+    const dayView = renderAnalyticsView(dayStore, {
+      onNavigate: (_r, opts) => {
+        capturedDayPreset = opts?.historyPreset ?? null;
+      },
+    });
+    const dayOutlierBtn = dayView.querySelector('.smart-insight-card[data-insight-id="unusual_day_2026-12-06"] .smart-insight-action-btn');
+    assert(dayOutlierBtn !== null, 'unusual_day_2026-12-06 card must render');
+    dayOutlierBtn.click();
+    assertEqual(capturedDayPreset?.fromDate, '2026-12-06', 'unusual_day preset must preserve single-day fromDate');
+    assertEqual(capturedDayPreset?.toDate, '2026-12-06', 'unusual_day preset must preserve single-day toDate');
+
+    assertEqual(JSON.stringify(store.getState()), stateBefore, 'History scoping actions must never mutate state');
+  } finally {
+    app?.destroy();
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+test('smart insights phase3d: Analytics savings intents, in-page vs navbar focus management, selector optimization, and midnight visibility refresh', () => {
+  if (typeof document === 'undefined') return;
+
+  const savedBody = Array.from(document.body.childNodes);
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <div id="app" class="app-shell app-shell--sidebar">
+      <aside id="app-sidebar" class="app-sidebar">
+        <div class="sidebar-top">
+          <div class="sidebar-brand"><div class="sidebar-brand__text"><span class="sidebar-brand__name">Budget Manager</span></div></div>
+          <button id="sidebar-toggle-btn" type="button"></button>
+        </div>
+        <button id="sidebar-new-tx-btn" type="button"></button>
+        <nav id="side-nav"></nav>
+        <div id="sidebar-footer"></div>
+      </aside>
+      <div id="sidebar-backdrop"></div>
+      <div class="app-workspace">
+        <header class="app-header">
+          <div class="app-header__inner">
+            <div class="app-header__brand"><span class="app-header__title">Budget Manager</span></div>
+            <div class="app-header__context">
+              <span id="header-page-title"></span>
+              <span id="header-period-chip" hidden></span>
+            </div>
+            <div id="header-actions" class="app-header__actions">
+              <nav id="top-nav"></nav>
+              <button id="header-quick-add-btn" type="button"></button>
+              <div id="theme-toggle-mount"></div>
+            </div>
+          </div>
+        </header>
+        <main id="app-main"></main>
+      </div>
+      <nav id="bottom-nav" hidden></nav>
+      <div id="modal-root"></div>
+      <div id="modal-closing-layer"></div>
+      <div id="toast-region"></div>
+    </div>
+  `;
+  document.body.textContent = '';
+  document.body.appendChild(host);
+
+  let app = null;
+  let currentToday = '2026-12-08';
+  const origVisibilityDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState') || Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+  try {
+    // 1. Selector optimization measurement: selectDashboardViewModel drops from 3x -> 1x on render and 0x extra on local sub-card toggles
+    const perfStore = createStore({ storage: createMemoryStorage(), getToday: () => currentToday });
+    perfStore.init();
+    perfStore.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 1500000,
+      openingSavingsPaise: 100000,
+      expectedMonthlyAllowancePaise: 500000,
+      monthlySavingsTargetPaise: 150000,
+    });
+    perfStore.addSavingsGoal({ name: 'Desk Lamp', targetPaise: 100000 });
+    perfStore.addRecurringRule({ title: 'Sub', kind: 'expense', frequency: 'monthly', startDate: '2026-12-20', amountPaise: 5000, bucket: 'upi', category: 'other' });
+
+    let vmCalls = 0;
+    const countingSelectVm = (s, td, opts) => {
+      vmCalls += 1;
+      return selectDashboardViewModel(s, td, opts);
+    };
+    const perfDash = renderDashboardView(perfStore, {
+      onOpenEntryModal: () => {},
+      onNavigate: () => {},
+      selectViewModel: countingSelectVm,
+    });
+    assertEqual(vmCalls, 1, 'Initial Dashboard render must invoke selectDashboardViewModel only once');
+    perfDash.querySelector('button[data-goal-action="create"]')?.click();
+    perfDash.querySelector('button[data-goal-action="add"]')?.click();
+    assertEqual(vmCalls, 1, 'Interactive Goals UI toggles must use focused selector and zero extra full Dashboard VM calls');
+
+    // 2. Analytics Transfer to Savings -> opens Transfer modal cleanly + Escape restores focus cleanly; In-page nav focus -> destination h1
+    const stateBeforeTransfer = JSON.stringify(perfStore.getState());
+    app = mountApp({ store: perfStore });
+
+    // Trigger in-page keyboard focus move: Dashboard "See all insights" -> focuses Analytics h1
+    const viewAllBtn = document.querySelector('.smart-insights-section--compact .smart-insights-view-all-btn');
+    assert(viewAllBtn !== null);
+    viewAllBtn.focus();
+    viewAllBtn.click();
+    assertEqual(document.getElementById('header-page-title').textContent, 'Analytics & Insights');
+    const analyticsH1 = document.querySelector('#app-main h1');
+    assert(analyticsH1 !== null && document.activeElement === analyticsH1, 'In-page route navigation must move focus to destination primary heading');
+
+    // Navbar navigation preserves focus on clicked nav button (no focus theft into #app-main)
+    const sideDashNav = Array.from(document.querySelectorAll('#side-nav button')).find(
+      (b) => b.textContent.trim() === 'Dashboard'
+    );
+    assert(sideDashNav !== null, 'Expected Dashboard sidebar nav button');
+    sideDashNav.focus();
+    sideDashNav.click();
+    assertEqual(document.getElementById('header-page-title').textContent, 'Dashboard');
+    assertEqual(document.activeElement, sideDashNav, 'Navbar navigation must keep focus on the nav button');
+
+    // Navigate back via Analytics and click Transfer to Savings -> opens Transfer modal on Dashboard without mutations
+    app.navigate('analytics');
+    const analyticsTransferBtn = document.querySelector('.smart-insight-card[data-insight-id="suggestion_meet_savings_target"] .smart-insight-action-btn');
+    assert(analyticsTransferBtn !== null, 'Analytics must render suggestion_meet_savings_target action');
+    analyticsTransferBtn.focus();
+    analyticsTransferBtn.click();
+    assertEqual(document.getElementById('header-page-title').textContent, 'Dashboard');
+    const modal = document.querySelector('#modal-root .modal-card');
+    assert(modal !== null, 'Analytics Transfer to Savings must open Entry Modal on Dashboard');
+    const transferTab = Array.from(modal.querySelectorAll('[role="tab"]')).find((t) => t.textContent.trim() === 'Transfer');
+    assertEqual(transferTab?.getAttribute('aria-selected'), 'true');
+    assertEqual(JSON.stringify(perfStore.getState()), stateBeforeTransfer, 'Transfer intent must not mutate financial state');
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assertEqual(document.querySelector('#modal-root .modal-card'), null);
+    assertEqual(
+      document.activeElement,
+      document.querySelector('.quick-action[data-quick-action="transfer"]'),
+      'Escape from Analytics-opened Transfer modal must restore focus to connected Dashboard Transfer control'
+    );
+
+    // 3. Midnight refresh on visibilitychange when getToday() advances (and stops after destroy())
+    assert(document.querySelector('.dashboard-welcome__sub')?.textContent !== undefined);
+    assert(document.querySelector('.smart-insights-head-right')?.textContent.includes('Day 8 of 31'));
+
+    let visState = 'visible';
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visState,
+    });
+
+    // Same day -> must NOT break or needlessly reset Transfer focus
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert(document.querySelector('.smart-insights-head-right')?.textContent.includes('Day 8 of 31'));
+
+    // Hidden state past midnight -> ignored until visible
+    currentToday = '2026-12-09';
+    visState = 'hidden';
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert(document.querySelector('.smart-insights-head-right')?.textContent.includes('Day 8 of 31'));
+
+    // Visible state past midnight -> refreshes Dashboard elapsed days without mutating store
+    visState = 'visible';
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert(
+      document.querySelector('.smart-insights-head-right')?.textContent.includes('Day 9 of 31'),
+      'Midnight visibilitychange must refresh Dashboard active-day Smart Insights'
+    );
+    assertEqual(JSON.stringify(perfStore.getState()), stateBeforeTransfer, 'Midnight refresh must not mutate financial state');
+
+    app.destroy();
+    app = null;
+
+    // Post-destroy visibilitychange must not re-render or throw
+    currentToday = '2026-12-10';
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert(
+      document.querySelector('.smart-insights-head-right')?.textContent.includes('Day 9 of 31'),
+      'Destroyed app must remove visibilitychange listener'
+    );
+
+    // 4. Analytics Allocate to Goal -> focuses incomplete goal + Add button cleanly without mutating goals
+    const goalStore = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-08' });
+    goalStore.init();
+    goalStore.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 500000,
+      openingSavingsPaise: 250000,
+      expectedMonthlyAllowancePaise: 0,
+      monthlySavingsTargetPaise: 0,
+    });
+    const completedGoal = goalStore.addSavingsGoal({ name: 'Headphones', targetPaise: 50000 });
+    goalStore.contributeToGoal({ goalId: completedGoal.id, amountPaise: 50000, source: 'savings', effectiveDate: '2026-12-02' });
+    goalStore.addSavingsGoal({ name: 'Emergency Tablet', targetPaise: 200000 });
+
+    const goalStateBefore = JSON.stringify(goalStore.getState());
+    app = mountApp({ store: goalStore });
+    app.navigate('analytics');
+    const analyticsGoalBtn = document.querySelector('.smart-insight-card[data-insight-id="suggestion_allocate_goal"] .smart-insight-action-btn');
+    assert(analyticsGoalBtn !== null, 'Analytics must render suggestion_allocate_goal action');
+    analyticsGoalBtn.focus();
+    analyticsGoalBtn.click();
+    assertEqual(document.getElementById('header-page-title').textContent, 'Dashboard');
+    assertEqual(document.activeElement?.dataset?.goalAction, 'add', 'Analytics Allocate to Goal must focus existing goal Add control');
+    assertEqual(document.activeElement?.dataset?.goalIncomplete, 'true', 'Analytics Allocate to Goal must focus incomplete goal control');
+    assertEqual(JSON.stringify(goalStore.getState()), goalStateBefore, 'Allocate to Goal intent must never auto-allocate savings');
+
+    // Verify Settings (no h1) focuses h2/card-title fallback cleanly on in-page click
+    app.navigate('dashboard');
+    const recManageBtn = document.querySelector('.recurring-card .link-btn');
+    assert(recManageBtn !== null);
+    recManageBtn.focus();
+    recManageBtn.click();
+    assertEqual(document.getElementById('header-page-title').textContent, 'Settings');
+    assert(
+      document.activeElement !== document.body && document.getElementById('app-main')?.contains(document.activeElement),
+      'In-page navigation to Settings must focus fallback heading/container inside #app-main'
+    );
+  } finally {
+    if (origVisibilityDesc) {
+      Object.defineProperty(document, 'visibilityState', origVisibilityDesc);
+    } else {
+      delete document.visibilityState;
+    }
+    app?.destroy();
+    document.body.textContent = '';
+    for (const node of savedBody) document.body.appendChild(node);
   }
 });
 

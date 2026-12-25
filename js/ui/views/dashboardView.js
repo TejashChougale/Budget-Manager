@@ -2,7 +2,13 @@ import { buildMonthlyReportData } from '../../domain/analytics.js';
 import { MAX_GOAL_NAME_LENGTH, QUICK_EXPENSE_SHORTCUTS } from '../../domain/constants.js';
 import { diffDays } from '../../domain/dates.js';
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
-import { selectDashboardViewModel, selectSmartSpendingInsights } from '../../state/selectors.js';
+import {
+  selectDashboardViewModel,
+  selectPendingRecurringOccurrences,
+  selectSavingsGoalsViewModel,
+  selectSmartSpendingInsights,
+  selectUpcomingRecurringOccurrences,
+} from '../../state/selectors.js';
 import { generateMonthlyReportPdf } from '../../storage/pdfReport.js';
 import { animateCountUpPaise, applyRouteEntrance } from '../animate.js';
 import { createIncomeExpenseBarChart, createSpendingRing } from '../charts.js';
@@ -18,7 +24,7 @@ import {
   paiseToEditableString,
 } from '../formatters.js';
 import { createIcon } from '../icons.js';
-import { createSmartInsightsSection } from '../smartInsights.js';
+import { createSmartInsightsSection, resolveInsightHistoryPreset } from '../smartInsights.js';
 
 const PACE_TEXT = Object.freeze({
   green: 'On track · Comfortably within daily limit',
@@ -50,7 +56,8 @@ function getTimeGreeting() {
  *   recurringUiState?: { busyKeys: Map<string, string>, errorMessage: string | null } | null,
  *   onRecurringUiChange?: () => void,
  *   animateEntrance?: boolean,
- *   newlyAddedEntryId?: string | null
+ *   newlyAddedEntryId?: string | null,
+ *   selectViewModel?: typeof selectDashboardViewModel
  * }} actions
  */
 export function renderDashboardView(
@@ -66,11 +73,12 @@ export function renderDashboardView(
     onRecurringUiChange = null,
     animateEntrance = false,
     newlyAddedEntryId = null,
+    selectViewModel = selectDashboardViewModel,
   } = {}
 ) {
   const state = store.getState();
   const today = store.getToday();
-  const vm = selectDashboardViewModel(state, today, { summaryPeriodKey });
+  const vm = selectViewModel(state, today, { summaryPeriodKey });
   const showPaise = state.settings.showPaiseInSummary;
   const fmt = (p) => formatPaiseINR(p, { showPaise });
   const fmtExact = (p) => formatPaiseINR(p, { showPaise: true });
@@ -524,6 +532,7 @@ export function renderDashboardView(
       {
         type: 'button',
         className: 'glass-btn quick-action',
+        dataset: { quickAction: 'transfer' },
         onClick: () => onOpenEntryModal({ mode: 'transfer' }),
       },
       el('span', { className: 'quick-action__icon quick-action__icon--transfer' }, createIcon('transfer', 18)),
@@ -618,10 +627,10 @@ export function renderDashboardView(
   let showLeftoverConfirm = false;
   let activeGoalAction = null;
 
-  function renderGoalsCard() {
+  function renderGoalsCard(initialGoalsVm = null) {
     goalsCard.textContent = '';
     const latestState = store.getState();
-    const gVm = selectDashboardViewModel(latestState, today).savingsGoals;
+    const gVm = initialGoalsVm ?? selectSavingsGoalsViewModel(latestState);
     const goalErr = el('div', { className: 'form-error', role: 'alert', hidden: true });
 
     const headActions = el(
@@ -991,7 +1000,7 @@ export function renderDashboardView(
     }
     goalsCard.appendChild(goalsList);
   }
-  renderGoalsCard();
+  renderGoalsCard(vm.savingsGoals);
 
   // Smart Monthly Summary Card
   const ms = vm.monthlySummary;
@@ -1341,12 +1350,15 @@ export function renderDashboardView(
     'aria-label': 'Recurring Transactions',
   });
 
-  function renderRecurringCard() {
+  function renderRecurringCard(initialRecurring = null) {
     recurringCard.textContent = '';
     const latestState = store.getState();
     const latestToday = store.getToday();
-    const latestVm = selectDashboardViewModel(latestState, latestToday, { summaryPeriodKey });
-    const { pending, upcoming } = latestVm.recurring;
+    const { pending, upcoming } =
+      initialRecurring ?? {
+        pending: selectPendingRecurringOccurrences(latestState, latestToday),
+        upcoming: selectUpcomingRecurringOccurrences(latestState, latestToday, { horizonDays: 30 }),
+      };
     const coordination = store.getRecurringCoordinationCapabilities();
     const processingEnabled = Boolean(coordination.recurringProcessingEnabled);
     const overdueCount = pending.filter((item) => item.isOverdue).length;
@@ -1645,7 +1657,7 @@ export function renderDashboardView(
       }
     }
   }
-  renderRecurringCard();
+  renderRecurringCard(vm.recurring);
 
   const activeInsights = selectSmartSpendingInsights(state, today, {
     periodKey: vm.activePeriod?.periodKey ?? null,
@@ -1677,10 +1689,9 @@ export function renderDashboardView(
       return;
     }
     if (action.route === 'history') {
-      onNavigate?.(
-        'history',
-        action.historyPreset ? { historyPreset: action.historyPreset } : undefined
-      );
+      onNavigate?.('history', {
+        historyPreset: resolveInsightHistoryPreset(action, card, activeInsights),
+      });
       return;
     }
     if (action.route === 'bills') {

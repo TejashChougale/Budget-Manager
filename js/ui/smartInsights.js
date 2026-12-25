@@ -354,3 +354,29 @@ export function createSmartInsightsSection(
 
   return section;
 }
+
+/**
+ * Resolves a History filter preset scoped cleanly to the insight's analyzed period
+ * while preserving explicit date bounds (e.g. single-day outlier insights).
+ *
+ * @param {object} action
+ * @param {object | null} [card]
+ * @param {object | null} [insights]
+ * @returns {object}
+ */
+export function resolveInsightHistoryPreset(action, card = null, insights = null) {
+  const preset =
+    action?.historyPreset && typeof action.historyPreset === 'object'
+      ? { ...action.historyPreset }
+      : {};
+  if (insights?.hasPeriod && insights.startDate && insights.endDate) {
+    if (!preset.fromDate && !preset.toDate) {
+      preset.fromDate = insights.startDate;
+      preset.toDate = insights.endDate;
+    }
+  }
+  if (card?.id === 'wallet_distribution' && !preset.typeFilter) {
+    preset.typeFilter = 'expense';
+  }
+  return preset;
+}

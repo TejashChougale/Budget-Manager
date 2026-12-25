@@ -91,6 +91,10 @@ a,
   outline-offset: 2px;
 }
 
+[tabindex="-1"]:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .tabular {
   font-variant-numeric: tabular-nums;
 }
