@@ -1389,14 +1389,63 @@ export function createStore({
     });
   }
 
-  function exportBackup() {
-    if (migrationPersistenceBlocked) {
-      return exportBackupJSON(currentState);
+  /**
+   * Generates a complete JSON backup independently of persisting `lastBackupAt`.
+   * Metadata timestamp persistence is strictly best-effort so quota exhaustion or
+   * concurrent storage writes never prevent downloading valid backup data.
+   *
+   * @param {{ onMetadataError?: ((err: Error) => void) | null }} [options]
+   * @returns {string}
+   */
+  function exportBackup(options = {}) {
+    const { onMetadataError = null } =
+      options && typeof options === 'object' ? options : {};
+
+    const json = exportBackupJSON(currentState);
+    if (typeof json !== 'string' || json.length === 0) {
+      throw new Error('Failed to generate backup JSON');
     }
-    commitMutation((draft) => {
-      draft.lastBackupAt = new Date().toISOString();
-    });
-    return exportBackupJSON(currentState);
+
+    const reportMetadataError = (err) => {
+      if (typeof onMetadataError === 'function') {
+        try {
+          onMetadataError(err);
+        } catch {
+          // Ignore callback errors so valid backup JSON still returns cleanly
+        }
+      }
+    };
+
+    if (migrationPersistenceBlocked || quarantinedRawAtInit !== null) {
+      reportMetadataError(
+        new Error(
+          migrationPersistenceBlocked
+            ? 'Cannot persist backup timestamp while migration persistence is locked.'
+            : 'Cannot persist backup timestamp while storage holds quarantined data.'
+        )
+      );
+      return json;
+    }
+
+    let metadataUpdated = false;
+    try {
+      commitMutation((draft) => {
+        draft.lastBackupAt = new Date().toISOString();
+      });
+      metadataUpdated = true;
+    } catch (err) {
+      reportMetadataError(err);
+    }
+
+    if (metadataUpdated) {
+      const updatedJson = exportBackupJSON(currentState);
+      if (typeof updatedJson !== 'string' || updatedJson.length === 0) {
+        throw new Error('Failed to generate backup JSON');
+      }
+      return updatedJson;
+    }
+
+    return json;
   }
 
   function exportCSV() {

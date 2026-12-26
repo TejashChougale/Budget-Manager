@@ -88,7 +88,7 @@ import {
   selectUpcomingRecurringOccurrences,
 } from '../js/state/selectors.js';
 import { createStore } from '../js/state/store.js';
-import { parseAndValidateCSVImport, parseRFC4180CSV, previewBackupJSON } from '../js/storage/backup.js';
+import { parseAndValidateBackup, parseAndValidateCSVImport, parseRFC4180CSV, previewBackupJSON } from '../js/storage/backup.js';
 import { migrateState } from '../js/storage/migrations.js';
 import { formatPaisePDF, generateMonthlyReportPdf } from '../js/storage/pdfReport.js';
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
@@ -6136,7 +6136,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v17 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v18 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6154,6 +6154,7 @@ test('serviceWorker script: v17 install asset caching, selective activate cleanu
     ['budget-manager-shell-v14', new Map([['./index.html', 'v14-index'], ['./js/ui/smartInsights.js', 'v14-insights']])],
     ['budget-manager-shell-v15', new Map([['./index.html', 'v15-index'], ['./js/ui/views/dashboardView.js', 'v15-dash']])],
     ['budget-manager-shell-v16', new Map([['./index.html', 'v16-index'], ['./js/app.js', 'v16-app']])],
+    ['budget-manager-shell-v17', new Map([['./index.html', 'v17-index'], ['./js/state/store.js', 'v17-store']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6229,13 +6230,13 @@ test('serviceWorker script: v17 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v17 (NOT v16)
+  // 1. Install caches complete shell under budget-manager-shell-v18 (NOT v17)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v17'), 'Install must open budget-manager-shell-v17 cache');
+  assert(backingCaches.has('budget-manager-shell-v18'), 'Install must open budget-manager-shell-v18 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6253,11 +6254,11 @@ test('serviceWorker script: v17 install asset caching, selective activate cleanu
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v17 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v18 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
-  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v17 and unrelated caches untouched
+  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v18 and unrelated caches untouched
   let activatePromise = null;
   for (const fn of listeners.get('activate') || []) {
     fn({ waitUntil(p) { activatePromise = p; } });
@@ -6272,7 +6273,8 @@ test('serviceWorker script: v17 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v14'), false, 'Obsolete v14 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v15'), false, 'Obsolete v15 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v16'), false, 'Obsolete v16 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v17'), true, 'Active v17 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v17'), false, 'Obsolete v17 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v18'), true, 'Active v18 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6286,7 +6288,7 @@ test('serviceWorker script: v17 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v17');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v18');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -17041,6 +17043,423 @@ test('smart insights phase3d: Analytics savings intents, in-page vs navbar focus
     app?.destroy();
     document.body.textContent = '';
     for (const node of savedBody) document.body.appendChild(node);
+  }
+});
+
+// --- Phase 4B-1: Reliable JSON Backup Export Regression Tests ---
+test('phase4b1 backup export store: generates valid compatible JSON despite QuotaExceededError, CONCURRENT_STORAGE_WRITE, or storage lock, while surfacing genuine JSON errors', async () => {
+  const today = '2026-12-26';
+
+  // 1. Successful export updates lastBackupAt cleanly & round-trips with full compatibility
+  const backingOk = createMemoryStorage();
+  const okStore = createStore({ storage: backingOk, getToday: () => today });
+  okStore.init();
+  okStore.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 200000,
+    openingSavingsPaise: 100000,
+  });
+  okStore.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 25000,
+    effectiveDate: '2026-12-10',
+    note: 'Lunch thali',
+  });
+  okStore.addSavingsGoal({ name: 'Laptop Fund', targetPaise: 500000 });
+  okStore.addRecurringRule({
+    title: 'Internet Plan',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 79900,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+  });
+
+  let okMetaErr = null;
+  const okJson = okStore.exportBackup({
+    onMetadataError: (err) => {
+      okMetaErr = err;
+    },
+  });
+  assertEqual(okMetaErr, null, 'Healthy export must not report metadata error');
+  assert(okStore.getState().lastBackupAt !== null, 'Healthy export must persist lastBackupAt');
+  const parsedOk = parseAndValidateBackup(okJson, { today });
+  assertEqual(parsedOk.schemaVersion, SCHEMA_VERSION);
+  assertEqual(parsedOk.lastBackupAt, okStore.getState().lastBackupAt);
+  const previewOk = previewBackupJSON(okJson, { today });
+  assertEqual(previewOk.balances.upi, 175000);
+  assertEqual(previewOk.goalCount, 1);
+  assertEqual(previewOk.recurringRuleCount, 1);
+
+  // 2. QuotaExceededError during lastBackupAt update still returns valid restorable JSON without corrupting storage
+  const quotaBacking = createMemoryStorage();
+  let failSetQuota = false;
+  const quotaStorage = {
+    get length() { return quotaBacking.length; },
+    clear() { quotaBacking.clear(); },
+    key(i) { return quotaBacking.key(i); },
+    getItem(k) { return quotaBacking.getItem(k); },
+    removeItem(k) { quotaBacking.removeItem(k); },
+    setItem(k, v) {
+      if (failSetQuota && k === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('Simulated QuotaExceededError', 'QuotaExceededError');
+      }
+      quotaBacking.setItem(k, v);
+    },
+  };
+  const qStore = createStore({ storage: quotaStorage, getToday: () => today });
+  qStore.init();
+  qStore.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 40000,
+    openingUpiPaise: 150000,
+  });
+  qStore.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 15000,
+    effectiveDate: '2026-12-05',
+    note: 'Metro card',
+  });
+  const primaryBeforeQuota = quotaBacking.getItem(STORAGE_KEYS.PRIMARY);
+  assertEqual(qStore.getState().lastBackupAt, null);
+
+  failSetQuota = true;
+  let quotaErr = null;
+  const quotaFallbackJson = qStore.exportBackup({
+    onMetadataError: (err) => {
+      quotaErr = err;
+    },
+  });
+  failSetQuota = false;
+
+  assert(quotaErr !== null && quotaErr.name === 'QuotaExceededError', 'Quota failure must be surfaced via onMetadataError');
+  assertEqual(qStore.getState().lastBackupAt, null, 'Failed metadata save must leave lastBackupAt unchanged');
+  assertEqual(quotaBacking.getItem(STORAGE_KEYS.PRIMARY), primaryBeforeQuota, 'PRIMARY storage must remain unchanged on quota failure');
+  const validatedQuotaBackup = parseAndValidateBackup(quotaFallbackJson, { today });
+  assertEqual(validatedQuotaBackup.schemaVersion, SCHEMA_VERSION);
+
+  const restoredFromQuota = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  restoredFromQuota.init();
+  await restoredFromQuota.restoreCompleteBackup(quotaFallbackJson);
+  assertEqual(restoredFromQuota.getBalances().cash, 25000);
+  assertEqual(restoredFromQuota.getBalances().upi, 150000);
+  assertEqual(restoredFromQuota.getState().ledger.length, 3);
+
+  // 3. CONCURRENT_STORAGE_WRITE during lastBackupAt update still returns valid JSON and preserves concurrent external data
+  const raceBacking = createMemoryStorage();
+  const writerTab = createStore({ storage: raceBacking, getToday: () => today });
+  writerTab.init();
+  writerTab.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 30000,
+    openingUpiPaise: 90000,
+  });
+
+  writerTab.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'academics',
+    amountPaise: 10000,
+    effectiveDate: '2026-12-12',
+    note: 'Concurrent Tab B note',
+  });
+  const newerExternalRaw = raceBacking.getItem(STORAGE_KEYS.PRIMARY);
+
+  // Separate backing where initial sync read sees initial state and pre-write check sees newerExternalRaw
+  const splitRaceBacking = createMemoryStorage();
+  const splitSeed = createStore({ storage: splitRaceBacking, getToday: () => today });
+  splitSeed.init();
+  splitSeed.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 30000,
+    openingUpiPaise: 90000,
+  });
+  let interceptPrimaryGets = false;
+  let splitGetCalls = 0;
+  const splitRaceStorage = {
+    get length() { return splitRaceBacking.length; },
+    clear() { splitRaceBacking.clear(); },
+    key(i) { return splitRaceBacking.key(i); },
+    getItem(k) {
+      if (k === STORAGE_KEYS.PRIMARY && interceptPrimaryGets) {
+        splitGetCalls += 1;
+        if (splitGetCalls >= 2) {
+          splitRaceBacking.setItem(STORAGE_KEYS.PRIMARY, newerExternalRaw);
+        }
+      }
+      return splitRaceBacking.getItem(k);
+    },
+    setItem(k, v) { splitRaceBacking.setItem(k, v); },
+    removeItem(k) { splitRaceBacking.removeItem(k); },
+  };
+  const conflictTab = createStore({ storage: splitRaceStorage, getToday: () => today });
+  conflictTab.init();
+
+  interceptPrimaryGets = true;
+  let conflictErr = null;
+  const conflictBackupJson = conflictTab.exportBackup({
+    onMetadataError: (err) => {
+      conflictErr = err;
+    },
+  });
+  interceptPrimaryGets = false;
+
+  assert(conflictErr && conflictErr.code === 'CONCURRENT_STORAGE_WRITE', 'Concurrent write must trigger CONCURRENT_STORAGE_WRITE on metadata update');
+  assertEqual(splitRaceBacking.getItem(STORAGE_KEYS.PRIMARY), newerExternalRaw, 'External newer storage must never be overwritten');
+  assertEqual(conflictTab.getState().lastBackupAt, null, 'Conflicted tab lastBackupAt must stay unchanged');
+  const parsedConflict = parseAndValidateBackup(conflictBackupJson, { today });
+  assertEqual(parsedConflict.schemaVersion, SCHEMA_VERSION);
+  assertEqual(computeBucketBalances(parsedConflict.ledger).upi, 90000, 'Fallback JSON must represent consistent calling-tab snapshot');
+
+  // 4. Quarantined storage preserves raw PRIMARY and notifies onMetadataError without overwriting
+  const qRawBacking = createMemoryStorage();
+  qRawBacking.setItem(STORAGE_KEYS.PRIMARY, '{corrupt json');
+  const qRawStore = createStore({ storage: qRawBacking, getToday: () => today });
+  qRawStore.init();
+  let quarantinedMetaErr = null;
+  const qExported = qRawStore.exportBackup({
+    onMetadataError: (err) => {
+      quarantinedMetaErr = err;
+    },
+  });
+  assert(quarantinedMetaErr !== null && /quarantined/i.test(quarantinedMetaErr.message), 'Quarantined store export must notify onMetadataError');
+  assertEqual(qRawBacking.getItem(STORAGE_KEYS.PRIMARY), '{corrupt json', 'Quarantined export must never overwrite corrupt PRIMARY');
+  assertEqual(JSON.parse(qExported).schemaVersion, SCHEMA_VERSION);
+
+  // 5. Genuine JSON serialization error is never swallowed as a metadata error
+  const origStringify = JSON.stringify;
+  let jsonMetaErr = null;
+  JSON.stringify = (value, ...rest) => {
+    if (value && typeof value === 'object' && value.schemaVersion === SCHEMA_VERSION) {
+      throw new Error('Simulated serialization failure');
+    }
+    return origStringify.call(JSON, value, ...rest);
+  };
+  try {
+    assertThrows(
+      () =>
+        okStore.exportBackup({
+          onMetadataError: (err) => {
+            jsonMetaErr = err;
+          },
+        }),
+      'Genuine JSON serialization error must propagate'
+    );
+    assertEqual(jsonMetaErr, null, 'Serialization error must fail before metadata reporting');
+  } finally {
+    JSON.stringify = origStringify;
+  }
+});
+
+test('phase4b1 backup export UI: Settings Export JSON downloads valid JSON cleanly on success, QuotaExceededError, and CONCURRENT_STORAGE_WRITE, and catches genuine export/download failures', async () => {
+  if (typeof document === 'undefined') return;
+
+  const today = '2026-12-26';
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  const origAnchorClick = HTMLAnchorElement.prototype.click;
+
+  const capturedDownloads = [];
+  let failObjectUrl = false;
+  let unhandledErrors = 0;
+  const onWindowError = () => { unhandledErrors += 1; };
+  const onUnhandledRejection = () => { unhandledErrors += 1; };
+  window.addEventListener('error', onWindowError);
+  window.addEventListener('unhandledrejection', onUnhandledRejection);
+
+  URL.createObjectURL = (blob) => {
+    if (failObjectUrl) {
+      throw new Error('Simulated Blob URL failure');
+    }
+    const record = { blob, url: `blob:p4b1-${capturedDownloads.length}`, filename: '' };
+    capturedDownloads.push(record);
+    return record.url;
+  };
+  URL.revokeObjectURL = () => {};
+  HTMLAnchorElement.prototype.click = function () {
+    const latest = capturedDownloads[capturedDownloads.length - 1];
+    if (latest) latest.filename = this.download;
+  };
+
+  const backing = createMemoryStorage();
+  let failQuotaWrite = false;
+  let simulateConcurrentConflict = false;
+  let externalTabRaw = null;
+  let readCycleCount = 0;
+
+  const controlledStorage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) {
+      if (k === STORAGE_KEYS.PRIMARY && simulateConcurrentConflict) {
+        readCycleCount += 1;
+        if (readCycleCount === 2 && externalTabRaw) {
+          backing.setItem(STORAGE_KEYS.PRIMARY, externalTabRaw);
+        }
+      }
+      return backing.getItem(k);
+    },
+    setItem(k, v) {
+      if (failQuotaWrite && k === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('QuotaExceededError: storage full', 'QuotaExceededError');
+      }
+      backing.setItem(k, v);
+    },
+    removeItem(k) { backing.removeItem(k); },
+  };
+
+  const store = createStore({ storage: controlledStorage, getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 60000,
+    openingUpiPaise: 180000,
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'groceries',
+    amountPaise: 30000,
+    effectiveDate: '2026-12-15',
+    note: 'Supermarket run',
+  });
+
+  // Prepare an external newer snapshot written in another tab for the conflict scenario
+  const otherTabBacking = createMemoryStorage();
+  otherTabBacking.setItem(STORAGE_KEYS.PRIMARY, backing.getItem(STORAGE_KEYS.PRIMARY));
+  const otherTabStore = createStore({ storage: otherTabBacking, getToday: () => today });
+  otherTabStore.init();
+  otherTabStore.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 5000,
+    effectiveDate: '2026-12-20',
+    note: 'Other tab bus ticket',
+  });
+  externalTabRaw = otherTabBacking.getItem(STORAGE_KEYS.PRIMARY);
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('settings');
+    const getExportBtn = () =>
+      Array.from(document.querySelectorAll('.settings-card button')).find((b) =>
+        b.textContent.includes('Export JSON')
+      );
+
+    // 1. QuotaExceededError on timestamp update still downloads valid JSON and shows warning feedback
+    failQuotaWrite = true;
+    getExportBtn().click();
+    assertEqual(capturedDownloads.length, 1, 'Quota error must still trigger backup download');
+    assertEqual(capturedDownloads[0].filename, `budget-manager-backup-${today}.json`);
+    const quotaText = await capturedDownloads[0].blob.text();
+    const quotaParsed = parseAndValidateBackup(quotaText, { today });
+    assertEqual(computeBucketBalances(quotaParsed.ledger).upi, 150000);
+    assertEqual(store.getState().lastBackupAt, null, 'lastBackupAt must remain null after failed quota write');
+
+    const quotaWarnBanner = document.querySelector('.settings-card .confirm-box[role="status"]');
+    assert(quotaWarnBanner && !quotaWarnBanner.hidden && /downloaded/i.test(quotaWarnBanner.textContent), 'Inline warning must appear when timestamp write fails under quota');
+    assert(document.querySelector('.toast--warning'), 'Warning toast must appear when timestamp update fails');
+    const quotaErrBanner = Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find((el) => !el.hidden);
+    assertEqual(quotaErrBanner, undefined, 'No error alert should appear on non-fatal metadata warning');
+    failQuotaWrite = false;
+
+    // 2. CONCURRENT_STORAGE_WRITE after external sync re-renders Settings still downloads JSON and shows conflict warning
+    // Step A: simulate Tab B already wrote newer data before Export JSON click, then Tab C races mid-commit
+    backing.setItem(STORAGE_KEYS.PRIMARY, externalTabRaw);
+    const syncedPlusMoreBacking = createMemoryStorage();
+    syncedPlusMoreBacking.setItem(STORAGE_KEYS.PRIMARY, externalTabRaw);
+    const thirdWriter = createStore({ storage: syncedPlusMoreBacking, getToday: () => today });
+    thirdWriter.init();
+    thirdWriter.logTransaction({
+      type: 'income',
+      bucket: 'upi',
+      source: 'freelance',
+      amountPaise: 50000,
+      effectiveDate: '2026-12-21',
+      note: 'Third write',
+    });
+    const finalExternalRaw = syncedPlusMoreBacking.getItem(STORAGE_KEYS.PRIMARY);
+
+    externalTabRaw = finalExternalRaw;
+    readCycleCount = 0;
+    simulateConcurrentConflict = true;
+    getExportBtn().click();
+    simulateConcurrentConflict = false;
+
+    assertEqual(capturedDownloads.length, 2, 'Concurrent write conflict must still trigger valid backup download');
+    const conflictText = await capturedDownloads[1].blob.text();
+    const conflictRestored = createStore({ storage: createMemoryStorage(), getToday: () => today });
+    conflictRestored.init();
+    await conflictRestored.restoreCompleteBackup(conflictText);
+    assertEqual(conflictRestored.getBalances().upi, 150000);
+    assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), finalExternalRaw, 'Conflicted export must preserve external tab storage');
+
+    const conflictWarnBanner = document.querySelector('.settings-card .confirm-box[role="status"]');
+    assert(
+      conflictWarnBanner && !conflictWarnBanner.hidden && /another tab modified/i.test(conflictWarnBanner.textContent),
+      'Conflict warning must render in live re-rendered Settings view'
+    );
+
+    // 3. Normal healthy export clears warning, updates lastBackupAt, downloads valid JSON, and shows success toast
+    document.getElementById('toast-region').textContent = '';
+    getExportBtn().click();
+    assertEqual(capturedDownloads.length, 3, 'Healthy click must download backup JSON');
+    const healthyText = await capturedDownloads[2].blob.text();
+    const healthyParsed = parseAndValidateBackup(healthyText, { today });
+    assert(healthyParsed.lastBackupAt !== null && store.getState().lastBackupAt === healthyParsed.lastBackupAt);
+    assert(document.body.textContent.includes('Last JSON backup:'), 'Settings UI must display Last JSON backup timestamp');
+    assertEqual(document.querySelector('.settings-card .confirm-box[role="status"]')?.hidden, true, 'Warning banner must clear on healthy export');
+    assert(document.querySelector('.toast--success'), 'Healthy export must show success toast');
+
+    // 4. Genuine download failure (downloadBlob throws) is caught and surfaced gracefully
+    document.getElementById('toast-region').textContent = '';
+    failObjectUrl = true;
+    getExportBtn().click();
+    failObjectUrl = false;
+    const downloadErrEl = Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find(
+      (el) => !el.hidden && /Backup export failed/i.test(el.textContent)
+    );
+    assert(downloadErrEl, 'Download failure must display inline form-error alert');
+    assert(document.querySelector('.toast--danger'), 'Download failure must show danger toast');
+
+    // 5. Genuine JSON generation failure (store.exportBackup throws) is caught gracefully in UI
+    document.getElementById('toast-region').textContent = '';
+    const origExportBackup = store.exportBackup;
+    store.exportBackup = () => {
+      throw new Error('Simulated JSON serialization failure');
+    };
+    try {
+      getExportBtn().click();
+      const jsonErrEl = Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find(
+        (el) => !el.hidden && /Simulated JSON serialization failure/i.test(el.textContent)
+      );
+      assert(jsonErrEl, 'JSON serialization error must display inline form-error alert');
+      assert(document.querySelector('.toast--danger'), 'JSON serialization error must show danger toast');
+    } finally {
+      store.exportBackup = origExportBackup;
+    }
+
+    assertEqual(unhandledErrors, 0, 'No unhandled UI errors or rejections may occur across export scenarios');
+  } finally {
+    window.removeEventListener('error', onWindowError);
+    window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    HTMLAnchorElement.prototype.click = origAnchorClick;
+    cleanup();
   }
 });
 

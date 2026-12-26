@@ -309,7 +309,7 @@ function buildRecurringRuleForm({
  * @param {{
  *   installPrompt?: object | null,
  *   onTriggerInstall?: () => void,
- *   settingsUiState?: { restoreError: string | null, resetError: string | null },
+ *   settingsUiState?: { restoreError: string | null, resetError: string | null, exportWarning?: string | null, exportError?: string | null },
  *   themeController?: {
  *     getPreference: () => 'light' | 'dark' | 'system',
  *     getResolvedTheme: () => 'light' | 'dark',
@@ -325,7 +325,7 @@ export function renderSettingsView(
   {
     installPrompt = null,
     onTriggerInstall,
-    settingsUiState = { restoreError: null, resetError: null },
+    settingsUiState = { restoreError: null, resetError: null, exportWarning: null, exportError: null },
     themeController = null,
     onCleanup,
     onSettingsUiChange,
@@ -580,6 +580,16 @@ export function renderSettingsView(
     accept: '.json,application/json',
     className: 'sr-only',
   });
+  const exportWarning = el(
+    'div',
+    { className: 'confirm-box', role: 'status', hidden: !settingsUiState.exportWarning },
+    settingsUiState.exportWarning || ''
+  );
+  const exportError = el(
+    'div',
+    { className: 'form-error', role: 'alert', hidden: !settingsUiState.exportError },
+    settingsUiState.exportError || ''
+  );
   const restoreError = el(
     'div',
     { className: 'form-error', role: 'alert', hidden: !settingsUiState.restoreError },
@@ -796,6 +806,8 @@ export function renderSettingsView(
         ? `Last JSON backup: ${new Date(state.lastBackupAt).toLocaleString('en-IN')}. Restoring JSON replaces all app data.`
         : 'Restoring a JSON backup replaces all app data (settings, periods, fixed bills, splits, and ledger).'
     ),
+    exportWarning,
+    exportError,
     restoreError,
     restoreConfirmBox,
     el(
@@ -807,9 +819,53 @@ export function renderSettingsView(
           type: 'button',
           className: 'btn btn--secondary',
           onClick: () => {
-            const json = store.exportBackup();
-            downloadBlob(json, 'application/json', `budget-manager-backup-${store.getToday()}.json`);
-            showToast('Backup JSON downloaded.', 'success');
+            settingsUiState.exportWarning = null;
+            settingsUiState.exportError = null;
+            exportWarning.hidden = true;
+            exportWarning.textContent = '';
+            exportError.hidden = true;
+            exportError.textContent = '';
+
+            let metadataError = null;
+            try {
+              const json = store.exportBackup({
+                onMetadataError: (err) => {
+                  metadataError = err;
+                },
+              });
+              downloadBlob(
+                json,
+                'application/json',
+                `budget-manager-backup-${store.getToday()}.json`
+              );
+
+              if (metadataError) {
+                const isConflict = metadataError?.code === 'CONCURRENT_STORAGE_WRITE';
+                const warningMsg = isConflict
+                  ? 'Backup JSON downloaded, but the last backup timestamp could not be updated because another tab modified your data.'
+                  : `Backup JSON downloaded, but the last backup timestamp could not be saved (${metadataError?.message || 'storage write error'}).`;
+                settingsUiState.exportWarning = warningMsg;
+                showToast(warningMsg, 'warning');
+                if (exportWarning.isConnected) {
+                  exportWarning.textContent = warningMsg;
+                  exportWarning.hidden = false;
+                } else {
+                  onSettingsUiChange?.();
+                }
+              } else {
+                showToast('Backup JSON downloaded.', 'success');
+              }
+            } catch (err) {
+              const msg = `Backup export failed: ${err?.message || 'Unable to generate or download backup JSON.'}`;
+              settingsUiState.exportError = msg;
+              showToast(msg, 'danger');
+              if (exportError.isConnected) {
+                exportError.textContent = msg;
+                exportError.hidden = false;
+              } else {
+                onSettingsUiChange?.();
+              }
+            }
           },
         },
         createIcon('download', 16),

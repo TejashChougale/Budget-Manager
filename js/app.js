@@ -294,6 +294,8 @@ export function mountApp({
   const settingsUiState = {
     restoreError: null,
     resetError: null,
+    exportWarning: null,
+    exportError: null,
   };
   let swUpdater = null;
 
@@ -536,6 +538,8 @@ export function mountApp({
     isDrawerOpen = false;
     settingsUiState.restoreError = null;
     settingsUiState.resetError = null;
+    settingsUiState.exportWarning = null;
+    settingsUiState.exportError = null;
     if (route === 'history' && options && typeof options === 'object' && options.historyPreset) {
       const preset = options.historyPreset;
       const hasAdvancedPreset = Boolean(
@@ -809,6 +813,8 @@ export function mountApp({
       recurringUiState.errorMessage = null;
       settingsUiState.restoreError = null;
       settingsUiState.resetError = null;
+      settingsUiState.exportWarning = null;
+      settingsUiState.exportError = null;
       Object.assign(historyFilters, createDefaultHistoryFilters());
     } else if (state.settings.defaultSpendBucket !== prevDefaultSpendBucket) {
       selectedQuickBucket = null;
@@ -955,6 +961,8 @@ export function mountApp({
       recurringUiState.errorMessage = null;
       settingsUiState.restoreError = null;
       settingsUiState.resetError = null;
+      settingsUiState.exportWarning = null;
+      settingsUiState.exportError = null;
     } else {
       if (!prevOnboardingCompleted && nextState.onboardingCompleted) {
         shouldAnimateRoute = true;
@@ -966,6 +974,8 @@ export function mountApp({
       recurringUiState.errorMessage = null;
       settingsUiState.restoreError = null;
       settingsUiState.resetError = null;
+      settingsUiState.exportWarning = null;
+      settingsUiState.exportError = null;
     }
     prevLedgerIds = nextLedgerIds;
     render();
