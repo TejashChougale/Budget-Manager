@@ -84,6 +84,7 @@ import {
   selectPendingRecurringOccurrences,
   selectRecurringHistoryViewModel,
   selectRecurringOccurrencesHistory,
+  selectSavingsGoalsViewModel,
   selectSmartSpendingInsights,
   selectUpcomingRecurringOccurrences,
 } from '../js/state/selectors.js';
@@ -17461,6 +17462,514 @@ test('phase4b1 backup export UI: Settings Export JSON downloads valid JSON clean
     HTMLAnchorElement.prototype.click = origAnchorClick;
     cleanup();
   }
+});
+
+// --- Phase 4B-2: Savings Goal and Ledger Consistency (H3) Regression Tests ---
+test('phase4b2 goal consistency: delete and reduce goal-linked save transfers across unallocated buffer and zero-buffer states', () => {
+  const today = '2026-12-27';
+
+  // 1. With unallocated Savings buffer: reducing/deleting linked save transfer must update goal.savedPaise without consuming unrelated Savings
+  const bufStore = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  bufStore.init();
+  bufStore.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 40000,
+    openingUpiPaise: 120000,
+    openingSavingsPaise: 50000,
+    protectedReservePaise: 10000,
+  });
+
+  const laptopGoal = bufStore.addSavingsGoal({ name: 'Laptop', targetPaise: 150000 });
+  const contribRes = bufStore.contributeToGoal({
+    goalId: laptopGoal.id,
+    amountPaise: 50000,
+    source: 'upi',
+    effectiveDate: '2026-12-10',
+  });
+  assertEqual(contribRes.transferEntry.goalId, laptopGoal.id, 'Goal contribution transfer must record goalId');
+  assertEqual(bufStore.getState().savingsGoals[0].savedPaise, 50000);
+  assertEqual(bufStore.getBalances().savings, 100000);
+  assertEqual(selectSavingsGoalsViewModel(bufStore.getState()).unallocatedSavingsPaise, 50000);
+
+  // Reduce contribution ₹500 -> ₹200 via History editEntry
+  const editedSave = bufStore.editEntry(contribRes.transferEntry.id, { amountPaise: 20000 });
+  assertEqual(editedSave.goalId, laptopGoal.id);
+  assertEqual(bufStore.getBalances().savings, 70000);
+  assertEqual(bufStore.getBalances().upi, 100000);
+  assertEqual(bufStore.getState().savingsGoals[0].savedPaise, 20000, 'Reducing linked save must reduce goal.savedPaise by exact delta');
+  assertEqual(selectSavingsGoalsViewModel(bufStore.getState()).unallocatedSavingsPaise, 50000, 'Unallocated Savings buffer must stay untouched');
+
+  // Leftover surplus move attaches goalId to each transfer entry and deleting one adjusts goal.savedPaise atomically
+  const moveRes = bufStore.moveLeftoverToGoal({
+    goalId: laptopGoal.id,
+    upiAmountPaise: 25000,
+    cashAmountPaise: 15000,
+    effectiveDate: '2026-12-15',
+  });
+  assertEqual(moveRes.entries.length, 2);
+  assert(moveRes.entries.every((e) => e.goalId === laptopGoal.id), 'Each leftover surplus transfer must link goalId');
+  assertEqual(bufStore.getState().savingsGoals[0].savedPaise, 60000);
+
+  const upiLeftoverEntry = moveRes.entries.find((e) => e.fromBucket === 'upi');
+  bufStore.deleteEntry(upiLeftoverEntry.id);
+  assertEqual(bufStore.getState().savingsGoals[0].savedPaise, 35000, 'Deleting leftover save transfer must deduct from goal.savedPaise');
+  assertEqual(bufStore.getBalances().savings, 85000);
+  assertEqual(selectSavingsGoalsViewModel(bufStore.getState()).unallocatedSavingsPaise, 50000);
+
+  // Delete remaining contribution ₹200
+  bufStore.deleteEntry(contribRes.transferEntry.id);
+  assertEqual(bufStore.getState().savingsGoals[0].savedPaise, 15000);
+  assertEqual(bufStore.getBalances().savings, 65000);
+  assertEqual(selectSavingsGoalsViewModel(bufStore.getState()).unallocatedSavingsPaise, 50000);
+
+  // 2. With zero unallocated Savings: reducing or deleting linked save transfer must succeed instead of hitting aggregate lockout
+  const zeroBufStore = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  zeroBufStore.init();
+  zeroBufStore.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 0,
+    openingUpiPaise: 100000,
+    openingSavingsPaise: 0,
+  });
+  const emergencyGoal = zeroBufStore.addSavingsGoal({ name: 'Emergency', targetPaise: 80000 });
+  const cZero = zeroBufStore.contributeToGoal({
+    goalId: emergencyGoal.id,
+    amountPaise: 40000,
+    source: 'upi',
+    effectiveDate: '2026-12-12',
+  });
+  assertEqual(cZero.transferEntry.goalId, emergencyGoal.id);
+
+  zeroBufStore.editEntry(cZero.transferEntry.id, { amountPaise: 15000 });
+  assertEqual(zeroBufStore.getBalances().savings, 15000);
+  assertEqual(zeroBufStore.getState().savingsGoals[0].savedPaise, 15000);
+
+  zeroBufStore.deleteEntry(cZero.transferEntry.id);
+  assertEqual(zeroBufStore.getBalances().savings, 0);
+  assertEqual(zeroBufStore.getState().savingsGoals[0].savedPaise, 0);
+});
+
+test('phase4b2 goal consistency: delete, reduce, and over-increase goal-linked withdraw_savings transfers', () => {
+  const today = '2026-12-27';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 20000,
+    openingUpiPaise: 100000,
+    openingSavingsPaise: 50000,
+  });
+
+  const tripGoal = store.addSavingsGoal({ name: 'College Trip', targetPaise: 100000 });
+  store.contributeToGoal({
+    goalId: tripGoal.id,
+    amountPaise: 60000,
+    source: 'upi',
+    effectiveDate: '2026-12-05',
+  });
+  // Total Savings: ₹1,100 (₹600 in Trip + ₹500 unallocated)
+  const wdrRes = store.withdrawFromGoal({
+    goalId: tripGoal.id,
+    amountPaise: 20000,
+    destination: 'cash',
+    effectiveDate: '2026-12-10',
+  });
+  assertEqual(wdrRes.transferEntry.goalId, tripGoal.id, 'Goal withdrawal transfer must record goalId');
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 40000);
+  assertEqual(store.getBalances().savings, 90000);
+  assertEqual(selectSavingsGoalsViewModel(store.getState()).unallocatedSavingsPaise, 50000);
+
+  // Reduce withdrawal ₹200 -> ₹50: restores ₹150 to both Savings wallet and Trip goal
+  store.editEntry(wdrRes.transferEntry.id, { amountPaise: 5000 });
+  assertEqual(store.getBalances().savings, 105000);
+  assertEqual(store.getBalances().cash, 25000);
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 55000);
+  assertEqual(selectSavingsGoalsViewModel(store.getState()).unallocatedSavingsPaise, 50000);
+
+  // Increase withdrawal within goal funds ₹50 -> ₹250: deducts extra ₹200 from Trip goal & Savings
+  store.editEntry(wdrRes.transferEntry.id, { amountPaise: 25000 });
+  assertEqual(store.getBalances().savings, 85000);
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 35000);
+  assertEqual(selectSavingsGoalsViewModel(store.getState()).unallocatedSavingsPaise, 50000);
+
+  // Increasing linked withdrawal beyond Trip's funded amount (₹250 -> ₹700, even though total Savings is ₹850) must reject cleanly!
+  assertThrows(
+    () => store.editEntry(wdrRes.transferEntry.id, { amountPaise: 70000 }),
+    'Increasing goal withdrawal beyond available goal savedPaise must fail cleanly'
+  );
+
+  // Deleting linked withdrawal restores exact ₹250 back to Trip goal
+  store.deleteEntry(wdrRes.transferEntry.id);
+  assertEqual(store.getBalances().savings, 110000);
+  assertEqual(store.getBalances().cash, 20000);
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 60000);
+  assertEqual(selectSavingsGoalsViewModel(store.getState()).unallocatedSavingsPaise, 50000);
+});
+
+test('phase4b2 goal consistency: reclassify linked transfers (internal / direction swap) and isolate duplicates & manual inputs', () => {
+  const today = '2026-12-27';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 30000,
+    openingUpiPaise: 150000,
+    openingSavingsPaise: 40000,
+  });
+
+  const phoneGoal = store.addSavingsGoal({ name: 'Phone Upgrade', targetPaise: 100000 });
+  const c1 = store.contributeToGoal({
+    goalId: phoneGoal.id,
+    amountPaise: 50000,
+    source: 'upi',
+    effectiveDate: '2026-12-04',
+  });
+  const c2 = store.contributeToGoal({
+    goalId: phoneGoal.id,
+    amountPaise: 30000,
+    source: 'upi',
+    effectiveDate: '2026-12-06',
+  });
+  const w1 = store.withdrawFromGoal({
+    goalId: phoneGoal.id,
+    amountPaise: 10000,
+    destination: 'cash',
+    effectiveDate: '2026-12-08',
+  });
+  // Phone savedPaise = 500 + 300 - 100 = ₹700 (70000); total Savings = 400 + 700 = ₹1,100 (110000); unallocated = ₹400
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 70000);
+
+  // 1. Reclassify linked 'save' (c1: upi->savings) to 'internal' (upi->cash): clears goalId & decrements goal by ₹500
+  const reclassifiedInternal = store.editEntry(c1.transferEntry.id, {
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 50000,
+  });
+  assertEqual(reclassifiedInternal.transferKind, 'internal');
+  assertEqual(
+    reclassifiedInternal.goalId === undefined || reclassifiedInternal.goalId === null,
+    true,
+    'Reclassifying linked save as internal must strip goalId'
+  );
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 20000);
+  assertEqual(store.getBalances().savings, 60000);
+  assertEqual(selectSavingsGoalsViewModel(store.getState()).unallocatedSavingsPaise, 40000);
+
+  // 2. Reclassify linked 'withdraw_savings' (w1: savings->cash) to 'internal' (upi->cash): clears goalId & restores ₹100 to goal
+  const wdrAsInternal = store.editEntry(w1.transferEntry.id, {
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 10000,
+  });
+  assertEqual(wdrAsInternal.transferKind, 'internal');
+  assertEqual(
+    wdrAsInternal.goalId === undefined || wdrAsInternal.goalId === null,
+    true,
+    'Reclassifying linked withdraw_savings as internal must strip goalId'
+  );
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 30000);
+  assertEqual(store.getBalances().savings, 70000);
+
+  // 3. Flip save -> withdraw_savings (c2: ₹300 upi->savings -> ₹150 savings->cash): delta = -₹450 -> rejected (< ₹0) when goal has only ₹300; valid for ₹100 (delta -₹400? still <0), valid if goal has extra funds
+  store.contributeToGoal({
+    goalId: phoneGoal.id,
+    amountPaise: 25000,
+    source: 'savings',
+    effectiveDate: '2026-12-09',
+  });
+  // Phone savedPaise = 55000 (₹550); unallocated = 15000 (₹150)
+  const flipped = store.editEntry(c2.transferEntry.id, {
+    fromBucket: 'savings',
+    toBucket: 'upi',
+    amountPaise: 10000,
+  });
+  // Changed from +30000 save to -10000 withdraw_savings => net -40000 on Phone goal & Savings
+  assertEqual(flipped.transferKind, 'withdraw_savings');
+  assertEqual(flipped.goalId, phoneGoal.id);
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 15000);
+  assertEqual(store.getBalances().savings, 30000);
+
+  // 4. Duplicating a linked transfer never copies goalId and never mutates goal.savedPaise
+  const linkedSaveForDup = store.contributeToGoal({
+    goalId: phoneGoal.id,
+    amountPaise: 20000,
+    source: 'upi',
+    effectiveDate: '2026-12-12',
+  }).transferEntry;
+  const dupDraft = buildDuplicateEntryDraft(linkedSaveForDup, { state: store.getState(), today });
+  assertEqual(Object.prototype.hasOwnProperty.call(dupDraft, 'goalId'), false, 'Duplicate draft must omit goalId');
+
+  const savedBeforeDup = store.getState().savingsGoals[0].savedPaise;
+  const dupCreated = store.logTransaction({
+    ...dupDraft,
+    goalId: phoneGoal.id, // even a caller attempting to inject goalId must have it stripped
+  });
+  assertEqual(
+    Object.prototype.hasOwnProperty.call(dupCreated.entry, 'goalId'),
+    false,
+    'Standard logTransaction must strip goalId so manual/duplicate transfers remain unlinked'
+  );
+  assertEqual(store.getState().savingsGoals[0].savedPaise, savedBeforeDup, 'Duplicating a linked transfer must not change goal.savedPaise');
+
+  const dupWdrDraft = buildDuplicateEntryDraft(flipped, { state: store.getState(), today });
+  assertEqual(Object.prototype.hasOwnProperty.call(dupWdrDraft, 'goalId'), false, 'Duplicate withdraw_savings draft must omit goalId');
+});
+
+test('phase4b2 goal consistency: partial goal withdrawal guards and atomic rollback on every rejected mutation', () => {
+  const backing = createMemoryStorage();
+  let failPrimarySave = false;
+  const guardedStorage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) { return backing.getItem(k); },
+    removeItem(k) { backing.removeItem(k); },
+    setItem(k, v) {
+      if (failPrimarySave && k === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('Simulated QuotaExceededError', 'QuotaExceededError');
+      }
+      backing.setItem(k, v);
+    },
+  };
+
+  const today = '2026-12-27';
+  const store = createStore({ storage: guardedStorage, getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 200000,
+    openingSavingsPaise: 10000,
+  });
+
+  const phoneGoal = store.addSavingsGoal({ name: 'Headphones', targetPaise: 80000 });
+  const c1 = store.contributeToGoal({
+    goalId: phoneGoal.id,
+    amountPaise: 60000,
+    source: 'upi',
+    effectiveDate: '2026-12-05',
+  }).transferEntry;
+  // Partially withdraw ₹250 from Headphones to Cash, leaving ₹350 (35000) in Headphones
+  const wPartial = store.withdrawFromGoal({
+    goalId: phoneGoal.id,
+    amountPaise: 25000,
+    destination: 'cash',
+    effectiveDate: '2026-12-10',
+  }).transferEntry;
+
+  const assertAtomicUnchanged = (label, fn) => {
+    const snapLedger = JSON.stringify(store.getState().ledger);
+    const snapGoals = JSON.stringify(store.getState().savingsGoals);
+    const snapBalances = JSON.stringify(store.getBalances());
+    const snapProgress = JSON.stringify(computeGoalProgress(store.getState().savingsGoals[0]));
+    const snapRaw = backing.getItem(STORAGE_KEYS.PRIMARY);
+
+    assertThrows(fn, `${label} must reject`);
+
+    assertEqual(JSON.stringify(store.getState().ledger), snapLedger, `${label}: ledger must remain unchanged`);
+    assertEqual(JSON.stringify(store.getState().savingsGoals), snapGoals, `${label}: savingsGoals must remain unchanged`);
+    assertEqual(JSON.stringify(store.getBalances()), snapBalances, `${label}: balances must remain unchanged`);
+    assertEqual(JSON.stringify(computeGoalProgress(store.getState().savingsGoals[0])), snapProgress, `${label}: goal progress must remain unchanged`);
+    assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), snapRaw, `${label}: persisted PRIMARY storage must remain unchanged`);
+  };
+
+  // 1. Deleting original ₹600 contribution after ₹250 partial withdrawal would drive Headphones to -₹250 -> must reject atomically
+  assertAtomicUnchanged('Delete contribution after partial withdrawal', () => store.deleteEntry(c1.id));
+
+  // 2. Shrinking c1 from ₹600 -> ₹200 (delta -₹400 > ₹350 remaining) must reject atomically
+  assertAtomicUnchanged('Over-shrink contribution after partial withdrawal', () =>
+    store.editEntry(c1.id, { amountPaise: 20000 })
+  );
+
+  // 3. Reclassifying c1 to internal (-₹600) after partial withdrawal must reject atomically
+  assertAtomicUnchanged('Reclassify contribution to internal after partial withdrawal', () =>
+    store.editEntry(c1.id, { fromBucket: 'upi', toBucket: 'cash' })
+  );
+
+  // 4. Increasing partial withdrawal ₹250 -> ₹700 (extra -₹450 > ₹350 remaining) must reject atomically
+  assertAtomicUnchanged('Over-increase linked withdrawal beyond goal funds', () =>
+    store.editEntry(wPartial.id, { amountPaise: 70000 })
+  );
+
+  // 5. Storage quota failure during an otherwise valid linked shrink must roll back atomically
+  failPrimarySave = true;
+  assertAtomicUnchanged('Quota failure on valid linked shrink', () =>
+    store.editEntry(c1.id, { amountPaise: 30000 })
+  );
+  failPrimarySave = false;
+
+  // 6. Also guard against internal savings reallocation (withdrawToUnallocated -> contributeToGoal2)
+  store.withdrawFromGoal({ goalId: phoneGoal.id, amountPaise: 10000, destination: 'savings', effectiveDate: '2026-12-11' });
+  const tabletGoal = store.addSavingsGoal({ name: 'Tablet', targetPaise: 50000 });
+  store.contributeToGoal({ goalId: tabletGoal.id, amountPaise: 10000, source: 'savings', effectiveDate: '2026-12-11' });
+  // Headphones now has ₹250 (25000); Tablet has ₹100 (10000).
+  assertAtomicUnchanged('Shrink c1 by ₹300 after ₹100 reallocation to another goal', () =>
+    store.editEntry(c1.id, { amountPaise: 30000 })
+  );
+
+  // 7. Shrinking c1 from ₹600 -> ₹400 (delta -₹200 <= ₹250 remaining -> leaves ₹50) MUST succeed cleanly
+  store.editEntry(c1.id, { amountPaise: 40000 });
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 5000);
+  assertEqual(store.getState().savingsGoals[1].savedPaise, 10000);
+  assertEqual(store.getBalances().savings, 25000);
+});
+
+test('phase4b2 goal consistency: legacy unlinked transfers, goal deletion ledger validity, and v3-v5 backup compatibility', async () => {
+  // 1. Legacy unlinked manual transfers edit/delete cleanly while protecting allocated goal funds
+  const today = '2026-12-27';
+  const backing = createMemoryStorage();
+  const store = createStore({ storage: backing, getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 20000,
+    openingUpiPaise: 100000,
+    openingSavingsPaise: 50000,
+  });
+  const goal = store.addSavingsGoal({ name: 'Books', targetPaise: 60000 });
+  store.contributeToGoal({ goalId: goal.id, amountPaise: 30000, source: 'savings', effectiveDate: '2026-12-05' });
+
+  const manualSave = store.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 40000,
+    effectiveDate: '2026-12-08',
+    note: 'Manual general savings',
+  }).entry;
+  // Unallocated = ₹200 + ₹400 = ₹600; Goal Books = ₹300
+  store.editEntry(manualSave.id, { amountPaise: 25000 });
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 30000, 'Editing unlinked manual save must not alter goal.savedPaise');
+  assertEqual(store.getBalances().savings, 75000);
+
+  const manualWdr = store.logTransaction({
+    type: 'transfer',
+    transferKind: 'withdraw_savings',
+    fromBucket: 'savings',
+    toBucket: 'cash',
+    amountPaise: 20000,
+    effectiveDate: '2026-12-09',
+    note: 'Manual general withdrawal',
+  }).entry;
+  // Unallocated now ₹250 (75000 - 20000 - 30000 = 25000). Pushing manual withdrawal beyond ₹450 would eat into Books ₹300 -> must reject!
+  assertThrows(
+    () => store.editEntry(manualWdr.id, { amountPaise: 50000 }),
+    'Over-increasing unlinked withdraw_savings into allocated goal funds must reject'
+  );
+  store.deleteEntry(manualWdr.id);
+  store.deleteEntry(manualSave.id);
+  assertEqual(store.getState().savingsGoals[0].savedPaise, 30000);
+  assertEqual(store.getBalances().savings, 50000);
+
+  // 2. Deleting a savings goal preserves both closed-period & active-period historical ledger validity
+  const tripGoal = store.addSavingsGoal({ name: 'Winter Retreat', targetPaise: 90000 });
+  const closedCycleContrib = store.contributeToGoal({
+    goalId: tripGoal.id,
+    amountPaise: 40000,
+    source: 'upi',
+    effectiveDate: '2026-12-12',
+  }).transferEntry;
+
+  // Advance clock across cycle end -> closes December period with closedCycleContrib inside closed period
+  const nextCycleDate = '2027-01-05';
+  const cycleStore = createStore({ storage: backing, getToday: () => nextCycleDate });
+  cycleStore.init();
+  cycleStore.syncPeriodsToDate(nextCycleDate);
+
+  const activeCycleContrib = cycleStore.contributeToGoal({
+    goalId: tripGoal.id,
+    amountPaise: 15000,
+    source: 'upi',
+    effectiveDate: nextCycleDate,
+  }).transferEntry;
+
+  cycleStore.deleteSavingsGoal(tripGoal.id);
+  assertEqual(cycleStore.getState().savingsGoals.length, 1, 'Only remaining goal stays');
+  assertEqual(cycleStore.getBalances().savings, 105000, 'Goal deletion must preserve total Savings wallet balance');
+
+  // Closed-period entry preserves historical ledger untouched, state invariants pass, and fresh reload succeeds
+  const reloadedClosedEntry = cycleStore.getState().ledger.find((e) => e.id === closedCycleContrib.id);
+  assertEqual(reloadedClosedEntry.goalId, tripGoal.id);
+  validateStateInvariants(cycleStore.getState(), { today: nextCycleDate });
+
+  const postDeleteReload = createStore({ storage: backing, getToday: () => nextCycleDate });
+  assertEqual(postDeleteReload.init().status, 'loaded', 'Reload after deleting goal with goalId ledger history must succeed');
+
+  // Active-period transfer formerly targeting deleted goal remains editable/deletable cleanly
+  postDeleteReload.editEntry(activeCycleContrib.id, { amountPaise: 10000 });
+  postDeleteReload.deleteEntry(activeCycleContrib.id);
+  assertEqual(postDeleteReload.getBalances().savings, 90000);
+
+  // 3. Backup compatibility: schemaVersion remains 5, backups with goalId round-trip cleanly, legacy v3/v5 unlinked backups still work, invalid goalId rejected
+  assertEqual(SCHEMA_VERSION, 5, 'Schema version must remain unchanged at 5');
+  const exportedJson = postDeleteReload.exportBackup();
+  const preview = previewBackupJSON(exportedJson, { today: nextCycleDate });
+  assertEqual(preview.balances.savings, 90000);
+  const restoreStore = createStore({ storage: createMemoryStorage(), getToday: () => nextCycleDate });
+  restoreStore.init();
+  await restoreStore.restoreCompleteBackup(exportedJson);
+  assertEqual(restoreStore.getBalances().savings, 90000);
+
+  // Legacy v3 backup with goals + unlinked save/withdraw_savings transfers migrates & restores cleanly
+  const legacyV3 = JSON.parse(exportedJson);
+  legacyV3.schemaVersion = 3;
+  legacyV3.ledger = legacyV3.ledger.map((e) => {
+    const clone = { ...e };
+    delete clone.goalId;
+    return clone;
+  });
+  delete legacyV3.recurringRules;
+  delete legacyV3.recurringOccurrences;
+  const legacyPreview = previewBackupJSON(JSON.stringify(legacyV3), { today: nextCycleDate });
+  assertEqual(legacyPreview.migratedFromOlder, true);
+  assertEqual(legacyPreview.balances.savings, 90000);
+
+  // Reject malformed goalId on backup validation
+  const badEmptyGoalId = JSON.parse(exportedJson);
+  const linkedHistorical = badEmptyGoalId.ledger.find((e) => e.id === closedCycleContrib.id);
+  assert(linkedHistorical, 'Closed-period linked transfer must exist in backup');
+  linkedHistorical.goalId = '   ';
+  assertThrows(() => parseAndValidateBackup(JSON.stringify(badEmptyGoalId), { today: nextCycleDate }));
+
+  const badGoalIdOnInternal = JSON.parse(exportedJson);
+  badGoalIdOnInternal.ledger.push({
+    id: 'bad_int_goalid',
+    type: 'transfer',
+    transferKind: 'internal',
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 5000,
+    effectiveDate: nextCycleDate,
+    periodKey: getActivePeriod(badGoalIdOnInternal).periodKey,
+    note: 'Invalid internal transfer with goalId',
+    goalId: goal.id,
+    createdAt: '2027-01-05T10:00:00.000Z',
+    updatedAt: '2027-01-05T10:00:00.000Z',
+  });
+  assertThrows(() => parseAndValidateBackup(JSON.stringify(badGoalIdOnInternal), { today: nextCycleDate }));
+
+  const badGoalIdOnExpense = JSON.parse(exportedJson);
+  badGoalIdOnExpense.ledger.push({
+    id: 'bad_exp_goalid',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'travel',
+    amountPaise: 5000,
+    effectiveDate: nextCycleDate,
+    periodKey: getActivePeriod(badGoalIdOnExpense).periodKey,
+    note: 'Invalid expense with goalId',
+    goalId: goal.id,
+    createdAt: '2027-01-05T10:00:00.000Z',
+    updatedAt: '2027-01-05T10:00:00.000Z',
+  });
+  assertThrows(() => parseAndValidateBackup(JSON.stringify(badGoalIdOnExpense), { today: nextCycleDate }));
 });
 
 export async function runFoundationTests() {

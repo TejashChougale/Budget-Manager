@@ -90,6 +90,10 @@ export function validateLedgerEntryShape(entry, { today } = {}) {
   assertIsoTimestamp(entry.createdAt, 'entry.createdAt');
   assertIsoTimestamp(entry.updatedAt, 'entry.updatedAt');
 
+  if (entry.type !== 'transfer' && entry.goalId !== undefined && entry.goalId !== null) {
+    throw new TypeError(`Ledger entry of type "${entry.type}" cannot reference a goalId`);
+  }
+
   switch (entry.type) {
     case 'allowance':
       assertEnum(entry.bucket, SPEND_BUCKETS, 'allowance.bucket');
@@ -136,6 +140,12 @@ export function validateLedgerEntryShape(entry, { today } = {}) {
       const pair = `${entry.fromBucket}->${entry.toBucket}`;
       if (!TRANSFER_ALLOWLIST[entry.transferKind].includes(pair)) {
         throw new TypeError(`Invalid transfer combination "${pair}" for transferKind "${entry.transferKind}"`);
+      }
+      if (entry.goalId !== undefined && entry.goalId !== null) {
+        if (entry.transferKind !== 'save' && entry.transferKind !== 'withdraw_savings') {
+          throw new TypeError(`Transfer of kind "${entry.transferKind}" cannot reference a goalId`);
+        }
+        assertNonEmptyString(entry.goalId, 'transfer.goalId', 80);
       }
       break;
     }

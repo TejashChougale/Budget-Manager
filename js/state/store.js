@@ -891,6 +891,11 @@ export function createStore({
       if (previousEntry.recurringScheduledDate !== undefined) {
         updated.recurringScheduledDate = previousEntry.recurringScheduledDate;
       }
+      if (previousEntry.goalId !== undefined) {
+        updated.goalId = previousEntry.goalId;
+      } else {
+        delete updated.goalId;
+      }
       if (previousEntry.type === 'fixed_expense') {
         updated.instanceId = previousEntry.instanceId;
       }
@@ -923,6 +928,9 @@ export function createStore({
           if (updated.toBucket === 'savings') updated.transferKind = 'save';
           else if (updated.fromBucket === 'savings') updated.transferKind = 'withdraw_savings';
           else updated.transferKind = 'internal';
+        }
+        if (updated.transferKind !== 'save' && updated.transferKind !== 'withdraw_savings') {
+          delete updated.goalId;
         }
       }
 
@@ -1080,9 +1088,40 @@ export function createStore({
         existingSplit.effectiveDate = updated.effectiveDate;
       }
 
+      if (typeof previousEntry.goalId === 'string') {
+        const prevGoalContribBig = getGoalTransferSignedDeltaBigInt(previousEntry);
+        const nextGoalContribBig = getGoalTransferSignedDeltaBigInt(updated);
+        reconcileLinkedGoalProgress(
+          draft,
+          previousEntry.goalId,
+          nextGoalContribBig - prevGoalContribBig,
+          'update transfer'
+        );
+      }
+
       draft.ledger[idx] = updated;
       return updated;
     });
+  }
+
+  function getGoalTransferSignedDeltaBigInt(entry) {
+    if (!entry || entry.type !== 'transfer') return 0n;
+    if (entry.transferKind === 'save') return BigInt(entry.amountPaise);
+    if (entry.transferKind === 'withdraw_savings') return -BigInt(entry.amountPaise);
+    return 0n;
+  }
+
+  function reconcileLinkedGoalProgress(draft, goalId, goalDeltaBig, actionLabel) {
+    if (typeof goalId !== 'string' || goalDeltaBig === 0n) return;
+    const goal = (draft.savingsGoals || []).find((g) => g.id === goalId);
+    if (!goal) return;
+    const nextSavedBig = BigInt(goal.savedPaise) + goalDeltaBig;
+    if (nextSavedBig < 0n) {
+      throw new RangeError(
+        `Cannot ${actionLabel}: savings goal "${goal.name}" only has ${formatPaiseINR(goal.savedPaise)} saved`
+      );
+    }
+    goal.savedPaise = toSafePaiseNumber(nextSavedBig, 'Goal saved amount');
   }
 
   function deleteEntry(entryId) {
@@ -1095,6 +1134,15 @@ export function createStore({
         previousEntry,
         today,
       });
+
+      if (typeof previousEntry.goalId === 'string') {
+        reconcileLinkedGoalProgress(
+          draft,
+          previousEntry.goalId,
+          -getGoalTransferSignedDeltaBigInt(previousEntry),
+          'delete transfer'
+        );
+      }
 
       draft.ledger.splice(idx, 1);
 
@@ -1767,6 +1815,7 @@ export function createStore({
         transferKind: 'save',
         fromBucket: source,
         toBucket: 'savings',
+        goalId: goal.id,
         amountPaise,
         effectiveDate,
         periodKey: activePeriod.periodKey,
@@ -1823,6 +1872,7 @@ export function createStore({
         transferKind: 'withdraw_savings',
         fromBucket: 'savings',
         toBucket: destination,
+        goalId: goal.id,
         amountPaise,
         effectiveDate,
         periodKey: activePeriod.periodKey,
@@ -1885,6 +1935,7 @@ export function createStore({
             transferKind: 'save',
             fromBucket,
             toBucket: 'savings',
+            goalId: goal.id,
             amountPaise: amt,
             effectiveDate,
             periodKey: activePeriod.periodKey,
