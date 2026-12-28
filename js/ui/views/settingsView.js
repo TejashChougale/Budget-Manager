@@ -1539,6 +1539,7 @@ export function renderSettingsView(
       for (const item of historyItems) {
         const occ = item.occurrence;
         const isPosted = occ.status === 'posted';
+        const isDeleted = occ.status === 'deleted';
         const isCredit = item.kind === 'income' || item.kind === 'allowance';
         const typeText = item.kind ? (RECURRING_KIND_LABELS[item.kind] || item.kind) : null;
 
@@ -1588,7 +1589,7 @@ export function renderSettingsView(
                 el(
                   'span',
                   { className: `pill ${isPosted ? 'pill--accent' : 'pill--neutral'}` },
-                  isPosted ? 'Posted' : 'Skipped'
+                  isPosted ? 'Posted' : isDeleted ? 'Deleted' : 'Skipped'
                 ),
                 statePill
               ),

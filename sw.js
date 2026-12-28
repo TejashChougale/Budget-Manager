@@ -1,4 +1,4 @@
-const CACHE_NAME = 'budget-manager-shell-v18';
+const CACHE_NAME = 'budget-manager-shell-v19';
 
 const APP_SHELL_ASSETS = [
   './',

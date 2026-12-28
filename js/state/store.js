@@ -12,8 +12,10 @@ import {
   MAX_QUICK_SPEND_SHORTCUTS,
   MAX_SHORTCUT_NAME_LENGTH,
   MAX_TITLE_LENGTH,
+  RECURRING_KINDS,
   RECURRING_STATE_LOCK_NAME,
   ROLLOVER_MODES,
+  SCHEMA_VERSION,
   SPEND_BUCKETS,
   STORAGE_KEYS,
 } from '../domain/constants.js';
@@ -62,7 +64,11 @@ import {
   parseAndValidateBackup,
   parseAndValidateCSVImport,
 } from '../storage/backup.js';
-import { createInitialAppState, migrateState } from '../storage/migrations.js';
+import {
+  createInitialAppState,
+  migrateState,
+  normalizeLegacyOrphanedPostedOccurrences,
+} from '../storage/migrations.js';
 import { createStorageAdapter } from '../storage/storageAdapter.js';
 
 let idCounter = 0;
@@ -221,12 +227,21 @@ export function createStore({
     return { status: 'quarantined', notice: startupNotice };
   }
 
-  function persistMigratedState(migrated, migratedFromVersion, rawPayload) {
+  function persistMigratedState(
+    migrated,
+    migratedFromVersion,
+    rawPayload,
+    { compatibilityV5 = false } = {}
+  ) {
+    const backupVersion = compatibilityV5 ? SCHEMA_VERSION : migratedFromVersion;
+    const sourceLabel = compatibilityV5
+      ? `Migrated schema v${SCHEMA_VERSION} compatibility data`
+      : `Migrated from schema v${migratedFromVersion}`;
     let backupSaved = false;
     let primarySaved = false;
     let persistenceError = null;
     try {
-      adapter.saveMigrationBackup(migratedFromVersion, rawPayload);
+      adapter.saveMigrationBackup(backupVersion, rawPayload);
       backupSaved = true;
       lastPersistedRaw = adapter.savePrimaryState(migrated);
       primarySaved = true;
@@ -244,7 +259,7 @@ export function createStore({
       const stageLabel = !backupSaved ? 'migration backup' : 'migrated data';
       startupNotice = {
         type: 'migration_persistence_failed',
-        message: `Migrated from schema v${migratedFromVersion} in memory, but saving the ${stageLabel} failed (${persistenceError?.message || 'storage write error'}). Original stored data is preserved and edits are locked until persistence is resolved.`,
+        message: `${sourceLabel} in memory, but saving the ${stageLabel} failed (${persistenceError?.message || 'storage write error'}). Original stored data is preserved and edits are locked until persistence is resolved.`,
       };
       return { persisted: false, notice: startupNotice };
     }
@@ -260,6 +275,25 @@ export function createStore({
         'Cannot modify data because migration persistence failed; original stored data is preserved until persistence is resolved.'
       );
     }
+  }
+
+  function prepareLoadedStorageState(rawData) {
+    const migrationResult = migrateState(rawData);
+    let migrated = migrationResult.state;
+    const migratedFromVersion = migrationResult.migratedFromVersion;
+    let compatNormalizedCount = 0;
+    if (migratedFromVersion === null) {
+      const compatResult = normalizeLegacyOrphanedPostedOccurrences(migrated);
+      migrated = compatResult.state;
+      compatNormalizedCount = compatResult.normalizedCount;
+    }
+    const compatibilityV5 = migratedFromVersion === null && compatNormalizedCount > 0;
+    return {
+      migrated,
+      migratedFromVersion,
+      compatibilityV5,
+      needsPersistence: migratedFromVersion !== null || compatibilityV5,
+    };
   }
 
   function init() {
@@ -287,11 +321,15 @@ export function createStore({
 
     let migrated;
     let migratedFromVersion;
+    let compatibilityV5;
+    let needsPersistence;
     let sealedOnInit;
     try {
-      const migrationResult = migrateState(rawResult.data);
-      migrated = migrationResult.state;
-      migratedFromVersion = migrationResult.migratedFromVersion;
+      const prepared = prepareLoadedStorageState(rawResult.data);
+      migrated = prepared.migrated;
+      migratedFromVersion = prepared.migratedFromVersion;
+      compatibilityV5 = prepared.compatibilityV5;
+      needsPersistence = prepared.needsPersistence;
       sealedOnInit = syncDailyCapSnapshots(migrated, today);
       validateStateInvariants(migrated, { today });
     } catch (err) {
@@ -303,11 +341,12 @@ export function createStore({
       );
     }
 
-    if (migratedFromVersion !== null) {
+    if (needsPersistence) {
       const { persisted, notice } = persistMigratedState(
         migrated,
         migratedFromVersion,
-        rawResult.raw
+        rawResult.raw,
+        { compatibilityV5 }
       );
       return persisted
         ? { status: 'loaded', notice: null }
@@ -358,13 +397,18 @@ export function createStore({
       return false;
     }
     const today = getToday();
-    const { state: migrated, migratedFromVersion } = migrateState(rawResult.data);
-    if (migratedFromVersion !== null) {
+    const {
+      migrated,
+      migratedFromVersion,
+      compatibilityV5,
+      needsPersistence,
+    } = prepareLoadedStorageState(rawResult.data);
+    if (needsPersistence) {
       syncDailyCapSnapshots(migrated, today);
     }
     validateStateInvariants(migrated, { today });
-    if (migratedFromVersion !== null) {
-      persistMigratedState(migrated, migratedFromVersion, rawResult.raw);
+    if (needsPersistence) {
+      persistMigratedState(migrated, migratedFromVersion, rawResult.raw, { compatibilityV5 });
       notify({ reason: 'reload' });
       return true;
     }
@@ -885,11 +929,16 @@ export function createStore({
         updatedAt: nowIso,
       };
 
-      if (previousEntry.recurringRuleId !== undefined) {
+      const hasPrevRecurringMeta =
+        typeof previousEntry.recurringRuleId === 'string' &&
+        typeof previousEntry.recurringScheduledDate === 'string' &&
+        RECURRING_KINDS.includes(previousEntry.type);
+      if (hasPrevRecurringMeta) {
         updated.recurringRuleId = previousEntry.recurringRuleId;
-      }
-      if (previousEntry.recurringScheduledDate !== undefined) {
         updated.recurringScheduledDate = previousEntry.recurringScheduledDate;
+      } else {
+        delete updated.recurringRuleId;
+        delete updated.recurringScheduledDate;
       }
       if (previousEntry.goalId !== undefined) {
         updated.goalId = previousEntry.goalId;
@@ -1142,6 +1191,15 @@ export function createStore({
           -getGoalTransferSignedDeltaBigInt(previousEntry),
           'delete transfer'
         );
+      }
+
+      if (Array.isArray(draft.recurringOccurrences)) {
+        for (const occ of draft.recurringOccurrences) {
+          if (occ && occ.status === 'posted' && occ.ledgerEntryId === previousEntry.id) {
+            occ.status = 'deleted';
+            occ.ledgerEntryId = null;
+          }
+        }
       }
 
       draft.ledger.splice(idx, 1);

@@ -5218,18 +5218,18 @@ test('recurring Phase 3B UI regression: skipped occurrence with edited rule amou
   assertEqual(postedLinkedItem.kind, 'expense', 'Posted occurrence must use linked ledger entry actual type');
   assertEqual(postedLinkedItem.entryExists, true);
 
-  // Now remove the linked ledger entry -> posted occurrence survives, but amountPaise & kind must become null instead of falling back to ₹999/income!
+  // Now remove the linked ledger entry -> occurrence transitions to 'deleted', and amountPaise & kind must become null instead of falling back to ₹999/income!
   store.deleteEntry(postedResult.entry.id);
   const vmAfterEntryRemoved = selectRecurringHistoryViewModel(store.getState());
   const postedUnavailableItem = vmAfterEntryRemoved.find((i) => i.occurrence.ruleId === postedEditedRule.id);
 
   assertEqual(postedUnavailableItem.title, 'Monthly Hostel Wi-Fi');
-  assertEqual(postedUnavailableItem.occurrence.status, 'posted');
+  assertEqual(postedUnavailableItem.occurrence.status, 'deleted');
   assertEqual(postedUnavailableItem.entryExists, false);
-  assertEqual(postedUnavailableItem.amountPaise, null, 'Posted occurrence missing ledger entry must not fall back to rule amount');
-  assertEqual(postedUnavailableItem.kind, null, 'Posted occurrence missing ledger entry must not invent rule type');
+  assertEqual(postedUnavailableItem.amountPaise, null, 'Deleted occurrence must not fall back to rule amount');
+  assertEqual(postedUnavailableItem.kind, null, 'Deleted occurrence must not invent rule type');
 
-  // Verify Settings UI renders "Amount unavailable" without showing edited/invented ₹275, ₹100, or ₹999 amounts
+  // Verify Settings UI renders "Deleted" and "Amount unavailable" without showing edited/invented ₹275, ₹100, or ₹999 amounts
   if (typeof document !== 'undefined') {
     const { app, cleanup } = mountUiTestHarness(store);
     try {
@@ -5242,8 +5242,7 @@ test('recurring Phase 3B UI regression: skipped occurrence with edited rule amou
       assert(skipRow.textContent.includes('Amount unavailable'));
       assert(!skipRow.textContent.includes('₹275') && !skipRow.textContent.includes('₹100'));
 
-      assert(postedUnavailableRow.textContent.includes('Monthly Hostel Wi-Fi') && postedUnavailableRow.textContent.includes('Posted'));
-      assert(postedUnavailableRow.textContent.includes('Monthly Hostel Wi-Fi') && postedUnavailableRow.textContent.includes('Posted'));
+      assert(postedUnavailableRow.textContent.includes('Monthly Hostel Wi-Fi') && postedUnavailableRow.textContent.includes('Deleted'));
       assert(postedUnavailableRow.textContent.includes('Amount unavailable'));
       assert(!postedUnavailableRow.textContent.includes('₹999') && !postedUnavailableRow.textContent.includes('₹499'));
     } finally {
@@ -6137,7 +6136,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v18 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v19 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6156,6 +6155,7 @@ test('serviceWorker script: v18 install asset caching, selective activate cleanu
     ['budget-manager-shell-v15', new Map([['./index.html', 'v15-index'], ['./js/ui/views/dashboardView.js', 'v15-dash']])],
     ['budget-manager-shell-v16', new Map([['./index.html', 'v16-index'], ['./js/app.js', 'v16-app']])],
     ['budget-manager-shell-v17', new Map([['./index.html', 'v17-index'], ['./js/state/store.js', 'v17-store']])],
+    ['budget-manager-shell-v18', new Map([['./index.html', 'v18-index'], ['./js/state/store.js', 'v18-store']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6231,13 +6231,13 @@ test('serviceWorker script: v18 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v18 (NOT v17)
+  // 1. Install caches complete shell under budget-manager-shell-v19 (NOT v18)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v18'), 'Install must open budget-manager-shell-v18 cache');
+  assert(backingCaches.has('budget-manager-shell-v19'), 'Install must open budget-manager-shell-v19 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6255,11 +6255,11 @@ test('serviceWorker script: v18 install asset caching, selective activate cleanu
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v18 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v19 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
-  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v18 and unrelated caches untouched
+  // 2. Activate removes ONLY obsolete budget-manager-shell-* caches, leaving v19 and unrelated caches untouched
   let activatePromise = null;
   for (const fn of listeners.get('activate') || []) {
     fn({ waitUntil(p) { activatePromise = p; } });
@@ -6275,7 +6275,8 @@ test('serviceWorker script: v18 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v15'), false, 'Obsolete v15 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v16'), false, 'Obsolete v16 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v17'), false, 'Obsolete v17 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v18'), true, 'Active v18 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v18'), false, 'Obsolete v18 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v19'), true, 'Active v19 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6289,7 +6290,7 @@ test('serviceWorker script: v18 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v18');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v19');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -17970,6 +17971,1357 @@ test('phase4b2 goal consistency: legacy unlinked transfers, goal deletion ledger
     updatedAt: '2027-01-05T10:00:00.000Z',
   });
   assertThrows(() => parseAndValidateBackup(JSON.stringify(badGoalIdOnExpense), { today: nextCycleDate }));
+});
+
+// --- Phase 4B-3: Recurring Transaction Integrity (Variant A) Regression Tests ---
+test('phase4b3 recurring integrity: deleting posted expense or income updates occurrence to deleted while preserving schedule and H1 protections', async () => {
+  let today = '2026-12-01';
+  const mockLocks = {
+    async request(_name, cb) {
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+  const idQueue = [];
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => today,
+    locks: mockLocks,
+    generateRecurringId: () => idQueue.shift() ?? 'rec_p4b3_inc_reuse_guard',
+  });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 200000,
+  });
+
+  // 1. Monthly expense confirm -> delete ledger entry -> status: 'deleted', ledgerEntryId: null, nextDueDate preserved
+  const expRule = store.addRecurringRule({
+    id: 'rec_p4b3_wifi',
+    title: 'Hostel Wi-Fi',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 49900,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+  });
+  const expConfirmed = await store.confirmRecurringOccurrence(expRule.id, '2026-12-01');
+  assertEqual(store.getBalances().upi, 200000 - 49900);
+  assertEqual(store.getState().recurringRules.find((r) => r.id === expRule.id).nextDueDate, '2027-01-01');
+
+  // Edit rule afterwards so we also prove History UI doesn't fall back to mutated rule values
+  store.updateRecurringRule(expRule.id, { amountPaise: 89900, kind: 'income', source: 'gift' });
+
+  store.deleteEntry(expConfirmed.entry.id);
+  assertEqual(store.getBalances().upi, 200000, 'Deleting posted recurring expense must restore wallet balance');
+  assertEqual(store.getState().ledger.some((e) => e.id === expConfirmed.entry.id), false);
+
+  const expOccAfterDelete = store.getState().recurringOccurrences.find(
+    (o) => o.id === expConfirmed.occurrence.id
+  );
+  assert(expOccAfterDelete, 'Deleted recurring expense must keep its occurrence record');
+  assertEqual(expOccAfterDelete.status, 'deleted', 'Deleted recurring expense occurrence status must transition to deleted');
+  assertEqual(expOccAfterDelete.ledgerEntryId, null, 'Deleted occurrence must clear ledgerEntryId so no dangling reference remains');
+  assertEqual(expOccAfterDelete.ruleId, expRule.id);
+  assertEqual(expOccAfterDelete.scheduledDate, '2026-12-01');
+  validateRecurringOccurrenceShape(expOccAfterDelete);
+  validateStateInvariants(store.getState(), { today });
+
+  const expRuleAfterDelete = store.getState().recurringRules.find((r) => r.id === expRule.id);
+  assertEqual(expRuleAfterDelete.nextDueDate, '2027-01-01', 'nextDueDate must remain unchanged after ledger deletion');
+
+  // Previously processed date cannot be reused even after occurrence becomes 'deleted'
+  assertThrows(
+    () => store.updateRecurringRule(expRule.id, { nextDueDate: '2026-12-01' }),
+    'Moving nextDueDate back onto deleted occurrence date must reject'
+  );
+  assertEqual(store.getState().recurringRules.find((r) => r.id === expRule.id).nextDueDate, '2027-01-01');
+
+  const histVmExp = selectRecurringHistoryViewModel(store.getState()).find(
+    (item) => item.occurrence.id === expConfirmed.occurrence.id
+  );
+  assertEqual(histVmExp.occurrence.status, 'deleted');
+  assertEqual(histVmExp.entryExists, false);
+  assertEqual(histVmExp.amountPaise, null);
+  assertEqual(histVmExp.kind, null);
+
+  if (typeof document !== 'undefined') {
+    const { app, cleanup } = mountUiTestHarness(store);
+    try {
+      app.navigate('settings');
+      const row = document.querySelector(`.recurring-history-block [data-rule-id="${expRule.id}"]`);
+      assert(row && row.textContent.includes('Deleted') && row.textContent.includes('Amount unavailable'));
+    } finally {
+      cleanup();
+    }
+  }
+
+  // 2. Weekly income confirm -> delete ledger entry -> status: 'deleted', ledgerEntryId: null, schedule advances normally
+  const incRule = store.addRecurringRule({
+    id: 'rec_p4b3_inc_reuse_guard',
+    title: 'Weekly Tutoring',
+    kind: 'income',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 30000,
+    bucket: 'cash',
+    source: 'freelance',
+  });
+  const incConfirmed = await store.confirmRecurringOccurrence(incRule.id, '2026-12-01');
+  assertEqual(store.getBalances().cash, 80000);
+
+  store.deleteEntry(incConfirmed.entry.id);
+  assertEqual(store.getBalances().cash, 50000, 'Deleting posted recurring income must reverse wallet balance');
+
+  const incOccAfterDelete = store.getState().recurringOccurrences.find(
+    (o) => o.id === incConfirmed.occurrence.id
+  );
+  assert(incOccAfterDelete);
+  assertEqual(incOccAfterDelete.status, 'deleted');
+  assertEqual(incOccAfterDelete.ledgerEntryId, null);
+  assertEqual(incOccAfterDelete.ruleId, incRule.id);
+  assertEqual(incOccAfterDelete.scheduledDate, '2026-12-01');
+  assertEqual(store.getState().recurringRules.find((r) => r.id === incRule.id).nextDueDate, '2026-12-08');
+
+  // Pending selector does not re-emit deleted Dec 1 occurrence; advancing to Dec 8 emits Dec 8 cleanly
+  today = '2026-12-05';
+  assertEqual(
+    derivePendingRecurringOccurrences(store.getState(), today).some((p) => p.ruleId === incRule.id),
+    false
+  );
+  today = '2026-12-08';
+  const dec8Confirm = await store.confirmRecurringOccurrence(incRule.id, '2026-12-08');
+  assertEqual(dec8Confirm.occurrence.status, 'posted');
+  assertEqual(store.getState().recurringRules.find((r) => r.id === incRule.id).nextDueDate, '2026-12-15');
+
+  // Deleting recurring rule keeps 'deleted' occurrence and prevents ID reuse
+  store.deleteRecurringRule(incRule.id);
+  assertEqual(
+    store.getState().recurringOccurrences.filter((o) => o.ruleId === incRule.id && o.status === 'deleted').length,
+    1
+  );
+  assertThrows(
+    () =>
+      store.addRecurringRule({
+        id: incRule.id,
+        title: 'Reused Deleted Rule Id',
+        kind: 'income',
+        frequency: 'monthly',
+        startDate: '2026-12-10',
+        amountPaise: 10000,
+        bucket: 'upi',
+        source: 'gift',
+      }),
+    'Reusing ID of deleted rule with historical deleted occurrences must reject'
+  );
+  idQueue.push(incRule.id, 'rec_p4b3_fresh_safe_id');
+  const freshRule = store.addRecurringRule({
+    title: 'Fresh Unique Rule',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-10',
+    amountPaise: 10000,
+    bucket: 'upi',
+    category: 'other',
+  });
+  assertEqual(freshRule.id, 'rec_p4b3_fresh_safe_id');
+});
+
+test('phase4b3 recurring integrity: state invariants and backup validation reject dangling posted occurrences and mismatched or invalid recurring metadata', async () => {
+  const today = '2026-12-10';
+  const mockLocks = {
+    async request(_name, cb) {
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+  const store = createStore({
+    storage: createMemoryStorage(),
+    getToday: () => today,
+    locks: mockLocks,
+  });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+  });
+
+  const expRule = store.addRecurringRule({
+    id: 'rec_p4b3_inv_exp',
+    title: 'Gym Membership',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 70000,
+    bucket: 'upi',
+    category: 'health',
+  });
+  const posted = await store.confirmRecurringOccurrence(expRule.id, '2026-12-01');
+  const validJson = store.exportBackup();
+
+  // 8. Active 'posted' occurrence referencing missing ledgerEntryId rejected by both validateStateInvariants and parseAndValidateBackup
+  const missingEntryState = JSON.parse(validJson);
+  missingEntryState.ledger = missingEntryState.ledger.filter((e) => e.id !== posted.entry.id);
+  assertThrows(
+    () => validateStateInvariants(missingEntryState, { today }),
+    'validateStateInvariants must reject posted occurrence with missing ledgerEntryId'
+  );
+  assertThrows(
+    () => parseAndValidateBackup(JSON.stringify(missingEntryState), { today }),
+    'parseAndValidateBackup must reject backup with posted occurrence missing ledger entry'
+  );
+
+  // 9. Active 'posted' occurrence with mismatched metadata rejected
+  const mismatchRuleState = JSON.parse(validJson);
+  mismatchRuleState.ledger.find((e) => e.id === posted.entry.id).recurringRuleId = 'rec_other_wrong';
+  assertThrows(
+    () => validateStateInvariants(mismatchRuleState, { today }),
+    'validateStateInvariants must reject posted occurrence when ledger recurringRuleId disagrees'
+  );
+  assertThrows(
+    () => parseAndValidateBackup(JSON.stringify(mismatchRuleState), { today }),
+    'parseAndValidateBackup must reject backup with mismatched recurringRuleId'
+  );
+
+  const mismatchDateState = JSON.parse(validJson);
+  mismatchDateState.ledger.find((e) => e.id === posted.entry.id).recurringScheduledDate = '2026-12-02';
+  assertThrows(
+    () => validateStateInvariants(mismatchDateState, { today }),
+    'validateStateInvariants must reject posted occurrence when ledger recurringScheduledDate disagrees'
+  );
+  assertThrows(
+    () => parseAndValidateBackup(JSON.stringify(mismatchDateState), { today }),
+    'parseAndValidateBackup must reject backup with mismatched recurringScheduledDate'
+  );
+
+  const wrongTypeState = JSON.parse(validJson);
+  const postedTarget = wrongTypeState.ledger.find((e) => e.id === posted.entry.id);
+  postedTarget.type = 'transfer';
+  postedTarget.transferKind = 'internal';
+  postedTarget.fromBucket = 'upi';
+  postedTarget.toBucket = 'cash';
+  delete postedTarget.bucket;
+  delete postedTarget.category;
+  delete postedTarget.recurringRuleId;
+  delete postedTarget.recurringScheduledDate;
+  assertThrows(
+    () => validateStateInvariants(wrongTypeState, { today }),
+    'validateStateInvariants must reject posted occurrence linked to non-recurring transfer entry'
+  );
+
+  // 13. Invalid recurring metadata on ledger entries rejected during backup validation
+  const badTransferMeta = JSON.parse(validJson);
+  badTransferMeta.ledger.push({
+    id: 'bad_rec_transfer',
+    type: 'transfer',
+    transferKind: 'internal',
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 5000,
+    effectiveDate: '2026-12-05',
+    periodKey: '2026-12-01',
+    note: 'Bad transfer meta',
+    recurringRuleId: expRule.id,
+    recurringScheduledDate: '2026-12-05',
+    createdAt: '2026-12-05T10:00:00.000Z',
+    updatedAt: '2026-12-05T10:00:00.000Z',
+  });
+  assertThrows(() => parseAndValidateBackup(JSON.stringify(badTransferMeta), { today }));
+
+  const badEmptyRuleId = JSON.parse(validJson);
+  badEmptyRuleId.ledger.find((e) => e.id === posted.entry.id).recurringRuleId = '   ';
+  assertThrows(() => parseAndValidateBackup(JSON.stringify(badEmptyRuleId), { today }));
+
+  const badScheduledDate = JSON.parse(validJson);
+  badScheduledDate.ledger.find((e) => e.id === posted.entry.id).recurringScheduledDate = '2026-02-30';
+  assertThrows(() => parseAndValidateBackup(JSON.stringify(badScheduledDate), { today }));
+
+  const halfMetaState = JSON.parse(validJson);
+  delete halfMetaState.ledger.find((e) => e.id === posted.entry.id).recurringScheduledDate;
+  assertThrows(() => parseAndValidateBackup(JSON.stringify(halfMetaState), { today }));
+});
+
+test('phase4b3 recurring integrity: deleted occurrences round-trip backups, preserve v3-v5 compatibility, guard editEntry metadata, preserve edits/switches, and roll back quota failures atomically', async () => {
+  const today = '2026-12-15';
+  const mockLocks = {
+    async request(_name, cb) {
+      return await cb({ mode: 'exclusive' });
+    },
+  };
+  const backing = createMemoryStorage();
+  let failPrimarySave = false;
+  const guardedStorage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) { return backing.getItem(k); },
+    removeItem(k) { backing.removeItem(k); },
+    setItem(k, v) {
+      if (failPrimarySave && k === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('Simulated QuotaExceededError', 'QuotaExceededError');
+      }
+      backing.setItem(k, v);
+    },
+  };
+
+  const store = createStore({
+    storage: guardedStorage,
+    getToday: () => today,
+    locks: mockLocks,
+  });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 40000,
+    openingUpiPaise: 150000,
+  });
+
+  // Setup: one deleted recurring expense, one active edited recurring expense, one skipped occurrence, and one recurring income -> allowance -> income
+  const delRule = store.addRecurringRule({
+    id: 'rec_p4b3_del_rt',
+    title: 'Magazine',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 12000,
+    bucket: 'cash',
+    category: 'subscriptions',
+  });
+  const keepExpRule = store.addRecurringRule({
+    id: 'rec_p4b3_keep_exp',
+    title: 'Mess Plan',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 30000,
+    bucket: 'upi',
+    category: 'food_mess',
+  });
+  const incRule = store.addRecurringRule({
+    id: 'rec_p4b3_inc_switch',
+    title: 'Monthly Stipend',
+    kind: 'income',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 50000,
+    bucket: 'upi',
+    source: 'freelance',
+  });
+
+  const delConfirmed = await store.confirmRecurringOccurrence(delRule.id, '2026-12-01');
+  const keepConfirmed = await store.confirmRecurringOccurrence(keepExpRule.id, '2026-12-01');
+  await store.skipRecurringOccurrence(keepExpRule.id, '2026-12-08');
+  const incConfirmed = await store.confirmRecurringOccurrence(incRule.id, '2026-12-01');
+
+  // 16. Quota failure during deleteEntry of posted recurring transaction must leave state & storage completely unchanged
+  const snapLedger = JSON.stringify(store.getState().ledger);
+  const snapOccs = JSON.stringify(store.getState().recurringOccurrences);
+  const snapRules = JSON.stringify(store.getState().recurringRules);
+  const snapBalances = JSON.stringify(store.getBalances());
+  const snapPrimary = backing.getItem(STORAGE_KEYS.PRIMARY);
+
+  failPrimarySave = true;
+  assertThrows(
+    () => store.deleteEntry(delConfirmed.entry.id),
+    'Quota error during recurring deleteEntry must throw'
+  );
+  failPrimarySave = false;
+
+  assertEqual(JSON.stringify(store.getState().ledger), snapLedger, 'Quota failure must leave ledger unchanged');
+  assertEqual(JSON.stringify(store.getState().recurringOccurrences), snapOccs, 'Quota failure must leave recurringOccurrences unchanged');
+  assertEqual(JSON.stringify(store.getState().recurringRules), snapRules, 'Quota failure must leave recurringRules unchanged');
+  assertEqual(JSON.stringify(store.getBalances()), snapBalances, 'Quota failure must leave balances unchanged');
+  assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), snapPrimary, 'Quota failure must leave persisted storage unchanged');
+
+  // Cleanly delete delConfirmed now
+  store.deleteEntry(delConfirmed.entry.id);
+
+  // 14. Editing recurring transaction amount, date, category, and note preserves linkage cleanly
+  const editedKeep = store.editEntry(keepConfirmed.entry.id, {
+    amountPaise: 42500,
+    effectiveDate: '2026-12-09',
+    category: 'groceries',
+    note: 'Updated Mess Plan',
+  });
+  assertEqual(editedKeep.recurringRuleId, keepExpRule.id);
+  assertEqual(editedKeep.recurringScheduledDate, '2026-12-01');
+  assertEqual(editedKeep.amountPaise, 42500);
+  const histAfterAmtEdit = selectRecurringHistoryViewModel(store.getState(), { ruleId: keepExpRule.id }).find(
+    (i) => i.occurrence.status === 'posted'
+  );
+  assertEqual(histAfterAmtEdit.entryExists, true);
+  assertEqual(histAfterAmtEdit.amountPaise, 42500);
+
+  // 15. Switching between income and allowance preserves valid recurring linkage
+  const asAllowance = store.editEntry(incConfirmed.entry.id, {
+    type: 'allowance',
+    bucket: 'cash',
+    amountPaise: 55000,
+    note: 'Switched to allowance',
+  });
+  assertEqual(asAllowance.type, 'allowance');
+  assertEqual(Object.prototype.hasOwnProperty.call(asAllowance, 'source'), false);
+  assertEqual(asAllowance.recurringRuleId, incRule.id);
+  assertEqual(asAllowance.recurringScheduledDate, '2026-12-01');
+  validateStateInvariants(store.getState(), { today });
+  const histAsAllow = selectRecurringHistoryViewModel(store.getState(), { ruleId: incRule.id })[0];
+  assertEqual(histAsAllow.kind, 'allowance');
+  assertEqual(histAsAllow.amountPaise, 55000);
+
+  const backToIncome = store.editEntry(incConfirmed.entry.id, {
+    type: 'income',
+    source: 'cashback',
+    bucket: 'upi',
+    amountPaise: 52000,
+  });
+  assertEqual(backToIncome.type, 'income');
+  assertEqual(backToIncome.recurringRuleId, incRule.id);
+  assertEqual(backToIncome.recurringScheduledDate, '2026-12-01');
+
+  // 12. Ordinary non-recurring entries cannot acquire recurring metadata via editEntry()
+  const plainExp = store.logTransaction({
+    type: 'expense',
+    bucket: 'cash',
+    category: 'travel',
+    amountPaise: 6000,
+    effectiveDate: '2026-12-10',
+    note: 'Metro ride',
+  }).entry;
+  const plainTransfer = store.logTransaction({
+    type: 'transfer',
+    transferKind: 'internal',
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 10000,
+    effectiveDate: '2026-12-11',
+    note: 'ATM withdrawal',
+  }).entry;
+
+  const editedPlainExp = store.editEntry(plainExp.id, {
+    note: 'Metro ride edited',
+    recurringRuleId: incRule.id,
+    recurringScheduledDate: '2026-12-01',
+  });
+  assertEqual(
+    Object.prototype.hasOwnProperty.call(editedPlainExp, 'recurringRuleId'),
+    false,
+    'editEntry must strip injected recurringRuleId on ordinary expense'
+  );
+  assertEqual(
+    Object.prototype.hasOwnProperty.call(editedPlainExp, 'recurringScheduledDate'),
+    false,
+    'editEntry must strip injected recurringScheduledDate on ordinary expense'
+  );
+
+  const editedPlainTransfer = store.editEntry(plainTransfer.id, {
+    amountPaise: 9000,
+    recurringRuleId: keepExpRule.id,
+    recurringScheduledDate: '2026-12-01',
+  });
+  assertEqual(Object.prototype.hasOwnProperty.call(editedPlainTransfer, 'recurringRuleId'), false);
+  assertEqual(Object.prototype.hasOwnProperty.call(editedPlainTransfer, 'recurringScheduledDate'), false);
+
+  const historyNonRec = selectHistoryResults(store.getState(), { query: 'Recurring' });
+  assertEqual(historyNonRec.groups.flatMap((g) => g.items).some((i) => i.entry.id === plainExp.id), false);
+
+  // 10. Legitimate 'deleted' occurrence survives export -> preview -> restoreCompleteBackup cleanly
+  assertEqual(SCHEMA_VERSION, 5);
+  const exportedJson = store.exportBackup();
+  const preview = previewBackupJSON(exportedJson, { today });
+  assertEqual(preview.recurringOccurrenceCount, 4);
+
+  const restoreStore = createStore({ storage: createMemoryStorage(), getToday: () => today, locks: mockLocks });
+  restoreStore.init();
+  await restoreStore.restoreCompleteBackup(exportedJson);
+  const restoredDelOcc = restoreStore.getState().recurringOccurrences.find(
+    (o) => o.id === delConfirmed.occurrence.id
+  );
+  assertEqual(restoredDelOcc.status, 'deleted');
+  assertEqual(restoredDelOcc.ledgerEntryId, null);
+  assertEqual(restoredDelOcc.ruleId, delRule.id);
+  assertEqual(restoredDelOcc.scheduledDate, '2026-12-01');
+  validateStateInvariants(restoreStore.getState(), { today });
+
+  // 11. Existing v3, v4, and v5 backups remain compatible
+  const v5Obj = JSON.parse(exportedJson);
+  assertEqual(parseAndValidateBackup(JSON.stringify(v5Obj), { today }).schemaVersion, 5);
+
+  const v4Obj = JSON.parse(exportedJson);
+  v4Obj.schemaVersion = 4;
+  delete v4Obj.recurringOccurrences;
+  v4Obj.ledger = v4Obj.ledger.map((e) => {
+    const clone = { ...e };
+    delete clone.recurringRuleId;
+    delete clone.recurringScheduledDate;
+    return clone;
+  });
+  const migratedV4 = parseAndValidateBackup(JSON.stringify(v4Obj), { today });
+  assertEqual(migratedV4.schemaVersion, 5);
+  assertEqual(migratedV4.recurringOccurrences.length, 0);
+
+  const v3Obj = JSON.parse(JSON.stringify(v4Obj));
+  v3Obj.schemaVersion = 3;
+  delete v3Obj.recurringRules;
+  const migratedV3 = parseAndValidateBackup(JSON.stringify(v3Obj), { today });
+  assertEqual(migratedV3.schemaVersion, 5);
+  assertEqual(migratedV3.recurringRules.length, 0);
+});
+
+// --- Phase 4B-3 Compatibility Regression Tests (Pre-4B-3 Schema v5 Recovery) ---
+
+function createCompatMockLocks() {
+  return {
+    async request(name, cb) {
+      return await cb({ name, mode: 'exclusive' });
+    },
+  };
+}
+
+function createCompatStorage(flags = {}) {
+  const backing = createMemoryStorage();
+  const setItemCalls = [];
+  const storage = {
+    get length() {
+      return backing.length;
+    },
+    clear() {
+      backing.clear();
+    },
+    key(index) {
+      return backing.key(index);
+    },
+    getItem(key) {
+      return backing.getItem(key);
+    },
+    removeItem(key) {
+      backing.removeItem(key);
+    },
+    setItem(key, value) {
+      setItemCalls.push({ key, value });
+      if (flags.failBackup && key.startsWith(STORAGE_KEYS.MIGRATION_BACKUP_PREFIX)) {
+        throw new DOMException('QuotaExceededError: migration backup failed', 'QuotaExceededError');
+      }
+      if (flags.failPrimary && key === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('QuotaExceededError: primary state write failed', 'QuotaExceededError');
+      }
+      if (flags.failQuarantine && key === STORAGE_KEYS.QUARANTINE) {
+        throw new DOMException('QuotaExceededError: quarantine write failed', 'QuotaExceededError');
+      }
+      backing.setItem(key, value);
+    },
+  };
+  return { backing, storage, setItemCalls };
+}
+
+function listStorageKeys(backing, prefix = '') {
+  const keys = [];
+  for (let i = 0; i < backing.length; i += 1) {
+    const k = backing.key(i);
+    if (k && k.startsWith(prefix)) keys.push(k);
+  }
+  return keys;
+}
+
+test('phase4b3 compat (1): initializes legitimate pre-4B-3 v5 localStorage with an orphaned posted occurrence (including deleted parent rule)', async () => {
+  const today = '2026-12-10';
+  const locks = createCompatMockLocks();
+
+  // Subcase A: Parent rule remains active after its posted ledger entry was deleted before Phase 4B-3
+  const seedActive = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  seedActive.init();
+  seedActive.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 40000,
+    openingUpiPaise: 150000,
+  });
+  const activeRule = seedActive.addRecurringRule({
+    id: 'rec_p4b3_c1_active',
+    title: 'Cloud Storage',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 45000,
+    bucket: 'upi',
+    category: 'subscriptions',
+  });
+  const activeConfirmed = await seedActive.confirmRecurringOccurrence(activeRule.id, '2026-12-01');
+  const legacyActiveObj = seedActive.getState();
+  legacyActiveObj.ledger = legacyActiveObj.ledger.filter((e) => e.id !== activeConfirmed.entry.id);
+  const legacyActiveRaw = JSON.stringify(legacyActiveObj);
+
+  const { backing: backA, storage: storA } = createCompatStorage();
+  backA.setItem(STORAGE_KEYS.PRIMARY, legacyActiveRaw);
+  const storeA = createStore({ storage: storA, getToday: () => today, locks });
+  const initA = storeA.init();
+
+  assertEqual(initA.status, 'loaded', 'Legitimate pre-4B-3 orphan must load cleanly without quarantining');
+  assertEqual(initA.notice, null);
+  assertEqual(storeA.getStartupNotice(), null);
+  assertEqual(storeA.getQuarantinedPayload(), null);
+  assertEqual(backA.getItem(STORAGE_KEYS.QUARANTINE), null);
+  assertEqual(storeA.getState().schemaVersion, SCHEMA_VERSION);
+
+  const migratedOccA = storeA.getState().recurringOccurrences.find(
+    (o) => o.id === activeConfirmed.occurrence.id
+  );
+  assert(migratedOccA, 'Migrated occurrence record must be preserved');
+  assertEqual(migratedOccA.status, 'deleted');
+  assertEqual(migratedOccA.ledgerEntryId, null);
+  assertEqual(migratedOccA.ruleId, activeRule.id);
+  assertEqual(migratedOccA.scheduledDate, '2026-12-01');
+  assertEqual(migratedOccA.processedAt, activeConfirmed.occurrence.processedAt);
+
+  const loadedRuleA = storeA.getState().recurringRules.find((r) => r.id === activeRule.id);
+  assertEqual(loadedRuleA.nextDueDate, '2027-01-01');
+  assertThrows(
+    () => storeA.updateRecurringRule(activeRule.id, { nextDueDate: '2026-12-01' }),
+    'Normalized deleted occurrence must keep protecting scheduledDate from reuse'
+  );
+  assertEqual(
+    selectPendingRecurringOccurrences(storeA.getState(), today).some((p) => p.ruleId === activeRule.id),
+    false
+  );
+  assertEqual(storeA.getBalances().upi, 150000);
+  validateStateInvariants(storeA.getState(), { today });
+
+  const backupKeysA = listStorageKeys(backA, `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}5`);
+  assertEqual(backupKeysA.length, 1, 'Compatibility normalization must preserve pre-normalization v5 backup');
+  assertEqual(backA.getItem(backupKeysA[0]), legacyActiveRaw);
+  const persistedA = JSON.parse(backA.getItem(STORAGE_KEYS.PRIMARY));
+  assertEqual(persistedA.schemaVersion, 5);
+  assertEqual(persistedA.recurringOccurrences[0].status, 'deleted');
+  assertEqual(persistedA.recurringOccurrences[0].ledgerEntryId, null);
+
+  // Subcase B: Parent rule was also deleted after its posted ledger entry was deleted before Phase 4B-3
+  const seedDel = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  seedDel.init();
+  seedDel.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 100000,
+  });
+  const delRule = seedDel.addRecurringRule({
+    id: 'rec_p4b3_c1_deleted_rule',
+    title: 'Old Freelance Gig',
+    kind: 'income',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 35000,
+    bucket: 'upi',
+    source: 'freelance',
+  });
+  const delConfirmed = await seedDel.confirmRecurringOccurrence(delRule.id, '2026-12-01');
+  const legacyDelObj = seedDel.getState();
+  legacyDelObj.ledger = legacyDelObj.ledger.filter((e) => e.id !== delConfirmed.entry.id);
+  legacyDelObj.recurringRules = legacyDelObj.recurringRules.filter((r) => r.id !== delRule.id);
+  const legacyDelRaw = JSON.stringify(legacyDelObj);
+
+  const { backing: backB, storage: storB } = createCompatStorage();
+  backB.setItem(STORAGE_KEYS.PRIMARY, legacyDelRaw);
+  const storeB = createStore({ storage: storB, getToday: () => today, locks });
+  const initB = storeB.init();
+
+  assertEqual(initB.status, 'loaded', 'Orphaned occurrence with deleted parent rule must migrate cleanly');
+  assertEqual(initB.notice, null);
+  assertEqual(storeB.getQuarantinedPayload(), null);
+  const migratedOccB = storeB.getState().recurringOccurrences.find(
+    (o) => o.id === delConfirmed.occurrence.id
+  );
+  assertEqual(migratedOccB.status, 'deleted');
+  assertEqual(migratedOccB.ledgerEntryId, null);
+  assertEqual(migratedOccB.ruleId, delRule.id);
+  assertEqual(migratedOccB.scheduledDate, '2026-12-01');
+  assertThrows(
+    () =>
+      storeB.addRecurringRule({
+        id: delRule.id,
+        title: 'Duplicate Deleted Rule Id',
+        kind: 'income',
+        frequency: 'monthly',
+        startDate: '2026-12-10',
+        amountPaise: 10000,
+        bucket: 'upi',
+        source: 'gift',
+      }),
+    'Migrated occurrence with deleted parent rule must still block rule ID reuse'
+  );
+});
+
+test('phase4b3 compat (2): converts multiple orphaned posted occurrences cleanly while preserving valid posted and skipped occurrences', async () => {
+  const today = '2026-12-20';
+  const locks = createCompatMockLocks();
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  seed.init();
+  seed.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 60000,
+    openingUpiPaise: 250000,
+  });
+
+  const expRule = seed.addRecurringRule({
+    id: 'rec_p4b3_c2_exp',
+    title: 'Weekly Tiffin',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 25000,
+    bucket: 'upi',
+    category: 'food_mess',
+  });
+  const incRule = seed.addRecurringRule({
+    id: 'rec_p4b3_c2_inc',
+    title: 'Weekly Tutoring',
+    kind: 'income',
+    frequency: 'weekly',
+    startDate: '2026-12-02',
+    amountPaise: 30000,
+    bucket: 'cash',
+    source: 'freelance',
+  });
+  const allowRule = seed.addRecurringRule({
+    id: 'rec_p4b3_c2_allow',
+    title: 'Monthly Allowance',
+    kind: 'allowance',
+    frequency: 'monthly',
+    startDate: '2026-12-03',
+    amountPaise: 100000,
+    bucket: 'upi',
+    source: 'other',
+  });
+
+  const orphanExp = await seed.confirmRecurringOccurrence(expRule.id, '2026-12-01');
+  const keepExp = await seed.confirmRecurringOccurrence(expRule.id, '2026-12-08');
+  const skippedExp = await seed.skipRecurringOccurrence(expRule.id, '2026-12-15');
+  const orphanInc1 = await seed.confirmRecurringOccurrence(incRule.id, '2026-12-02');
+  const orphanInc2 = await seed.confirmRecurringOccurrence(incRule.id, '2026-12-09');
+  const orphanAllow = await seed.confirmRecurringOccurrence(allowRule.id, '2026-12-03');
+
+  const removedIds = new Set([
+    orphanExp.entry.id,
+    orphanInc1.entry.id,
+    orphanInc2.entry.id,
+    orphanAllow.entry.id,
+  ]);
+  const legacyObj = seed.getState();
+  legacyObj.ledger = legacyObj.ledger.filter((e) => !removedIds.has(e.id));
+  legacyObj.recurringRules = legacyObj.recurringRules.filter((r) => r.id !== allowRule.id);
+  const legacyRaw = JSON.stringify(legacyObj);
+
+  const { backing, storage } = createCompatStorage();
+  backing.setItem(STORAGE_KEYS.PRIMARY, legacyRaw);
+  const store = createStore({ storage, getToday: () => today, locks });
+  const initRes = store.init();
+
+  assertEqual(initRes.status, 'loaded');
+  assertEqual(initRes.notice, null);
+  assertEqual(store.getQuarantinedPayload(), null);
+
+  const state = store.getState();
+  for (const orphanOcc of [
+    orphanExp.occurrence,
+    orphanInc1.occurrence,
+    orphanInc2.occurrence,
+    orphanAllow.occurrence,
+  ]) {
+    const migrated = state.recurringOccurrences.find((o) => o.id === orphanOcc.id);
+    assert(migrated, `Occurrence ${orphanOcc.id} must remain present`);
+    assertEqual(migrated.status, 'deleted');
+    assertEqual(migrated.ledgerEntryId, null);
+    assertEqual(migrated.ruleId, orphanOcc.ruleId);
+    assertEqual(migrated.scheduledDate, orphanOcc.scheduledDate);
+  }
+
+  const keptOcc = state.recurringOccurrences.find((o) => o.id === keepExp.occurrence.id);
+  assertEqual(keptOcc.status, 'posted');
+  assertEqual(keptOcc.ledgerEntryId, keepExp.entry.id);
+  assert(state.ledger.some((e) => e.id === keepExp.entry.id));
+
+  const skippedOcc = state.recurringOccurrences.find((o) => o.id === skippedExp.occurrence.id);
+  assertEqual(skippedOcc.status, 'skipped');
+  assertEqual(skippedOcc.ledgerEntryId, null);
+
+  assertEqual(store.getBalances().cash, 60000);
+  assertEqual(store.getBalances().upi, 225000);
+  assertEqual(selectRecurringOccurrencesHistory(state, { ruleId: expRule.id }).length, 3);
+  validateStateInvariants(state, { today });
+
+  const backupKeys = listStorageKeys(backing, `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}5`);
+  assertEqual(backupKeys.length, 1);
+  assertEqual(backing.getItem(backupKeys[0]), legacyRaw);
+});
+
+test('phase4b3 compat (3): loads normal schema-v5 localStorage without orphans with zero mutations or redundant backups', async () => {
+  const today = '2026-12-15';
+  const locks = createCompatMockLocks();
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  seed.init();
+  seed.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+  });
+
+  const rule = seed.addRecurringRule({
+    id: 'rec_p4b3_c3_clean',
+    title: 'Weekly Pass',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 15000,
+    bucket: 'upi',
+    category: 'travel',
+  });
+  const delOcc = await seed.confirmRecurringOccurrence(rule.id, '2026-12-01');
+  seed.deleteEntry(delOcc.entry.id);
+  const postedOcc = await seed.confirmRecurringOccurrence(rule.id, '2026-12-08');
+  const skipOcc = await seed.skipRecurringOccurrence(rule.id, '2026-12-15');
+
+  const cleanRaw = seed.exportBackup();
+  const { backing, storage, setItemCalls } = createCompatStorage();
+  backing.setItem(STORAGE_KEYS.PRIMARY, cleanRaw);
+  setItemCalls.length = 0;
+
+  const store = createStore({ storage, getToday: () => today, locks });
+  const initRes = store.init();
+
+  assertEqual(initRes.status, 'loaded');
+  assertEqual(initRes.notice, null);
+  assertEqual(setItemCalls.length, 0, 'Clean v5 state must load with zero storage writes');
+  assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), cleanRaw);
+  assertEqual(listStorageKeys(backing, STORAGE_KEYS.MIGRATION_BACKUP_PREFIX).length, 0);
+
+  const occs = store.getState().recurringOccurrences;
+  assertEqual(occs.find((o) => o.id === delOcc.occurrence.id).status, 'deleted');
+  assertEqual(occs.find((o) => o.id === postedOcc.occurrence.id).status, 'posted');
+  assertEqual(occs.find((o) => o.id === skipOcc.occurrence.id).status, 'skipped');
+});
+
+test('phase4b3 compat (4): quarantines v5 localStorage with mismatched recurring metadata or ambiguous and partially corrupt records', async () => {
+  const today = '2026-12-10';
+  const locks = createCompatMockLocks();
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  seed.init();
+  seed.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+  });
+  const expRule = seed.addRecurringRule({
+    id: 'rec_p4b3_c4_main',
+    title: 'Broadband',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 60000,
+    bucket: 'upi',
+    category: 'utilities_recharge',
+  });
+  const confirmed = await seed.confirmRecurringOccurrence(expRule.id, '2026-12-01');
+  const baseStateJson = seed.exportBackup();
+
+  function assertQuarantinedUntouched(mutatedObj, label) {
+    const raw = JSON.stringify(mutatedObj);
+    const { backing, storage } = createCompatStorage();
+    backing.setItem(STORAGE_KEYS.PRIMARY, raw);
+    const store = createStore({ storage, getToday: () => today, locks });
+    const res = store.init();
+    assertEqual(res.status, 'quarantined', `${label}: must quarantine`);
+    assertEqual(res.notice?.type, 'invalid_quarantined', `${label}: invalid_quarantined notice expected`);
+    assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), raw, `${label}: PRIMARY must remain untouched`);
+    assertEqual(store.getQuarantinedPayload()?.rawPayload, raw, `${label}: exact raw payload must be quarantined`);
+    assertEqual(
+      listStorageKeys(backing, STORAGE_KEYS.MIGRATION_BACKUP_PREFIX).length,
+      0,
+      `${label}: corrupt state must not write migration backups`
+    );
+  }
+
+  // 4a. Linked entry exists with mismatched recurringRuleId
+  const wrongRuleObj = JSON.parse(baseStateJson);
+  wrongRuleObj.ledger.find((e) => e.id === confirmed.entry.id).recurringRuleId = 'rec_wrong_id';
+  assertQuarantinedUntouched(wrongRuleObj, 'Mismatched recurringRuleId');
+
+  // 4b. Linked entry exists with mismatched recurringScheduledDate
+  const wrongDateObj = JSON.parse(baseStateJson);
+  wrongDateObj.ledger.find((e) => e.id === confirmed.entry.id).recurringScheduledDate = '2026-12-02';
+  assertQuarantinedUntouched(wrongDateObj, 'Mismatched recurringScheduledDate');
+
+  // 4c. Linked entry mutated to non-recurring transfer
+  const wrongTypeObj = JSON.parse(baseStateJson);
+  const transferTarget = wrongTypeObj.ledger.find((e) => e.id === confirmed.entry.id);
+  transferTarget.type = 'transfer';
+  transferTarget.transferKind = 'internal';
+  transferTarget.fromBucket = 'upi';
+  transferTarget.toBucket = 'cash';
+  delete transferTarget.bucket;
+  delete transferTarget.category;
+  delete transferTarget.recurringRuleId;
+  delete transferTarget.recurringScheduledDate;
+  assertQuarantinedUntouched(wrongTypeObj, 'Non-recurring ledger entry type');
+
+  // 4d. Non-deterministic corrupt ledgerEntryId missing from ledger
+  const nonDeterministicMissing = JSON.parse(baseStateJson);
+  nonDeterministicMissing.ledger = nonDeterministicMissing.ledger.filter((e) => e.id !== confirmed.entry.id);
+  nonDeterministicMissing.recurringOccurrences[0].ledgerEntryId = 'corrupt_arbitrary_txn_id';
+  assertQuarantinedUntouched(nonDeterministicMissing, 'Non-deterministic missing ledgerEntryId');
+
+  // 4e. Missing deterministic ledgerEntryId while another entry claims the same (ruleId, scheduledDate)
+  const conflictingEntryObj = JSON.parse(baseStateJson);
+  conflictingEntryObj.ledger.find((e) => e.id === confirmed.entry.id).id = 'txn_renamed_conflict';
+  assertQuarantinedUntouched(conflictingEntryObj, 'Conflicting ledger entry claiming same (ruleId, scheduledDate)');
+
+  // 4f. Legitimate orphan paired with dangling splitRecord and invalid unrelated ledger period
+  const splitDanglingObj = JSON.parse(baseStateJson);
+  splitDanglingObj.ledger = splitDanglingObj.ledger.filter((e) => e.id !== confirmed.entry.id);
+  splitDanglingObj.splitRecords.push({
+    id: 'split_orphan_ref',
+    sourceEntryId: confirmed.entry.id,
+    friendName: 'Rohan',
+    owedPaise: 20000,
+    effectiveDate: '2026-12-01',
+    createdAt: '2026-12-01T10:00:00.000Z',
+  });
+  assertQuarantinedUntouched(splitDanglingObj, 'Orphan with dangling splitRecord');
+
+  const partialCorruptObj = JSON.parse(baseStateJson);
+  partialCorruptObj.ledger = partialCorruptObj.ledger.filter((e) => e.id !== confirmed.entry.id);
+  partialCorruptObj.ledger.push({
+    id: 'bad_period_entry',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'other',
+    amountPaise: 1000,
+    effectiveDate: '2026-12-05',
+    periodKey: '2099-01-01',
+    note: 'Corrupt period ref',
+    createdAt: '2026-12-05T10:00:00.000Z',
+    updatedAt: '2026-12-05T10:00:00.000Z',
+  });
+  assertQuarantinedUntouched(partialCorruptObj, 'Legitimate orphan combined with corrupt period entry');
+});
+
+test('phase4b3 compat (5): rejects truncated or damaged backups missing referenced posted ledger entries', async () => {
+  const today = '2026-12-10';
+  const locks = createCompatMockLocks();
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  seed.init();
+  seed.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 30000,
+    openingUpiPaise: 140000,
+  });
+  const rule = seed.addRecurringRule({
+    id: 'rec_p4b3_c5_trunc',
+    title: 'Hostel WiFi',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 40000,
+    bucket: 'upi',
+    category: 'subscriptions',
+  });
+  const posted = await seed.confirmRecurringOccurrence(rule.id, '2026-12-01');
+
+  const truncatedObj = seed.getState();
+  truncatedObj.ledger = truncatedObj.ledger.filter((e) => e.id !== posted.entry.id);
+  const truncatedJson = JSON.stringify(truncatedObj);
+
+  assertThrows(
+    () => parseAndValidateBackup(truncatedJson, { today }),
+    'parseAndValidateBackup must reject truncated backup even when ledgerEntryId matches deterministic rec_txn format'
+  );
+  assertThrows(
+    () => previewBackupJSON(truncatedJson, { today }),
+    'previewBackupJSON must reject truncated backup missing posted ledger entry'
+  );
+
+  const { backing: destBack, storage: destStor } = createCompatStorage();
+  const destStore = createStore({ storage: destStor, getToday: () => today, locks });
+  destStore.init();
+  destStore.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 10000,
+    openingUpiPaise: 20000,
+  });
+  const beforePrimary = destBack.getItem(STORAGE_KEYS.PRIMARY);
+  const beforeBalances = JSON.stringify(destStore.getBalances());
+
+  await assertRejects(() => destStore.restoreCompleteBackup(truncatedJson));
+  assertEqual(destBack.getItem(STORAGE_KEYS.PRIMARY), beforePrimary);
+  assertEqual(JSON.stringify(destStore.getBalances()), beforeBalances);
+});
+
+test('phase4b3 compat (6): accepts and restores valid backups containing deleted recurring occurrences', async () => {
+  const today = '2026-12-10';
+  const locks = createCompatMockLocks();
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  seed.init();
+  seed.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+  });
+
+  const activeRule = seed.addRecurringRule({
+    id: 'rec_p4b3_c6_active',
+    title: 'Active Rule Deleted Entry',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 20000,
+    bucket: 'upi',
+    category: 'travel',
+  });
+  const deletedRule = seed.addRecurringRule({
+    id: 'rec_p4b3_c6_removed',
+    title: 'Removed Rule Deleted Entry',
+    kind: 'income',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 50000,
+    bucket: 'cash',
+    source: 'gift',
+  });
+
+  const actDel = await seed.confirmRecurringOccurrence(activeRule.id, '2026-12-01');
+  seed.deleteEntry(actDel.entry.id);
+  const actKeep = await seed.confirmRecurringOccurrence(activeRule.id, '2026-12-08');
+  const remDel = await seed.confirmRecurringOccurrence(deletedRule.id, '2026-12-01');
+  seed.deleteEntry(remDel.entry.id);
+  seed.deleteRecurringRule(deletedRule.id);
+
+  const validDeletedBackupJson = seed.exportBackup();
+  const validated = parseAndValidateBackup(validDeletedBackupJson, { today });
+  assertEqual(validated.recurringOccurrences.length, 3);
+  const preview = previewBackupJSON(validDeletedBackupJson, { today });
+  assertEqual(preview.recurringOccurrenceCount, 3);
+
+  const restoreStore = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  restoreStore.init();
+  await restoreStore.restoreCompleteBackup(validDeletedBackupJson);
+
+  const restoredState = restoreStore.getState();
+  const restoredActDel = restoredState.recurringOccurrences.find((o) => o.id === actDel.occurrence.id);
+  const restoredActKeep = restoredState.recurringOccurrences.find((o) => o.id === actKeep.occurrence.id);
+  const restoredRemDel = restoredState.recurringOccurrences.find((o) => o.id === remDel.occurrence.id);
+  assertEqual(restoredActDel.status, 'deleted');
+  assertEqual(restoredActDel.ledgerEntryId, null);
+  assertEqual(restoredActKeep.status, 'posted');
+  assertEqual(restoredRemDel.status, 'deleted');
+  assertEqual(restoredRemDel.ledgerEntryId, null);
+  assertThrows(() => restoreStore.updateRecurringRule(activeRule.id, { nextDueDate: '2026-12-01' }));
+  assertThrows(() =>
+    restoreStore.addRecurringRule({
+      id: deletedRule.id,
+      title: 'Reuse Deleted Id',
+      kind: 'income',
+      frequency: 'monthly',
+      startDate: '2026-12-10',
+      amountPaise: 10000,
+      bucket: 'upi',
+      source: 'gift',
+    })
+  );
+});
+
+test('phase4b3 compat (7): preserves original v5 data, blocks mutations, and allows recovery on storage write failures during startup and external sync', async () => {
+  const today = '2026-12-10';
+  const locks = createCompatMockLocks();
+
+  // Build valid pre-4B-3 v5 payload with one orphaned occurrence and one pending due rule for sync tests
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  seed.init();
+  seed.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 200000,
+  });
+  const orphanRule = seed.addRecurringRule({
+    id: 'rec_p4b3_c7_orphan',
+    title: 'News App',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-01',
+    amountPaise: 15000,
+    bucket: 'upi',
+    category: 'subscriptions',
+  });
+  const dueRule = seed.addRecurringRule({
+    id: 'rec_p4b3_c7_due',
+    title: 'Gym Fee',
+    kind: 'expense',
+    frequency: 'monthly',
+    startDate: '2026-12-10',
+    amountPaise: 50000,
+    bucket: 'upi',
+    category: 'health',
+  });
+  const orphanPosted = await seed.confirmRecurringOccurrence(orphanRule.id, '2026-12-01');
+  const legacyObj = seed.getState();
+  legacyObj.ledger = legacyObj.ledger.filter((e) => e.id !== orphanPosted.entry.id);
+  const origLegacyRaw = JSON.stringify(legacyObj);
+
+  // 7a. Startup backup-write failure preserves PRIMARY, skips quarantine, locks mutations, and recovers on reloadFromStorage
+  const flagsA = { failBackup: true, failPrimary: false, failQuarantine: true };
+  const { backing: backA, storage: storA } = createCompatStorage(flagsA);
+  backA.setItem(STORAGE_KEYS.PRIMARY, origLegacyRaw);
+  const storeA = createStore({ storage: storA, getToday: () => today, locks });
+  const initA = storeA.init();
+
+  assertEqual(initA.status, 'loaded_persistence_warning');
+  assertEqual(initA.notice?.type, 'migration_persistence_failed');
+  assertEqual(storeA.getQuarantinedPayload(), null);
+  assertEqual(backA.getItem(STORAGE_KEYS.QUARANTINE), null);
+  assertEqual(backA.getItem(STORAGE_KEYS.PRIMARY), origLegacyRaw);
+  assertEqual(storeA.getState().recurringOccurrences[0].status, 'deleted');
+  assertEqual(storeA.getState().recurringOccurrences[0].ledgerEntryId, null);
+
+  flagsA.failBackup = false;
+  assertThrows(() =>
+    storeA.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 5000,
+      effectiveDate: today,
+    })
+  );
+  await assertRejects(() => storeA.confirmRecurringOccurrence(dueRule.id, '2026-12-10'));
+  assertEqual(storeA.syncPeriodsToDate(today).changed, false);
+  assertEqual(backA.getItem(STORAGE_KEYS.PRIMARY), origLegacyRaw);
+
+  const rescuedJson = storeA.exportBackup();
+  assertEqual(parseAndValidateBackup(rescuedJson, { today }).recurringOccurrences[0].status, 'deleted');
+
+  const reloadA = storeA.reloadFromStorage();
+  assertEqual(reloadA.status, 'loaded');
+  assertEqual(storeA.getStartupNotice(), null);
+  assertEqual(listStorageKeys(backA, `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}5`).length, 1);
+  assertEqual(JSON.parse(backA.getItem(STORAGE_KEYS.PRIMARY)).recurringOccurrences[0].status, 'deleted');
+  const unlockedConfirmA = await storeA.confirmRecurringOccurrence(dueRule.id, '2026-12-10');
+  assertEqual(unlockedConfirmA.occurrence.status, 'posted');
+
+  // 7b. Startup primary-write failure after backup succeeds still preserves PRIMARY and unlocks via restoreCompleteBackup
+  const flagsB = { failBackup: false, failPrimary: false, failQuarantine: false };
+  const { backing: backB, storage: storB } = createCompatStorage(flagsB);
+  backB.setItem(STORAGE_KEYS.PRIMARY, origLegacyRaw);
+  flagsB.failPrimary = true;
+  const storeB = createStore({ storage: storB, getToday: () => today, locks });
+  const initB = storeB.init();
+
+  assertEqual(initB.status, 'loaded_persistence_warning');
+  assertEqual(initB.notice?.type, 'migration_persistence_failed');
+  assertEqual(storeB.getQuarantinedPayload(), null);
+  assertEqual(backB.getItem(STORAGE_KEYS.PRIMARY), origLegacyRaw);
+  assertEqual(listStorageKeys(backB, `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}5`).length, 1);
+
+  flagsB.failPrimary = false;
+  assertThrows(() =>
+    storeB.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 5000,
+      effectiveDate: today,
+    })
+  );
+  assertEqual(backB.getItem(STORAGE_KEYS.PRIMARY), origLegacyRaw);
+
+  await storeB.restoreCompleteBackup(rescuedJson);
+  assertEqual(storeB.getStartupNotice(), null);
+  assertEqual(JSON.parse(backB.getItem(STORAGE_KEYS.PRIMARY)).recurringOccurrences[0].status, 'deleted');
+  const postRestoreTx = storeB.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 5000,
+    effectiveDate: today,
+  });
+  assertEqual(postRestoreTx.entry.amountPaise, 5000);
+
+  // 7c. External storage sync: healthy sync normalizes external v5 write; backup/primary failures preserve external PRIMARY and block mutations
+  const { backing: backC, storage: storC } = createCompatStorage();
+  const storeC = createStore({ storage: storC, getToday: () => today, locks });
+  storeC.init();
+  storeC.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 10000 });
+  backC.setItem(STORAGE_KEYS.PRIMARY, origLegacyRaw);
+  const extTx = storeC.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 10000,
+    effectiveDate: today,
+    note: 'Synced external v5 compat',
+  });
+  assertEqual(extTx.entry.amountPaise, 10000);
+  const backupKeysC = listStorageKeys(backC, `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}5`);
+  assertEqual(backupKeysC.length, 1);
+  assertEqual(backC.getItem(backupKeysC[0]), origLegacyRaw);
+  assertEqual(
+    storeC.getState().recurringOccurrences.find((o) => o.id === orphanPosted.occurrence.id).status,
+    'deleted'
+  );
+
+  const flagsD = { failBackup: false, failPrimary: false, failQuarantine: false };
+  const { backing: backD, storage: storD } = createCompatStorage(flagsD);
+  const storeD = createStore({ storage: storD, getToday: () => today, locks });
+  storeD.init();
+  storeD.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 10000 });
+  flagsD.failBackup = true;
+  backD.setItem(STORAGE_KEYS.PRIMARY, origLegacyRaw);
+  assertThrows(() =>
+    storeD.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 5000,
+      effectiveDate: today,
+    })
+  );
+  assertEqual(backD.getItem(STORAGE_KEYS.PRIMARY), origLegacyRaw);
+  assertEqual(storeD.getStartupNotice()?.type, 'migration_persistence_failed');
+  flagsD.failBackup = false;
+  await assertRejects(() => storeD.confirmRecurringOccurrence(dueRule.id, '2026-12-10'));
+  assertEqual(storeD.reloadFromStorage().status, 'loaded');
+  assertEqual(storeD.getStartupNotice(), null);
+
+  const flagsE = { failBackup: false, failPrimary: false, failQuarantine: false };
+  const { backing: backE, storage: storE } = createCompatStorage(flagsE);
+  const storeE = createStore({ storage: storE, getToday: () => today, locks });
+  storeE.init();
+  storeE.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 10000 });
+  flagsE.failPrimary = true;
+  backE.setItem(STORAGE_KEYS.PRIMARY, origLegacyRaw);
+  await assertRejects(() => storeE.confirmRecurringOccurrence(dueRule.id, '2026-12-10'));
+  assertEqual(backE.getItem(STORAGE_KEYS.PRIMARY), origLegacyRaw);
+  assertEqual(storeE.getStartupNotice()?.type, 'migration_persistence_failed');
+  flagsE.failPrimary = false;
+  assertThrows(() =>
+    storeE.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 5000,
+      effectiveDate: today,
+    })
+  );
+  assertEqual(storeE.reloadFromStorage().status, 'loaded');
+  assertEqual(storeE.getStartupNotice(), null);
+
+  // External synchronization must reject invalid/corrupt v5 writes without admitting them into store state
+  const invalidExtObj = JSON.parse(origLegacyRaw);
+  invalidExtObj.recurringOccurrences[0].ledgerEntryId = 'corrupt_external_missing_id';
+  const invalidExtRaw = JSON.stringify(invalidExtObj);
+  const stableStateBeforeInvalidExt = JSON.stringify(storeE.getState());
+  backE.setItem(STORAGE_KEYS.PRIMARY, invalidExtRaw);
+  assertThrows(() =>
+    storeE.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 5000,
+      effectiveDate: today,
+    })
+  );
+  await assertRejects(() => storeE.confirmRecurringOccurrence(dueRule.id, '2026-12-10'));
+  assertEqual(JSON.stringify(storeE.getState()), stableStateBeforeInvalidExt);
+  assertEqual(backE.getItem(STORAGE_KEYS.PRIMARY), invalidExtRaw);
+});
+
+test('phase4b3 compat (8): restarts cleanly on subsequent init() calls after successful v5 compatibility migration', async () => {
+  let today = '2026-12-15';
+  const locks = createCompatMockLocks();
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today, locks });
+  seed.init();
+  seed.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 200000,
+  });
+  const rule = seed.addRecurringRule({
+    id: 'rec_p4b3_c8_restart',
+    title: 'Weekly Laundry',
+    kind: 'expense',
+    frequency: 'weekly',
+    startDate: '2026-12-01',
+    amountPaise: 10000,
+    bucket: 'cash',
+    category: 'other',
+  });
+  const orphanFirst = await seed.confirmRecurringOccurrence(rule.id, '2026-12-01');
+  const keepSecond = await seed.confirmRecurringOccurrence(rule.id, '2026-12-08');
+  const legacyObj = seed.getState();
+  legacyObj.ledger = legacyObj.ledger.filter((e) => e.id !== orphanFirst.entry.id);
+  const legacyRaw = JSON.stringify(legacyObj);
+
+  const { backing, storage, setItemCalls } = createCompatStorage();
+  backing.setItem(STORAGE_KEYS.PRIMARY, legacyRaw);
+  setItemCalls.length = 0;
+
+  // Boot 1: migrates orphaned posted occurrence cleanly
+  const store1 = createStore({ storage, getToday: () => today, locks });
+  const init1 = store1.init();
+  assertEqual(init1.status, 'loaded');
+  assertEqual(init1.notice, null);
+  assertEqual(listStorageKeys(backing, `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}5`).length, 1);
+
+  const migratedPrimaryAfterBoot1 = backing.getItem(STORAGE_KEYS.PRIMARY);
+  setItemCalls.length = 0;
+
+  // Boot 2 (same-day fresh store restart): idempotent load with zero extra writes or backup keys
+  const store2 = createStore({ storage, getToday: () => today, locks });
+  const init2 = store2.init();
+  assertEqual(init2.status, 'loaded');
+  assertEqual(init2.notice, null);
+  assertEqual(setItemCalls.length, 0, 'Same-day restart after migration must not write storage again');
+  assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), migratedPrimaryAfterBoot1);
+  assertEqual(listStorageKeys(backing, `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}5`).length, 1);
+
+  const occsAfterRestart = store2.getState().recurringOccurrences;
+  assertEqual(occsAfterRestart.find((o) => o.id === orphanFirst.occurrence.id).status, 'deleted');
+  assertEqual(occsAfterRestart.find((o) => o.id === orphanFirst.occurrence.id).ledgerEntryId, null);
+  assertEqual(occsAfterRestart.find((o) => o.id === keepSecond.occurrence.id).status, 'posted');
+  validateStateInvariants(store2.getState(), { today });
+
+  // Normal recurring confirmation and ledger mutations work after restart
+  const pending = selectPendingRecurringOccurrences(store2.getState(), today);
+  assertEqual(pending.length, 1);
+  assertEqual(pending[0].scheduledDate, '2026-12-15');
+  const confirmedThird = await store2.confirmRecurringOccurrence(rule.id, '2026-12-15');
+  assertEqual(confirmedThird.occurrence.status, 'posted');
+
+  const logRes = store2.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 5000,
+    effectiveDate: today,
+    note: 'Post-migration restart expense',
+  });
+  assertEqual(logRes.entry.amountPaise, 5000);
+
+  // Boot 3 (next-day fresh store restart): seals new daily cap normally with zero duplicate migration backups
+  today = '2026-12-16';
+  const store3 = createStore({ storage, getToday: () => today, locks });
+  const init3 = store3.init();
+  assertEqual(init3.status, 'loaded');
+  assertEqual(init3.notice, null);
+  assertEqual(listStorageKeys(backing, `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}5`).length, 1);
+  assert(parseAndValidateBackup(store3.exportBackup(), { today }));
 });
 
 export async function runFoundationTests() {

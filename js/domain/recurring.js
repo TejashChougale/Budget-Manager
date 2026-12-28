@@ -377,7 +377,7 @@ export function validateRecurringOccurrenceShape(occurrence) {
   if (occurrence.status === 'posted') {
     assertNonEmptyString(occurrence.ledgerEntryId, 'occurrence.ledgerEntryId', MAX_ENTRY_ID_LENGTH);
   } else if (occurrence.ledgerEntryId !== null) {
-    throw new TypeError('Skipped recurring occurrence must have ledgerEntryId === null');
+    throw new TypeError(`${occurrence.status} recurring occurrence must have ledgerEntryId === null`);
   }
   assertIsoTimestamp(occurrence.processedAt, 'occurrence.processedAt');
 }
@@ -428,7 +428,7 @@ export function validateRecurringOccurrencesCollection(occurrences) {
  *   id?: string,
  *   ruleId: string,
  *   scheduledDate: string,
- *   status: 'posted' | 'skipped',
+ *   status: 'posted' | 'skipped' | 'deleted',
  *   ledgerEntryId?: string | null,
  *   processedAt?: string
  * }} input

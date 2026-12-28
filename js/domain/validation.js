@@ -13,6 +13,7 @@ import {
   MAX_SHORTCUT_NAME_LENGTH,
   MAX_TITLE_LENGTH,
   PERIOD_STATUSES,
+  RECURRING_KINDS,
   ROLLOVER_MODES,
   SCHEMA_VERSION,
   SPEND_BUCKETS,
@@ -92,6 +93,26 @@ export function validateLedgerEntryShape(entry, { today } = {}) {
 
   if (entry.type !== 'transfer' && entry.goalId !== undefined && entry.goalId !== null) {
     throw new TypeError(`Ledger entry of type "${entry.type}" cannot reference a goalId`);
+  }
+
+  const hasRecurringRuleField = entry.recurringRuleId !== undefined;
+  const hasRecurringDateField = entry.recurringScheduledDate !== undefined;
+  if (hasRecurringRuleField || hasRecurringDateField) {
+    if (!RECURRING_KINDS.includes(entry.type)) {
+      throw new TypeError(`Ledger entry of type "${entry.type}" cannot carry recurring metadata`);
+    }
+    if (
+      entry.recurringRuleId === null ||
+      entry.recurringScheduledDate === null ||
+      !hasRecurringRuleField ||
+      !hasRecurringDateField
+    ) {
+      throw new TypeError('Recurring ledger entry must specify both recurringRuleId and recurringScheduledDate');
+    }
+    assertNonEmptyString(entry.recurringRuleId, 'entry.recurringRuleId', 100);
+    if (!isValidCivilDate(entry.recurringScheduledDate)) {
+      throw new TypeError(`Invalid entry.recurringScheduledDate: "${entry.recurringScheduledDate}"`);
+    }
   }
 
   switch (entry.type) {
@@ -501,6 +522,32 @@ export function validateStateInvariants(state, { today } = {}) {
     const derivedSplit = deriveSplitRecordState(split, state.ledger);
     if (derivedSplit.repaidPaise > split.owedPaise) {
       throw new RangeError(`Split "${split.id}" repayments cannot exceed owedPaise`);
+    }
+  }
+
+  // Referential integrity for active posted recurring occurrences
+  for (const occ of state.recurringOccurrences) {
+    if (occ.status !== 'posted') continue;
+    const linkedEntry = entriesById.get(occ.ledgerEntryId);
+    if (!linkedEntry) {
+      throw new Error(
+        `Posted recurring occurrence "${occ.id}" references missing ledger entry "${occ.ledgerEntryId}"`
+      );
+    }
+    if (!RECURRING_KINDS.includes(linkedEntry.type)) {
+      throw new TypeError(
+        `Posted recurring occurrence "${occ.id}" references non-recurring entry type "${linkedEntry.type}"`
+      );
+    }
+    if (linkedEntry.recurringRuleId !== occ.ruleId) {
+      throw new Error(
+        `Posted recurring occurrence "${occ.id}" ruleId "${occ.ruleId}" does not match ledger entry recurringRuleId "${linkedEntry.recurringRuleId}"`
+      );
+    }
+    if (linkedEntry.recurringScheduledDate !== occ.scheduledDate) {
+      throw new Error(
+        `Posted recurring occurrence "${occ.id}" scheduledDate "${occ.scheduledDate}" does not match ledger entry recurringScheduledDate "${linkedEntry.recurringScheduledDate}"`
+      );
     }
   }
 

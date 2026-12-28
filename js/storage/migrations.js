@@ -3,6 +3,11 @@ import {
   DEFAULT_QUICK_SPEND_SHORTCUTS,
   SCHEMA_VERSION,
 } from '../domain/constants.js';
+import {
+  buildDeterministicRecurringLedgerEntryId,
+  buildDeterministicRecurringOccurrenceId,
+  validateRecurringOccurrencesCollection,
+} from '../domain/recurring.js';
 
 function cloneDefaultShortcuts() {
   return DEFAULT_QUICK_SPEND_SHORTCUTS.map((item) => ({ ...item }));
@@ -184,4 +189,117 @@ export function migrateState(rawState) {
   }
 
   return { state: current, migratedFromVersion: version };
+}
+
+function isPlainObject(val) {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+/**
+ * Normalizes pre-Phase-4B-3 schema-v5 live storage states where a user deleted a confirmed
+ * recurring ledger transaction from History without tombstoning its `posted` occurrence.
+ *
+ * Strictly opt-in for `store.js` live-storage loading/sync (`init` / external sync) only:
+ * deliberately excluded from `migrateState()` so backup validation remains strict and rejects
+ * truncated/damaged backups missing referenced ledger entries.
+ *
+ * @param {unknown} rawState
+ * @returns {{ state: object, normalizedCount: number }}
+ */
+export function normalizeLegacyOrphanedPostedOccurrences(rawState) {
+  if (!isPlainObject(rawState) || rawState.schemaVersion !== SCHEMA_VERSION) {
+    return { state: rawState, normalizedCount: 0 };
+  }
+  if (!Array.isArray(rawState.recurringOccurrences) || !Array.isArray(rawState.ledger)) {
+    return { state: rawState, normalizedCount: 0 };
+  }
+  if (rawState.splitRecords !== undefined && !Array.isArray(rawState.splitRecords)) {
+    return { state: rawState, normalizedCount: 0 };
+  }
+  if (!rawState.recurringOccurrences.some((occ) => occ?.status === 'posted')) {
+    return { state: rawState, normalizedCount: 0 };
+  }
+
+  try {
+    validateRecurringOccurrencesCollection(rawState.recurringOccurrences);
+  } catch {
+    return { state: rawState, normalizedCount: 0 };
+  }
+
+  const entriesById = new Map();
+  const conflictingRuleDateKeys = new Set();
+  const referencedEntryIds = new Set();
+
+  for (const entry of rawState.ledger) {
+    if (!isPlainObject(entry) || typeof entry.id !== 'string' || entry.id.trim().length === 0) {
+      return { state: rawState, normalizedCount: 0 };
+    }
+    if (entriesById.has(entry.id)) {
+      return { state: rawState, normalizedCount: 0 };
+    }
+    entriesById.set(entry.id, entry);
+
+    if (
+      typeof entry.recurringRuleId === 'string' &&
+      entry.recurringRuleId.trim().length > 0 &&
+      typeof entry.recurringScheduledDate === 'string' &&
+      entry.recurringScheduledDate.trim().length > 0
+    ) {
+      conflictingRuleDateKeys.add(`${entry.recurringRuleId}\0${entry.recurringScheduledDate}`);
+    }
+
+    if (
+      entry.type === 'refund' &&
+      typeof entry.relatedEntryId === 'string' &&
+      entry.relatedEntryId.length > 0
+    ) {
+      referencedEntryIds.add(entry.relatedEntryId);
+    }
+  }
+
+  if (Array.isArray(rawState.splitRecords)) {
+    for (const split of rawState.splitRecords) {
+      if (!isPlainObject(split)) {
+        return { state: rawState, normalizedCount: 0 };
+      }
+      if (typeof split.sourceEntryId === 'string' && split.sourceEntryId.length > 0) {
+        referencedEntryIds.add(split.sourceEntryId);
+      }
+    }
+  }
+
+  let nextState = null;
+  let normalizedCount = 0;
+
+  for (let i = 0; i < rawState.recurringOccurrences.length; i += 1) {
+    const occ = rawState.recurringOccurrences[i];
+    if (occ.status !== 'posted') {
+      continue;
+    }
+    if (entriesById.has(occ.ledgerEntryId)) {
+      continue;
+    }
+
+    const expectedOccId = buildDeterministicRecurringOccurrenceId(occ.ruleId, occ.scheduledDate);
+    const expectedEntryId = buildDeterministicRecurringLedgerEntryId(occ.ruleId, occ.scheduledDate);
+    if (occ.id !== expectedOccId || occ.ledgerEntryId !== expectedEntryId) {
+      continue;
+    }
+
+    if (conflictingRuleDateKeys.has(`${occ.ruleId}\0${occ.scheduledDate}`)) {
+      continue;
+    }
+    if (referencedEntryIds.has(occ.ledgerEntryId)) {
+      continue;
+    }
+
+    if (!nextState) {
+      nextState = structuredClone(rawState);
+    }
+    nextState.recurringOccurrences[i].status = 'deleted';
+    nextState.recurringOccurrences[i].ledgerEntryId = null;
+    normalizedCount += 1;
+  }
+
+  return { state: nextState ?? rawState, normalizedCount };
 }
