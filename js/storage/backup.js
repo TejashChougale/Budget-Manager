@@ -382,6 +382,20 @@ export function parseAndValidateCSVImport(rawCsv, currentState, { today } = {}) 
   };
 }
 
+function parseValidatedBackupJson(rawJson, { today } = {}) {
+  if (typeof rawJson !== 'string' || rawJson.trim().length === 0) {
+    throw new SyntaxError('Backup file is empty');
+  }
+  const parsed = JSON.parse(rawJson);
+  const sourceSchemaVersion =
+    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed.schemaVersion
+      : undefined;
+  const { state: migrated } = migrateState(parsed);
+  validateStateInvariants(migrated, { today });
+  return { validatedState: migrated, sourceSchemaVersion };
+}
+
 /**
  * Parses, migrates (if older schemaVersion), and validates a complete JSON backup.
  * Never merges with existing state; rejects any invalid or corrupted backup cleanly.
@@ -390,13 +404,7 @@ export function parseAndValidateCSVImport(rawCsv, currentState, { today } = {}) 
  * @returns {object} Validated AppState clone ready for atomic replacement
  */
 export function parseAndValidateBackup(rawJson, { today } = {}) {
-  if (typeof rawJson !== 'string' || rawJson.trim().length === 0) {
-    throw new SyntaxError('Backup file is empty');
-  }
-  const parsed = JSON.parse(rawJson);
-  const { state: migrated } = migrateState(parsed);
-  validateStateInvariants(migrated, { today });
-  return migrated;
+  return parseValidatedBackupJson(rawJson, { today }).validatedState;
 }
 
 /**
@@ -405,9 +413,7 @@ export function parseAndValidateBackup(rawJson, { today } = {}) {
  * @param {{ today?: string }} [options]
  */
 export function previewBackupJSON(rawJson, { today } = {}) {
-  const originalParsed = JSON.parse(rawJson);
-  const sourceSchemaVersion = originalParsed?.schemaVersion;
-  const validatedState = parseAndValidateBackup(rawJson, { today });
+  const { validatedState, sourceSchemaVersion } = parseValidatedBackupJson(rawJson, { today });
   const balances = computeBucketBalances(validatedState.ledger);
 
   return {

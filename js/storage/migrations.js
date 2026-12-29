@@ -3,11 +3,16 @@ import {
   DEFAULT_QUICK_SPEND_SHORTCUTS,
   SCHEMA_VERSION,
 } from '../domain/constants.js';
+import { isValidCivilDate } from '../domain/dates.js';
 import {
   buildDeterministicRecurringLedgerEntryId,
   buildDeterministicRecurringOccurrenceId,
   validateRecurringOccurrencesCollection,
 } from '../domain/recurring.js';
+
+function isPlainObject(val) {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
 
 function cloneDefaultShortcuts() {
   return DEFAULT_QUICK_SPEND_SHORTCUTS.map((item) => ({ ...item }));
@@ -66,8 +71,10 @@ export const MIGRATIONS = Object.freeze({
   1: (state) => {
     const next = structuredClone(state);
     next.appVersion = APP_VERSION;
-    if (!Array.isArray(next.splitRecords)) {
+    if (next.splitRecords === undefined) {
       next.splitRecords = [];
+    } else if (!Array.isArray(next.splitRecords)) {
+      throw new TypeError('splitRecords must be an array');
     }
     if (next.lastCompletedRolloverPeriodKey === undefined) {
       next.lastCompletedRolloverPeriodKey = null;
@@ -75,22 +82,40 @@ export const MIGRATIONS = Object.freeze({
     if (next.dismissedRolloverSummaryKey === undefined) {
       next.dismissedRolloverSummaryKey = null;
     }
-    if (next.periods && typeof next.periods === 'object') {
-      for (const period of Object.values(next.periods)) {
-        if (period && period.summary === undefined) {
-          period.summary = null;
-        }
+    if (!isPlainObject(next.periods)) {
+      throw new TypeError('periods must be an object');
+    }
+    for (const [periodKey, period] of Object.entries(next.periods)) {
+      if (!isPlainObject(period)) {
+        throw new TypeError(`Period "${periodKey}" must be an object`);
+      }
+      if (period.summary === undefined) {
+        period.summary = null;
       }
     }
-    if (next.fixedExpenseInstances && typeof next.fixedExpenseInstances === 'object') {
-      for (const list of Object.values(next.fixedExpenseInstances)) {
-        if (!Array.isArray(list)) continue;
-        for (const inst of list) {
-          if (inst.isSkipped === undefined) inst.isSkipped = false;
-          if (inst.isCarriedOver === undefined) inst.isCarriedOver = false;
-          if (inst.originPeriodKey === undefined) inst.originPeriodKey = null;
-          if (inst.manualSettlement === undefined) inst.manualSettlement = null;
+    if (!isPlainObject(next.fixedExpenseInstances)) {
+      throw new TypeError('fixedExpenseInstances must be an object');
+    }
+    for (const [periodKey, list] of Object.entries(next.fixedExpenseInstances)) {
+      if (!Array.isArray(list)) {
+        throw new TypeError(`fixedExpenseInstances["${periodKey}"] must be an array`);
+      }
+      for (const inst of list) {
+        if (!isPlainObject(inst)) {
+          throw new TypeError('FixedExpenseInstance must be an object');
         }
+        if (inst.isSkipped === undefined) inst.isSkipped = false;
+        if (inst.isCarriedOver === undefined) inst.isCarriedOver = false;
+        if (inst.originPeriodKey === undefined) inst.originPeriodKey = null;
+        if (inst.manualSettlement === undefined) inst.manualSettlement = null;
+      }
+    }
+    if (!Array.isArray(next.ledger)) {
+      throw new TypeError('ledger must be an array');
+    }
+    for (const entry of next.ledger) {
+      if (!isPlainObject(entry)) {
+        throw new TypeError('Ledger entry must be an object');
       }
     }
     return next;
@@ -99,53 +124,88 @@ export const MIGRATIONS = Object.freeze({
     const next = structuredClone(state);
     next.appVersion = APP_VERSION;
 
+    if (!Array.isArray(next.ledger)) {
+      throw new TypeError('ledger must be an array');
+    }
+    for (const entry of next.ledger) {
+      if (!isPlainObject(entry)) {
+        throw new TypeError('Ledger entry must be an object');
+      }
+    }
+    if (!isPlainObject(next.periods)) {
+      throw new TypeError('periods must be an object');
+    }
+    for (const [periodKey, period] of Object.entries(next.periods)) {
+      if (!isPlainObject(period)) {
+        throw new TypeError(`Period "${periodKey}" must be an object`);
+      }
+    }
+
     if (next.onboardingDate === undefined) {
       if (!next.onboardingCompleted) {
         next.onboardingDate = null;
       } else {
-        const ledger = Array.isArray(next.ledger) ? next.ledger : [];
-        const openingDates = ledger
+        for (const entry of next.ledger) {
+          if (!isValidCivilDate(entry.effectiveDate)) {
+            throw new TypeError(`Invalid entry.effectiveDate: "${entry.effectiveDate}"`);
+          }
+        }
+        const openingDates = next.ledger
           .filter((e) => e.type === 'adjustment' && e.reason === 'opening_balance')
           .map((e) => e.effectiveDate)
           .sort();
         if (openingDates.length > 0) {
           next.onboardingDate = openingDates[0];
-        } else if (ledger.length > 0) {
-          next.onboardingDate = [...ledger].map((e) => e.effectiveDate).sort()[0];
+        } else if (next.ledger.length > 0) {
+          next.onboardingDate = next.ledger.map((e) => e.effectiveDate).sort()[0];
         } else {
-          const periodStarts = Object.values(next.periods || {})
-            .map((p) => p?.startDate)
-            .filter(Boolean)
-            .sort();
+          const periodStarts = [];
+          for (const [periodKey, p] of Object.entries(next.periods)) {
+            if (!isValidCivilDate(p.startDate)) {
+              throw new TypeError(`Invalid period "${periodKey}" startDate: "${p.startDate}"`);
+            }
+            periodStarts.push(p.startDate);
+          }
+          periodStarts.sort();
           next.onboardingDate = periodStarts[0] ?? null;
         }
       }
     }
 
-    if (!Array.isArray(next.quickSpendShortcuts)) {
+    if (next.quickSpendShortcuts === undefined) {
       next.quickSpendShortcuts = cloneDefaultShortcuts();
+    } else if (!Array.isArray(next.quickSpendShortcuts)) {
+      throw new TypeError('quickSpendShortcuts must be an array');
     }
-    if (!next.dailyCapSnapshots || typeof next.dailyCapSnapshots !== 'object' || Array.isArray(next.dailyCapSnapshots)) {
+    if (next.dailyCapSnapshots === undefined) {
       next.dailyCapSnapshots = {};
+    } else if (!isPlainObject(next.dailyCapSnapshots)) {
+      throw new TypeError('dailyCapSnapshots must be an object');
     }
-    if (!Array.isArray(next.savingsGoals)) {
+    if (next.savingsGoals === undefined) {
       next.savingsGoals = [];
+    } else if (!Array.isArray(next.savingsGoals)) {
+      throw new TypeError('savingsGoals must be an array');
     }
     return next;
   },
   3: (state) => {
     const next = structuredClone(state);
     next.appVersion = APP_VERSION;
-    if (!Array.isArray(next.recurringRules)) {
+    if (next.recurringRules === undefined) {
       next.recurringRules = [];
+    } else if (!Array.isArray(next.recurringRules)) {
+      throw new TypeError('recurringRules must be an array');
     }
     return next;
   },
   4: (state) => {
     const next = structuredClone(state);
     next.appVersion = APP_VERSION;
-    if (!Array.isArray(next.recurringOccurrences)) {
+    if (next.recurringOccurrences === undefined) {
       next.recurringOccurrences = [];
+    } else if (!Array.isArray(next.recurringOccurrences)) {
+      throw new TypeError('recurringOccurrences must be an array');
     }
     return next;
   },
@@ -189,10 +249,6 @@ export function migrateState(rawState) {
   }
 
   return { state: current, migratedFromVersion: version };
-}
-
-function isPlainObject(val) {
-  return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
 /**

@@ -69,7 +69,7 @@ import {
   migrateState,
   normalizeLegacyOrphanedPostedOccurrences,
 } from '../storage/migrations.js';
-import { createStorageAdapter } from '../storage/storageAdapter.js';
+import { createStorageAdapter, probeLocalStorage } from '../storage/storageAdapter.js';
 
 let idCounter = 0;
 const MAX_RECURRING_ID_RETRIES = 8;
@@ -92,13 +92,29 @@ function generateId(prefix = 'txn') {
  *   locks?: { request: Function } | null
  * }} [options]
  */
-export function createStore({
-  storage = globalThis.localStorage,
-  getToday = getTodayLocal,
-  generateRecurringId = () => generateId('rec'),
-  locks = undefined,
-} = {}) {
-  const adapter = createStorageAdapter(storage);
+export function createStore(options = {}) {
+  const {
+    getToday = getTodayLocal,
+    generateRecurringId = () => generateId('rec'),
+    locks = undefined,
+  } = options && typeof options === 'object' ? options : {};
+
+  const hasExplicitStorage =
+    options && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'storage');
+  let storage = null;
+  let storageAccessError = null;
+  if (hasExplicitStorage) {
+    storage = options.storage ?? null;
+    if (!storage) {
+      storageAccessError = new Error('No storage backend available');
+    }
+  } else {
+    const probe = probeLocalStorage();
+    storage = probe.storage;
+    storageAccessError = probe.error;
+  }
+
+  const adapter = storage ? createStorageAdapter(storage) : null;
   const listeners = new Set();
 
   let currentState = createInitialAppState();
@@ -108,6 +124,7 @@ export function createStore({
   let quarantinedRawAtInit = null;
   let quarantinedPayloadFallback = null;
   let migrationPersistenceBlocked = false;
+  let storageAccessBlocked = !adapter;
   let recurringLockDepth = 0;
 
   function generateUniqueRecurringId(existingRules, existingOccurrences = []) {
@@ -269,6 +286,18 @@ export function createStore({
     return { persisted: true, notice: null };
   }
 
+  function assertStorageAccessible() {
+    if (!adapter || !storage) {
+      throw storageAccessError || new Error('Browser storage is unavailable; cannot persist changes.');
+    }
+    if (storageAccessBlocked) {
+      throw (
+        storageAccessError ||
+        new Error('Browser storage read failed; cannot persist changes until storage is accessible.')
+      );
+    }
+  }
+
   function assertMigrationPersistenceUnblocked() {
     if (migrationPersistenceBlocked) {
       throw new Error(
@@ -298,7 +327,39 @@ export function createStore({
 
   function init() {
     const today = getToday();
+    if (!adapter) {
+      currentState = createInitialAppState();
+      lastPersistedRaw = null;
+      quarantinedRawAtInit = null;
+      quarantinedPayloadFallback = null;
+      migrationPersistenceBlocked = false;
+      storageAccessBlocked = true;
+      startupNotice = {
+        type: 'storage_unavailable',
+        message: `Browser storage is unavailable (${storageAccessError?.message || 'SecurityError'}). Changes cannot be saved until storage access is enabled.`,
+      };
+      return { status: 'storage_unavailable', notice: startupNotice };
+    }
+
     const rawResult = adapter.loadPrimaryRaw();
+
+    if (rawResult.status === 'error') {
+      currentState = createInitialAppState();
+      lastPersistedRaw = null;
+      quarantinedRawAtInit = null;
+      quarantinedPayloadFallback = null;
+      migrationPersistenceBlocked = false;
+      storageAccessBlocked = true;
+      storageAccessError = rawResult.error;
+      startupNotice = {
+        type: 'storage_unavailable',
+        message: `Unable to access browser storage (${rawResult.error?.message || 'SecurityError'}). Changes cannot be saved until storage permissions allow reading saved data.`,
+      };
+      return { status: 'storage_unavailable', notice: startupNotice };
+    }
+
+    storageAccessBlocked = false;
+    storageAccessError = null;
 
     if (rawResult.status === 'empty') {
       currentState = createInitialAppState();
@@ -381,7 +442,11 @@ export function createStore({
   }
 
   function syncFromExternalStorageIfChanged() {
+    assertStorageAccessible();
     const rawResult = adapter.loadPrimaryRaw();
+    if (rawResult.status === 'error') {
+      throw rawResult.error;
+    }
     if (rawResult.status === 'empty') {
       return false;
     }
@@ -545,6 +610,7 @@ export function createStore({
         'Cannot execute an uncoordinated store mutation while this store holds the recurring Web Lock'
       );
     }
+    assertStorageAccessible();
     assertMigrationPersistenceUnblocked();
 
     syncFromExternalStorageIfChanged();
@@ -731,7 +797,7 @@ export function createStore({
   }
 
   function syncPeriodsToDate(targetDate = getToday()) {
-    if (!currentState.onboardingCompleted || migrationPersistenceBlocked) {
+    if (!currentState.onboardingCompleted || migrationPersistenceBlocked || storageAccessBlocked || !adapter) {
       return {
         changed: false,
         closedPeriodKeys: [],
@@ -1522,12 +1588,14 @@ export function createStore({
       }
     };
 
-    if (migrationPersistenceBlocked || quarantinedRawAtInit !== null) {
+    if (migrationPersistenceBlocked || quarantinedRawAtInit !== null || storageAccessBlocked || !adapter) {
       reportMetadataError(
         new Error(
           migrationPersistenceBlocked
             ? 'Cannot persist backup timestamp while migration persistence is locked.'
-            : 'Cannot persist backup timestamp while storage holds quarantined data.'
+            : storageAccessBlocked || !adapter
+              ? 'Cannot persist backup timestamp while browser storage is unavailable.'
+              : 'Cannot persist backup timestamp while storage holds quarantined data.'
         )
       );
       return json;
@@ -1593,6 +1661,7 @@ export function createStore({
 
   async function commitDestructiveReplacement({ buildNextState, reason, clearQuickSpendTap = false }) {
     return runWithOptionalGlobalLock(() => {
+      assertStorageAccessible();
       assertFreshPrimaryStorageForDestructiveWrite();
 
       const today = getToday();
@@ -2418,12 +2487,13 @@ export function createStore({
       return startupNotice;
     },
     getQuarantinedPayload() {
-      return quarantinedPayloadFallback
-        ? structuredClone(quarantinedPayloadFallback)
-        : adapter.loadQuarantinedPayload();
+      if (quarantinedPayloadFallback) {
+        return structuredClone(quarantinedPayloadFallback);
+      }
+      return adapter ? adapter.loadQuarantinedPayload() : null;
     },
     getRecoverySnapshot() {
-      const snapshot = adapter.loadRecoverySnapshot();
+      const snapshot = adapter ? adapter.loadRecoverySnapshot() : null;
       if (!snapshot) return null;
       try {
         const { state: migrated } = migrateState(snapshot.state);

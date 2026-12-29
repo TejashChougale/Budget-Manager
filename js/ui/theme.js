@@ -1,4 +1,5 @@
 import { STORAGE_KEYS } from '../domain/constants.js';
+import { getSafeLocalStorage } from '../storage/storageAdapter.js';
 
 export const THEME_PREFERENCES = Object.freeze(['light', 'dark', 'system']);
 
@@ -34,14 +35,16 @@ export function resolveEffectiveTheme(preference, systemPrefersDark) {
  * @param {Storage | null} storage
  * @returns {'light' | 'dark' | 'system'}
  */
-export function readStoredThemePreference(
-  storage = typeof window !== 'undefined' ? window.localStorage : null
-) {
-  if (!storage || typeof storage.getItem !== 'function') {
+export function readStoredThemePreference(storage = undefined) {
+  const resolvedStorage =
+    storage === undefined
+      ? getSafeLocalStorage(typeof window !== 'undefined' ? window : null)
+      : storage;
+  if (!resolvedStorage || typeof resolvedStorage.getItem !== 'function') {
     return 'system';
   }
   try {
-    return normalizeThemePreference(storage.getItem(STORAGE_KEYS.THEME));
+    return normalizeThemePreference(resolvedStorage.getItem(STORAGE_KEYS.THEME));
   } catch {
     return 'system';
   }
@@ -51,15 +54,35 @@ export function readStoredThemePreference(
  * Creates a standalone theme controller backed by STORAGE_KEYS.THEME in localStorage,
  * decoupled from AppState financial data and backups.
  */
-export function createThemeController({
-  storage = typeof window !== 'undefined' ? window.localStorage : null,
-  rootElement = typeof document !== 'undefined' ? document.documentElement : null,
-  documentObj = typeof document !== 'undefined' ? document : null,
-  windowObj = typeof window !== 'undefined' ? window : null,
-  matchMedia = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? (q) => window.matchMedia(q)
-    : null,
-} = {}) {
+export function createThemeController(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const rootElement =
+    opts.rootElement !== undefined
+      ? opts.rootElement
+      : typeof document !== 'undefined'
+        ? document.documentElement
+        : null;
+  const documentObj =
+    opts.documentObj !== undefined
+      ? opts.documentObj
+      : typeof document !== 'undefined'
+        ? document
+        : null;
+  const windowObj =
+    opts.windowObj !== undefined
+      ? opts.windowObj
+      : typeof window !== 'undefined'
+        ? window
+        : null;
+  const storage = Object.prototype.hasOwnProperty.call(opts, 'storage')
+    ? opts.storage
+    : getSafeLocalStorage(windowObj);
+  const matchMedia =
+    opts.matchMedia !== undefined
+      ? opts.matchMedia
+      : typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? (q) => window.matchMedia(q)
+        : null;
   let preference = readStoredThemePreference(storage);
   let transitionTimer = null;
   const listeners = new Set();

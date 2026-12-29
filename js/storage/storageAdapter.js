@@ -42,23 +42,61 @@ function isValidIsoTimestamp(value) {
 }
 
 /**
+ * Probes host `localStorage` access safely without throwing `SecurityError`.
+ * @param {typeof globalThis | Window | null | undefined} [scope]
+ * @returns {{ storage: Storage | null, error: Error | null }}
+ */
+export function probeLocalStorage(scope = globalThis) {
+  try {
+    const storage = scope?.localStorage ?? null;
+    if (!storage) {
+      return { storage: null, error: new Error('No storage backend available') };
+    }
+    return { storage, error: null };
+  } catch (err) {
+    return {
+      storage: null,
+      error: err instanceof Error ? err : new Error(String(err || 'Storage access blocked')),
+    };
+  }
+}
+
+/**
+ * Safely resolves host `localStorage` without throwing when browser storage is blocked.
+ * @param {typeof globalThis | Window | null | undefined} [scope]
+ * @returns {Storage | null}
+ */
+export function getSafeLocalStorage(scope = globalThis) {
+  return probeLocalStorage(scope).storage;
+}
+
+/**
  * Wraps browser localStorage (or a test Storage mock) behind a single-key adapter.
  * Note: localStorage is a synchronous single-key string store and does not provide
  * multi-key ACID transactions; all primary state lives under STORAGE_KEYS.PRIMARY.
- * @param {Storage} [backend]
+ * @param {Storage | null} [backend]
  */
-export function createStorageAdapter(backend = globalThis.localStorage) {
-  if (!backend) {
+export function createStorageAdapter(backend = undefined) {
+  const resolvedBackend = backend === undefined ? getSafeLocalStorage() : backend;
+  if (!resolvedBackend) {
     throw new Error('No storage backend available');
   }
 
   return {
     /**
      * Reads and JSON-parses the primary key.
-     * @returns {{ status: 'empty' } | { status: 'ok', data: unknown, raw: string } | { status: 'corrupt', raw: string, error: Error }}
+     * @returns {{ status: 'empty' } | { status: 'ok', data: unknown, raw: string } | { status: 'corrupt', raw: string, error: Error } | { status: 'error', error: Error }}
      */
     loadPrimaryRaw() {
-      const raw = backend.getItem(STORAGE_KEYS.PRIMARY);
+      let raw;
+      try {
+        raw = resolvedBackend.getItem(STORAGE_KEYS.PRIMARY);
+      } catch (err) {
+        return {
+          status: 'error',
+          error: err instanceof Error ? err : new Error(String(err || 'Storage read failed')),
+        };
+      }
       if (raw === null) {
         return { status: 'empty' };
       }
@@ -77,7 +115,7 @@ export function createStorageAdapter(backend = globalThis.localStorage) {
      */
     savePrimaryState(state) {
       const serialized = JSON.stringify(state);
-      backend.setItem(STORAGE_KEYS.PRIMARY, serialized);
+      resolvedBackend.setItem(STORAGE_KEYS.PRIMARY, serialized);
       return serialized;
     },
 
@@ -90,7 +128,7 @@ export function createStorageAdapter(backend = globalThis.localStorage) {
         capturedAt: new Date().toISOString(),
         state,
       });
-      backend.setItem(STORAGE_KEYS.RECOVERY, payload);
+      resolvedBackend.setItem(STORAGE_KEYS.RECOVERY, payload);
     },
 
     /**
@@ -100,7 +138,7 @@ export function createStorageAdapter(backend = globalThis.localStorage) {
      */
     loadRecoverySnapshot() {
       try {
-        const raw = backend.getItem(STORAGE_KEYS.RECOVERY);
+        const raw = resolvedBackend.getItem(STORAGE_KEYS.RECOVERY);
         if (raw === null) return null;
         const parsed = JSON.parse(raw);
         if (
@@ -123,7 +161,7 @@ export function createStorageAdapter(backend = globalThis.localStorage) {
      */
     saveMigrationBackup(oldVersion, rawPayload) {
       const key = `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}${oldVersion}_${Date.now()}`;
-      backend.setItem(key, rawPayload);
+      resolvedBackend.setItem(key, rawPayload);
     },
 
     /**
@@ -137,18 +175,37 @@ export function createStorageAdapter(backend = globalThis.localStorage) {
         reason,
         rawPayload,
       });
-      backend.setItem(STORAGE_KEYS.QUARANTINE, payload);
+      resolvedBackend.setItem(STORAGE_KEYS.QUARANTINE, payload);
     },
 
     /**
-     * Reads quarantined corrupt data if present.
+     * Reads quarantined corrupt data if present and validates its envelope shape.
+     * Falls back to wrapping the raw quarantined text when envelope metadata is malformed.
      * @returns {{ quarantinedAt: string, reason: string, rawPayload: string } | null}
      */
     loadQuarantinedPayload() {
-      const raw = backend.getItem(STORAGE_KEYS.QUARANTINE);
+      let raw;
+      try {
+        raw = resolvedBackend.getItem(STORAGE_KEYS.QUARANTINE);
+      } catch {
+        return null;
+      }
       if (raw === null) return null;
       try {
-        return JSON.parse(raw);
+        const parsed = JSON.parse(raw);
+        if (isPlainRecord(parsed) && typeof parsed.rawPayload === 'string') {
+          return {
+            quarantinedAt:
+              typeof parsed.quarantinedAt === 'string' ? parsed.quarantinedAt : '',
+            reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+            rawPayload: parsed.rawPayload,
+          };
+        }
+        return {
+          quarantinedAt: '',
+          reason: 'Malformed quarantine metadata',
+          rawPayload: raw,
+        };
       } catch {
         return { quarantinedAt: '', reason: 'Unparseable quarantine', rawPayload: raw };
       }
@@ -158,7 +215,7 @@ export function createStorageAdapter(backend = globalThis.localStorage) {
      * Clears primary key (used only during explicit reset).
      */
     clearPrimaryState() {
-      backend.removeItem(STORAGE_KEYS.PRIMARY);
+      resolvedBackend.removeItem(STORAGE_KEYS.PRIMARY);
     },
   };
 }

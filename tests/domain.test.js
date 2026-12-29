@@ -90,7 +90,7 @@ import {
 } from '../js/state/selectors.js';
 import { createStore } from '../js/state/store.js';
 import { parseAndValidateBackup, parseAndValidateCSVImport, parseRFC4180CSV, previewBackupJSON } from '../js/storage/backup.js';
-import { migrateState } from '../js/storage/migrations.js';
+import { createInitialAppState, migrateState } from '../js/storage/migrations.js';
 import { formatPaisePDF, generateMonthlyReportPdf } from '../js/storage/pdfReport.js';
 import { createMemoryStorage, createStorageAdapter } from '../js/storage/storageAdapter.js';
 import { mountApp, registerServiceWorker } from '../js/app.js';
@@ -19322,6 +19322,725 @@ test('phase4b3 compat (8): restarts cleanly on subsequent init() calls after suc
   assertEqual(init3.notice, null);
   assertEqual(listStorageKeys(backing, `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}5`).length, 1);
   assert(parseAndValidateBackup(store3.exportBackup(), { today }));
+});
+
+// --- Phase 4C Batch 1: Storage & Migration Hardening Regression Tests ---
+
+test('phase4c batch1 M1-1: localStorage SecurityError and unavailable storage fail explicitly without crashing or silent in-memory persistence', async () => {
+  const today = '2026-12-28';
+  const createSecErr = (op) => new DOMException(`Blocked ${op}: SecurityError`, 'SecurityError');
+
+  // 1. Throwing localStorage getter on globalThis/window must not crash theme or store initialization
+  if (typeof globalThis !== 'undefined') {
+    const ownDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() {
+        throw createSecErr('localStorage getter');
+      },
+    });
+    try {
+      assertEqual(readStoredThemePreference(), 'system');
+      const themeCtrl = createThemeController({
+        documentObj: null,
+        rootElement: null,
+        matchMedia: null,
+      });
+      assertEqual(themeCtrl.getPreference(), 'system');
+      assertEqual(themeCtrl.toggleLightDark().preference, 'dark');
+      themeCtrl.destroy();
+
+      const noStorageStore = createStore({ getToday: () => today });
+      const initNoStor = noStorageStore.init();
+      assert(
+        initNoStor && initNoStor.status !== 'fresh' && initNoStor.status !== 'loaded',
+        'Unavailable storage init must report failure state rather than fresh/loaded'
+      );
+      assert(
+        Boolean(initNoStor.notice?.message) && Boolean(noStorageStore.getStartupNotice()?.message),
+        'Unavailable storage init must expose explicit error notice'
+      );
+      assertEqual(noStorageStore.getQuarantinedPayload(), null);
+
+      const snapshotBeforeMut = JSON.stringify(noStorageStore.getState());
+      assertThrows(
+        () =>
+          noStorageStore.completeOnboarding({
+            onboardingDate: '2026-12-01',
+            cycleStartDay: 1,
+            openingUpiPaise: 50000,
+          }),
+        'Mutations without available persistence must throw explicitly (no silent in-memory mode)'
+      );
+      assertEqual(JSON.stringify(noStorageStore.getState()), snapshotBeforeMut);
+
+      if (typeof document !== 'undefined') {
+        const { cleanup } = mountUiTestHarness(noStorageStore);
+        try {
+          const banner = document.querySelector('.notice-banner');
+          assert(Boolean(banner && banner.textContent.trim().length > 0), 'UI must render storage failure notice cleanly');
+        } finally {
+          cleanup();
+        }
+      }
+    } finally {
+      if (ownDesc) {
+        Object.defineProperty(globalThis, 'localStorage', ownDesc);
+      } else {
+        delete globalThis.localStorage;
+      }
+    }
+  }
+
+  // 2. getItem(), setItem(), and removeItem() SecurityError handling across store and storageAdapter
+  const backing = createMemoryStorage();
+  const flags = {
+    failGetPrimary: false,
+    failGetQuarantine: false,
+    failRemovePrimary: false,
+    failSetQuarantine: false,
+  };
+  const guardedStorage = {
+    get length() {
+      return backing.length;
+    },
+    clear() {
+      backing.clear();
+    },
+    key(i) {
+      return backing.key(i);
+    },
+    getItem(k) {
+      if (flags.failGetPrimary && k === STORAGE_KEYS.PRIMARY) throw createSecErr('getItem PRIMARY');
+      if (flags.failGetQuarantine && k === STORAGE_KEYS.QUARANTINE) throw createSecErr('getItem QUARANTINE');
+      return backing.getItem(k);
+    },
+    setItem(k, v) {
+      if (flags.failSetQuarantine && k === STORAGE_KEYS.QUARANTINE) throw createSecErr('setItem QUARANTINE');
+      backing.setItem(k, v);
+    },
+    removeItem(k) {
+      if (flags.failRemovePrimary && k === STORAGE_KEYS.PRIMARY) throw createSecErr('removeItem PRIMARY');
+      backing.removeItem(k);
+    },
+  };
+
+  // 2a. getItem(PRIMARY) throws SecurityError during init()
+  backing.setItem(STORAGE_KEYS.PRIMARY, JSON.stringify(createInitialAppState()));
+  flags.failGetPrimary = true;
+  const blockedReadStore = createStore({ storage: guardedStorage, getToday: () => today });
+  const initBlocked = blockedReadStore.init();
+  assert(
+    initBlocked && initBlocked.status !== 'fresh' && initBlocked.status !== 'loaded',
+    'SecurityError on loadPrimaryRaw must fail explicitly instead of treating storage as fresh'
+  );
+  assert(Boolean(initBlocked.notice?.message) && Boolean(blockedReadStore.getStartupNotice()?.message));
+  assertThrows(
+    () =>
+      blockedReadStore.completeOnboarding({
+        onboardingDate: '2026-12-01',
+        cycleStartDay: 1,
+        openingUpiPaise: 25000,
+      }),
+    'Cannot onboard or mutate when primary storage read failed with SecurityError'
+  );
+  flags.failGetPrimary = false;
+
+  // 2b. getQuarantinedPayload() survives getItem(QUARANTINE) SecurityError safely
+  backing.setItem(STORAGE_KEYS.PRIMARY, '{corrupt json payload');
+  flags.failGetQuarantine = true;
+  const quarantinedStore = createStore({ storage: guardedStorage, getToday: () => today });
+  const qRes = quarantinedStore.init();
+  assertEqual(qRes.status, 'quarantined');
+  assertEqual(quarantinedStore.getQuarantinedPayload(), null);
+  flags.failGetQuarantine = false;
+
+  // Also test when BOTH setItem(QUARANTINE) and getItem(QUARANTINE) throw: in-memory fallback stays safe
+  flags.failSetQuarantine = true;
+  flags.failGetQuarantine = true;
+  const fallbackQStore = createStore({ storage: guardedStorage, getToday: () => today });
+  fallbackQStore.init();
+  assertEqual(fallbackQStore.getQuarantinedPayload()?.rawPayload, '{corrupt json payload');
+  flags.failSetQuarantine = false;
+  flags.failGetQuarantine = false;
+
+  // 2c. Mid-session getItem(PRIMARY) SecurityError aborts mutations/restore/reset without corrupting state or storage
+  backing.clear();
+  const activeStore = createStore({ storage: guardedStorage, getToday: () => today });
+  activeStore.init();
+  activeStore.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 100000,
+  });
+  activeStore.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'groceries',
+    amountPaise: 20000,
+    effectiveDate: '2026-12-10',
+    note: 'Baseline expense',
+  });
+  const backupJson = activeStore.exportBackup();
+  const rawBeforeFail = backing.getItem(STORAGE_KEYS.PRIMARY);
+  const stateBeforeFail = JSON.stringify(activeStore.getState());
+
+  flags.failGetPrimary = true;
+  assertThrows(
+    () =>
+      activeStore.logTransaction({
+        type: 'expense',
+        bucket: 'cash',
+        category: 'travel',
+        amountPaise: 5000,
+        effectiveDate: today,
+      }),
+    'SecurityError on commitMutation storage check must reject explicitly'
+  );
+  await assertRejects(() => activeStore.restoreCompleteBackup(backupJson));
+  await assertRejects(() => activeStore.resetAllData());
+  flags.failGetPrimary = false;
+
+  assertEqual(JSON.stringify(activeStore.getState()), stateBeforeFail);
+  assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), rawBeforeFail);
+
+  // 2d. removeItem() SecurityError propagates cleanly without misreporting success
+  const adapter = createStorageAdapter(guardedStorage);
+  flags.failRemovePrimary = true;
+  assertThrows(() => adapter.clearPrimaryState(), 'SecurityError on removeItem must propagate explicitly');
+  flags.failRemovePrimary = false;
+  assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), rawBeforeFail);
+});
+
+test('phase4c batch1 M1-2: malformed quarantine metadata recovers safely without breaking UI download or recovery snapshot checks', async () => {
+  const today = '2026-12-28';
+  const backing = createMemoryStorage();
+  const adapter = createStorageAdapter(backing);
+  const corruptPrimary = '{corrupted primary ledger payload';
+
+  const validSource = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  validSource.init();
+  validSource.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingUpiPaise: 75000,
+  });
+  validSource.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 15000,
+    effectiveDate: '2026-12-05',
+    note: 'Dinner',
+  });
+  const validRecoveryEnvelope = JSON.stringify({
+    capturedAt: '2026-12-05T10:00:00.000Z',
+    state: validSource.getState(),
+  });
+
+  const malformedQuarantinePayloads = [
+    'null',
+    '{}',
+    '[]',
+    '123',
+    JSON.stringify({ rawPayload: { nested: true } }),
+    '{not valid quarantine json',
+  ];
+
+  for (const rawQ of malformedQuarantinePayloads) {
+    backing.clear();
+    backing.setItem(STORAGE_KEYS.PRIMARY, corruptPrimary);
+    const store = createStore({ storage: backing, getToday: () => today });
+    const initRes = store.init();
+    assertEqual(initRes.status, 'quarantined');
+
+    if (typeof document !== 'undefined') {
+      const origCreateObjectURL = URL.createObjectURL;
+      const origRevokeObjectURL = URL.revokeObjectURL;
+      const origClick = HTMLAnchorElement.prototype.click;
+      let downloadedBlob = null;
+      URL.createObjectURL = (blob) => {
+        downloadedBlob = blob;
+        return 'blob:m1-2-test';
+      };
+      URL.revokeObjectURL = () => {};
+      HTMLAnchorElement.prototype.click = () => {};
+
+      const { app, cleanup } = mountUiTestHarness(store);
+      try {
+        // Simulate malformed QUARANTINE entry while quarantined session is rendered
+        backing.setItem(STORAGE_KEYS.QUARANTINE, rawQ);
+        const loaded = adapter.loadQuarantinedPayload();
+        const fromStore = store.getQuarantinedPayload();
+        assert(loaded && typeof loaded === 'object', `loadQuarantinedPayload must return object for ${rawQ}`);
+        assertEqual(typeof loaded.rawPayload, 'string', `loadQuarantinedPayload.rawPayload must be string for ${rawQ}`);
+        assert(loaded.rawPayload.length > 0, `Recoverable quarantined payload must remain non-empty for ${rawQ}`);
+        assertEqual(fromStore?.rawPayload, loaded.rawPayload);
+
+        app.render();
+        const dlBtn = Array.from(document.querySelectorAll('.notice-banner button')).find((b) =>
+          b.textContent.includes('Download Quarantined Data')
+        );
+        assert(Boolean(dlBtn), `Download button must render for malformed quarantine ${rawQ}`);
+        dlBtn.click();
+        assert(Boolean(downloadedBlob));
+        const text = await downloadedBlob.text();
+        assert(text !== 'undefined' && text !== '[object Object]', `Downloaded blob must not stringify undefined/object for ${rawQ}`);
+        assertEqual(text, loaded.rawPayload);
+      } finally {
+        URL.createObjectURL = origCreateObjectURL;
+        URL.revokeObjectURL = origRevokeObjectURL;
+        HTMLAnchorElement.prototype.click = origClick;
+        cleanup();
+      }
+    } else {
+      backing.setItem(STORAGE_KEYS.QUARANTINE, rawQ);
+      const loaded = adapter.loadQuarantinedPayload();
+      const fromStore = store.getQuarantinedPayload();
+      assert(loaded && typeof loaded === 'object', `loadQuarantinedPayload must return object for ${rawQ}`);
+      assertEqual(typeof loaded.rawPayload, 'string', `loadQuarantinedPayload.rawPayload must be string for ${rawQ}`);
+      assert(loaded.rawPayload.length > 0, `Recoverable quarantined payload must remain non-empty for ${rawQ}`);
+      assertEqual(fromStore?.rawPayload, loaded.rawPayload);
+    }
+  }
+
+  // Valid quarantine metadata and existing recovery snapshot validation remain intact
+  backing.clear();
+  backing.setItem(STORAGE_KEYS.PRIMARY, corruptPrimary);
+  const validQStore = createStore({ storage: backing, getToday: () => today });
+  validQStore.init();
+  assertEqual(validQStore.getQuarantinedPayload()?.rawPayload, corruptPrimary);
+
+  backing.setItem(STORAGE_KEYS.RECOVERY, validRecoveryEnvelope);
+  assert(Boolean(adapter.loadRecoverySnapshot()));
+  assertEqual(validQStore.getRecoverySnapshot()?.state?.ledger?.length, 2);
+
+  backing.setItem(STORAGE_KEYS.RECOVERY, 'null');
+  assertEqual(adapter.loadRecoverySnapshot(), null);
+  assertEqual(validQStore.getRecoverySnapshot(), null);
+});
+
+test('phase4c batch1 M3-1: previewBackupJSON rejects empty/malformed inputs deterministically and parses JSON only once', () => {
+  const today = '2026-12-28';
+
+  function assertEmptyError(fn, label) {
+    let thrown = null;
+    try {
+      fn();
+    } catch (err) {
+      thrown = err;
+    }
+    assert(thrown !== null, `${label}: expected error`);
+    assert(
+      /empty/i.test(thrown.message),
+      `${label}: expected "Backup file is empty" error, got "${thrown.message}"`
+    );
+  }
+
+  assertEmptyError(() => previewBackupJSON('', { today }), 'Empty string');
+  assertEmptyError(() => previewBackupJSON('   \n\t  ', { today }), 'Whitespace-only string');
+  assertThrows(() => previewBackupJSON('{malformed json', { today }), 'Malformed JSON must throw');
+
+  // Seed valid v5 and legacy v1 backups plus a large 180-entry backup
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  seed.init();
+  seed.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 500000,
+  });
+  for (let i = 0; i < 180; i += 1) {
+    const day = String((i % 28) + 1).padStart(2, '0');
+    seed.logTransaction({
+      type: 'expense',
+      bucket: i % 2 === 0 ? 'upi' : 'cash',
+      category: 'food_mess',
+      amountPaise: 1000,
+      effectiveDate: `2026-12-${day}`,
+      note: `Bulk item #${i}`,
+    });
+  }
+  const largeV5Json = seed.exportBackup();
+
+  const v1State = {
+    schemaVersion: 1,
+    appVersion: '0.1.0',
+    lastModifiedAt: '2026-11-27T10:00:00.000Z',
+    lastBackupAt: null,
+    onboardingCompleted: true,
+    settings: {
+      cycleStartDay: 1,
+      pendingCycleStartDay: null,
+      rolloverMode: 'carry_forward',
+      carryoverCapPaise: null,
+      monthlySavingsTargetPaise: 0,
+      includeOpeningSpendableInBudget: true,
+      protectedReservePaise: 0,
+      defaultSpendBucket: 'upi',
+      showPaiseInSummary: false,
+    },
+    allowancePlan: { expectedMonthlyPaise: 500000, expectedDay: 1, defaultBucket: 'upi' },
+    fixedExpenseRules: [],
+    fixedExpenseInstances: { '2026-11-01': [] },
+    periods: {
+      '2026-11-01': {
+        periodKey: '2026-11-01',
+        startDate: '2026-11-01',
+        endDate: '2026-11-30',
+        cycleStartDaySnapshot: 1,
+        status: 'active',
+        rolloverApplied: false,
+        rolloverSweptPaise: 0,
+        closedAt: null,
+      },
+    },
+    ledger: [
+      {
+        id: 'open_v1_preview',
+        type: 'adjustment',
+        bucket: 'upi',
+        direction: 'credit',
+        reason: 'opening_balance',
+        amountPaise: 100000,
+        effectiveDate: '2026-11-27',
+        periodKey: '2026-11-01',
+        note: 'Opening',
+        createdAt: '2026-11-27T10:00:00.000Z',
+        updatedAt: '2026-11-27T10:00:00.000Z',
+      },
+    ],
+  };
+  const v1Json = JSON.stringify(v1State);
+
+  const origParse = JSON.parse;
+  let parseCount = 0;
+  JSON.parse = (text, ...rest) => {
+    parseCount += 1;
+    return origParse.call(JSON, text, ...rest);
+  };
+  try {
+    parseCount = 0;
+    const largePreview = previewBackupJSON(largeV5Json, { today });
+    assertEqual(parseCount, 1, 'previewBackupJSON must parse valid v5 backup JSON only once');
+    assertEqual(largePreview.sourceSchemaVersion, 5);
+    assertEqual(largePreview.migratedFromOlder, false);
+    assertEqual(largePreview.entryCount, 182);
+    assertEqual(largePreview.balances.upi, 500000 - 90 * 1000);
+    assertEqual(largePreview.balances.cash, 50000 - 90 * 1000);
+
+    parseCount = 0;
+    const v1Preview = previewBackupJSON(v1Json, { today });
+    assertEqual(parseCount, 1, 'previewBackupJSON must parse legacy backup JSON only once');
+    assertEqual(v1Preview.sourceSchemaVersion, 1);
+    assertEqual(v1Preview.migratedFromV1, true);
+    assertEqual(v1Preview.migratedFromOlder, true);
+    assertEqual(v1Preview.validatedState.schemaVersion, SCHEMA_VERSION);
+    assertEqual(v1Preview.balances.upi, 100000);
+  } finally {
+    JSON.parse = origParse;
+  }
+});
+
+test('phase4c batch1 M3-2: legacy v1 and v2 migrations reject corrupt records deterministically without uncontrolled TypeErrors', () => {
+  const today = '2026-12-28';
+
+  function buildBaseV1() {
+    return {
+      schemaVersion: 1,
+      appVersion: '0.1.0',
+      lastModifiedAt: '2026-11-27T10:00:00.000Z',
+      lastBackupAt: null,
+      onboardingCompleted: true,
+      settings: {
+        cycleStartDay: 1,
+        pendingCycleStartDay: null,
+        rolloverMode: 'carry_forward',
+        carryoverCapPaise: null,
+        monthlySavingsTargetPaise: 0,
+        includeOpeningSpendableInBudget: true,
+        protectedReservePaise: 0,
+        defaultSpendBucket: 'upi',
+        showPaiseInSummary: false,
+      },
+      allowancePlan: { expectedMonthlyPaise: 500000, expectedDay: 1, defaultBucket: 'upi' },
+      fixedExpenseRules: [],
+      fixedExpenseInstances: { '2026-11-01': [] },
+      periods: {
+        '2026-11-01': {
+          periodKey: '2026-11-01',
+          startDate: '2026-11-01',
+          endDate: '2026-11-30',
+          cycleStartDaySnapshot: 1,
+          status: 'active',
+          rolloverApplied: false,
+          rolloverSweptPaise: 0,
+          closedAt: null,
+        },
+      },
+      ledger: [
+        {
+          id: 'open_base_v1',
+          type: 'adjustment',
+          bucket: 'upi',
+          direction: 'credit',
+          reason: 'opening_balance',
+          amountPaise: 100000,
+          effectiveDate: '2026-11-27',
+          periodKey: '2026-11-01',
+          note: 'Opening',
+          createdAt: '2026-11-27T10:00:00.000Z',
+          updatedAt: '2026-11-27T10:00:00.000Z',
+        },
+      ],
+    };
+  }
+
+  function buildBaseV2() {
+    const base = buildBaseV1();
+    base.schemaVersion = 2;
+    base.splitRecords = [];
+    base.lastCompletedRolloverPeriodKey = null;
+    base.dismissedRolloverSummaryKey = null;
+    base.periods['2026-11-01'].summary = null;
+    return base;
+  }
+
+  function assertDeterministicValidationError(fn, label) {
+    let thrown = null;
+    try {
+      fn();
+    } catch (err) {
+      thrown = err;
+    }
+    assert(thrown !== null, `${label}: expected validation error`);
+    const msg = thrown instanceof Error ? thrown.message : String(thrown);
+    assert(
+      !/Cannot (?:read|set|create) propert|is not iterable|null is not an object|undefined is not an object/i.test(msg),
+      `${label}: uncontrolled runtime property crash occurred: "${msg}"`
+    );
+  }
+
+  function assertRejectedAcrossMigrationAndStorage(corruptObj, label) {
+    assertDeterministicValidationError(() => migrateState(corruptObj), `${label} (migrateState)`);
+    assertDeterministicValidationError(
+      () => parseAndValidateBackup(JSON.stringify(corruptObj), { today }),
+      `${label} (parseAndValidateBackup)`
+    );
+
+    const raw = JSON.stringify(corruptObj);
+    const backing = createMemoryStorage();
+    backing.setItem(STORAGE_KEYS.PRIMARY, raw);
+    const store = createStore({ storage: backing, getToday: () => today });
+    const res = store.init();
+    assertEqual(res.status, 'quarantined', `${label}: init must quarantine corrupt legacy data`);
+    assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), raw, `${label}: PRIMARY must stay untouched`);
+    assertEqual(store.getState().onboardingCompleted, false, `${label}: no partial state may load`);
+    assertEqual(
+      listStorageKeys(backing, STORAGE_KEYS.MIGRATION_BACKUP_PREFIX).length,
+      0,
+      `${label}: failed validation must not persist migration backups`
+    );
+  }
+
+  // 1. v1 periods containing primitive values
+  const v1PrimPeriod = buildBaseV1();
+  v1PrimPeriod.periods['2026-11-01'] = 123;
+  assertRejectedAcrossMigrationAndStorage(v1PrimPeriod, 'v1 primitive period');
+
+  // 2. v1 fixedExpenseInstances containing null and primitive entries
+  const v1NullFixed = buildBaseV1();
+  v1NullFixed.fixedExpenseInstances['2026-11-01'] = [null];
+  assertRejectedAcrossMigrationAndStorage(v1NullFixed, 'v1 null fixedExpenseInstance');
+
+  const v1PrimFixed = buildBaseV1();
+  v1PrimFixed.fixedExpenseInstances['2026-11-01'] = ['bad-instance'];
+  assertRejectedAcrossMigrationAndStorage(v1PrimFixed, 'v1 primitive fixedExpenseInstance');
+
+  // 3. v2 ledger containing null and primitive entries (must reject rather than skipping)
+  const v2NullLedger = buildBaseV2();
+  v2NullLedger.ledger.push(null);
+  assertRejectedAcrossMigrationAndStorage(v2NullLedger, 'v2 null ledger entry');
+
+  const v2PrimLedger = buildBaseV2();
+  v2PrimLedger.ledger = ['bad-entry'];
+  assertRejectedAcrossMigrationAndStorage(v2PrimLedger, 'v2 primitive ledger entry');
+
+  // 4. v2 invalid effectiveDate during onboardingDate resolution
+  const v2BadDate = buildBaseV2();
+  v2BadDate.ledger[0].effectiveDate = '2026-02-30';
+  assertRejectedAcrossMigrationAndStorage(v2BadDate, 'v2 invalid effectiveDate');
+
+  // 5. Missing or malformed collection structures
+  const v1BadLedgerCollection = buildBaseV1();
+  v1BadLedgerCollection.ledger = 'not-an-array';
+  assertRejectedAcrossMigrationAndStorage(v1BadLedgerCollection, 'v1 non-array ledger');
+
+  const v1BadPeriodsCollection = buildBaseV1();
+  v1BadPeriodsCollection.periods = [];
+  assertRejectedAcrossMigrationAndStorage(v1BadPeriodsCollection, 'v1 array periods');
+
+  const v1BadFixedMap = buildBaseV1();
+  v1BadFixedMap.fixedExpenseInstances = [];
+  assertRejectedAcrossMigrationAndStorage(v1BadFixedMap, 'v1 array fixedExpenseInstances');
+
+  // 6. Valid v1, v2, v3, v4, and v5 fixtures continue upgrading cleanly
+  const validV1 = buildBaseV1();
+  validV1.fixedExpenseRules.push({
+    id: 'fr_valid_v1',
+    title: 'Hostel Fee',
+    defaultAmountPaise: 50000,
+    category: 'rent_hostel',
+    preferredBucket: 'upi',
+    dueDay: 5,
+    isActive: true,
+    createdAt: '2026-11-01T10:00:00.000Z',
+  });
+  validV1.fixedExpenseInstances['2026-11-01'].push({
+    instanceId: 'fi_valid_v1',
+    ruleId: 'fr_valid_v1',
+    periodKey: '2026-11-01',
+    titleSnapshot: 'Hostel Fee',
+    expectedAmountPaise: 50000,
+    dueDaySnapshot: 5,
+    categorySnapshot: 'rent_hostel',
+    preferredBucketSnapshot: 'upi',
+    createdAt: '2026-11-01T10:00:00.000Z',
+  });
+  const migratedV1 = parseAndValidateBackup(JSON.stringify(validV1), { today });
+  assertEqual(migratedV1.schemaVersion, SCHEMA_VERSION);
+  assertEqual(migratedV1.onboardingDate, '2026-11-27');
+  assertEqual(migratedV1.fixedExpenseInstances['2026-11-01'][0].isSkipped, false);
+
+  const validV2 = buildBaseV2();
+  const migratedV2 = parseAndValidateBackup(JSON.stringify(validV2), { today });
+  assertEqual(migratedV2.schemaVersion, SCHEMA_VERSION);
+  assertEqual(migratedV2.onboardingDate, '2026-11-27');
+
+  const validV3 = migrateState(buildBaseV2()).state;
+  validV3.schemaVersion = 3;
+  delete validV3.recurringRules;
+  delete validV3.recurringOccurrences;
+  assertEqual(parseAndValidateBackup(JSON.stringify(validV3), { today }).schemaVersion, SCHEMA_VERSION);
+
+  const validV4 = migrateState(buildBaseV2()).state;
+  validV4.schemaVersion = 4;
+  delete validV4.recurringOccurrences;
+  assertEqual(parseAndValidateBackup(JSON.stringify(validV4), { today }).schemaVersion, SCHEMA_VERSION);
+});
+
+test('phase4c batch1 M1-5: Settings Export CSV handles exportCSV() and downloadBlob() errors cleanly and succeeds normally', async () => {
+  if (typeof document === 'undefined') return;
+
+  const today = '2026-12-28';
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  const origAnchorClick = HTMLAnchorElement.prototype.click;
+
+  const capturedDownloads = [];
+  let failObjectUrl = false;
+  let unhandledErrors = 0;
+  const onWindowError = () => { unhandledErrors += 1; };
+  const onUnhandledRejection = () => { unhandledErrors += 1; };
+  window.addEventListener('error', onWindowError);
+  window.addEventListener('unhandledrejection', onUnhandledRejection);
+
+  URL.createObjectURL = (blob) => {
+    if (failObjectUrl) {
+      throw new Error('Simulated CSV Blob URL error');
+    }
+    const record = { blob, url: `blob:m1-5-${capturedDownloads.length}`, filename: '' };
+    capturedDownloads.push(record);
+    return record.url;
+  };
+  URL.revokeObjectURL = () => {};
+  HTMLAnchorElement.prototype.click = function () {
+    const latest = capturedDownloads[capturedDownloads.length - 1];
+    if (latest) latest.filename = this.download;
+  };
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 30000,
+    openingUpiPaise: 90000,
+  });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'groceries',
+    amountPaise: 12500,
+    effectiveDate: '2026-12-10',
+    note: 'Fresh vegetables',
+  });
+  const stateBefore = JSON.stringify(store.getState());
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('settings');
+    const getExportCsvBtn = () =>
+      Array.from(document.querySelectorAll('.settings-card button')).find((b) =>
+        b.textContent.includes('Export CSV')
+      );
+
+    // 1. store.exportCSV() throws -> caught gracefully, clear error alert + toast shown, state unchanged
+    const origExportCSV = store.exportCSV;
+    store.exportCSV = () => {
+      throw new Error('Simulated CSV generation failure');
+    };
+    try {
+      document.getElementById('toast-region').textContent = '';
+      getExportCsvBtn().click();
+      const errAlert = Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find(
+        (node) => !node.hidden && /Simulated CSV generation failure|CSV export failed/i.test(node.textContent)
+      );
+      assert(Boolean(errAlert), 'CSV generation error must surface a visible form-error alert');
+      assert(Boolean(document.querySelector('.toast--danger')), 'CSV generation error must display danger toast');
+      assertEqual(capturedDownloads.length, 0);
+      assertEqual(JSON.stringify(store.getState()), stateBefore);
+    } finally {
+      store.exportCSV = origExportCSV;
+    }
+
+    // 2. downloadBlob() throws -> caught gracefully, error alert + toast shown, state unchanged
+    document.getElementById('toast-region').textContent = '';
+    failObjectUrl = true;
+    getExportCsvBtn().click();
+    failObjectUrl = false;
+    const dlErrAlert = Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find(
+      (node) => !node.hidden && /Simulated CSV Blob URL error|CSV export failed/i.test(node.textContent)
+    );
+    assert(Boolean(dlErrAlert), 'CSV Blob download failure must surface a visible form-error alert');
+    assert(Boolean(document.querySelector('.toast--danger')), 'CSV Blob download failure must display danger toast');
+    assertEqual(capturedDownloads.length, 0);
+    assertEqual(JSON.stringify(store.getState()), stateBefore);
+
+    // 3. Normal healthy CSV export succeeds, clears CSV alert, downloads RFC-4180 rows, and preserves state
+    document.getElementById('toast-region').textContent = '';
+    getExportCsvBtn().click();
+    assertEqual(capturedDownloads.length, 1);
+    assertEqual(capturedDownloads[0].filename, `budget-manager-ledger-${today}.csv`);
+    const csvText = await capturedDownloads[0].blob.text();
+    const parsedCsv = parseRFC4180CSV(csvText);
+    assertEqual(parsedCsv.length, 4);
+    assert(document.querySelector('.toast--success'), 'Healthy CSV export must display success toast');
+    const remainingVisibleErr = Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find(
+      (node) => !node.hidden && /Simulated CSV/i.test(node.textContent)
+    );
+    assertEqual(remainingVisibleErr, undefined, 'Previous CSV export error must clear after successful export');
+    assertEqual(JSON.stringify(store.getState()), stateBefore);
+    assertEqual(unhandledErrors, 0, 'Export CSV failures must never emit unhandled window errors');
+  } finally {
+    window.removeEventListener('error', onWindowError);
+    window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    HTMLAnchorElement.prototype.click = origAnchorClick;
+    cleanup();
+  }
 });
 
 export async function runFoundationTests() {
