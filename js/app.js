@@ -296,6 +296,7 @@ export function mountApp({
     resetError: null,
     exportWarning: null,
     exportError: null,
+    csvError: null,
   };
   let swUpdater = null;
 
@@ -815,6 +816,7 @@ export function mountApp({
       settingsUiState.resetError = null;
       settingsUiState.exportWarning = null;
       settingsUiState.exportError = null;
+      settingsUiState.csvError = null;
       Object.assign(historyFilters, createDefaultHistoryFilters());
     } else if (state.settings.defaultSpendBucket !== prevDefaultSpendBucket) {
       selectedQuickBucket = null;
@@ -943,8 +945,39 @@ export function mountApp({
     }
   }
 
+  function onStorageSync(event) {
+    if (!event) return;
+    const storeBackend = typeof store.getStorageBackend === 'function' ? store.getStorageBackend() : null;
+    if (!storeBackend || event.storageArea !== storeBackend) return;
+    if (event.key !== STORAGE_KEYS.PRIMARY && event.key !== null) return;
+
+    const result = store.reloadFromStorage();
+    if (!result || !result.status) return;
+    if (result.status === 'loaded') {
+      showToast('Synced changes from another tab.', 'info');
+    } else if (result.status === 'fresh') {
+      showToast('Storage was cleared or reset in another tab.', 'warning');
+    } else if (result.status === 'loaded_persistence_warning') {
+      showToast(
+        result.notice?.message || 'Synced changes from another tab, but saving updates failed.',
+        'warning'
+      );
+    } else if (result.status === 'quarantined') {
+      showToast(
+        result.notice?.message || 'Data from another tab was corrupted and quarantined.',
+        'danger'
+      );
+    } else if (result.status === 'storage_unavailable') {
+      showToast(
+        result.notice?.message || 'Browser storage is unavailable.',
+        'danger'
+      );
+    }
+  }
+
   if (typeof window !== 'undefined') {
     window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    window.addEventListener('storage', onStorageSync);
   }
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -963,6 +996,7 @@ export function mountApp({
       settingsUiState.resetError = null;
       settingsUiState.exportWarning = null;
       settingsUiState.exportError = null;
+      settingsUiState.csvError = null;
     } else {
       if (!prevOnboardingCompleted && nextState.onboardingCompleted) {
         shouldAnimateRoute = true;
@@ -976,6 +1010,7 @@ export function mountApp({
       settingsUiState.resetError = null;
       settingsUiState.exportWarning = null;
       settingsUiState.exportError = null;
+      settingsUiState.csvError = null;
     }
     prevLedgerIds = nextLedgerIds;
     render();
@@ -1023,6 +1058,7 @@ export function mountApp({
     headerQuickAddBtn?.removeEventListener('click', onHeaderQuickAddClick);
     if (typeof window !== 'undefined') {
       window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+      window.removeEventListener('storage', onStorageSync);
       window.removeEventListener('keydown', onShellKeyDown);
       window.removeEventListener('resize', onShellResize);
     }
@@ -1038,15 +1074,8 @@ export function mountApp({
 }
 
 function bootstrap() {
-  const { store } = mountApp({
+  mountApp({
     serviceWorker: typeof navigator !== 'undefined' && 'serviceWorker' in navigator ? navigator.serviceWorker : null,
-  });
-
-  window.addEventListener('storage', (event) => {
-    if (event.key === STORAGE_KEYS.PRIMARY) {
-      store.reloadFromStorage();
-      showToast('Synced changes from another tab.', 'info');
-    }
   });
 
   if (navigator.storage && typeof navigator.storage.persist === 'function') {

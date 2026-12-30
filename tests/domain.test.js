@@ -20043,6 +20043,531 @@ test('phase4c batch1 M1-5: Settings Export CSV handles exportCSV() and downloadB
   }
 });
 
+// --- Phase 4C Batch 2: Retention, Cross-Tab Sync & CSV Import UX Tests ---
+
+test('phase4c batch2 M1-3: bounded migration backup retention deduplicates retries, sorts numerically, and preserves active recovery', () => {
+  const today = '2026-12-30';
+  const origDateNow = Date.now;
+  let nowMs = 1700000000000;
+  Date.now = () => nowMs;
+
+  try {
+    function buildV4Raw(tag = 'base') {
+      const seed = createStore({ storage: createMemoryStorage(), getToday: () => today });
+      seed.init();
+      seed.completeOnboarding({
+        onboardingDate: '2026-12-01',
+        cycleStartDay: 1,
+        openingUpiPaise: 120000,
+      });
+      seed.logTransaction({
+        type: 'expense',
+        bucket: 'upi',
+        category: 'food_mess',
+        amountPaise: 15000,
+        effectiveDate: '2026-12-10',
+        note: `V4 ${tag}`,
+      });
+      const st = seed.getState();
+      st.schemaVersion = 4;
+      delete st.recurringOccurrences;
+      return JSON.stringify(st);
+    }
+
+    // 1 & 2. Identical payload retry deduplication + repeated failures never accumulate duplicate backups
+    const flags1 = { failPrimary: true, failBackup: false };
+    const { backing: back1, storage: stor1 } = createCompatStorage(flags1);
+    const v4Raw1 = buildV4Raw('retry');
+    back1.setItem(STORAGE_KEYS.PRIMARY, v4Raw1);
+
+    const store1 = createStore({ storage: stor1, getToday: () => today });
+    const init1 = store1.init();
+    assertEqual(init1.status, 'loaded_persistence_warning');
+    assertEqual(listStorageKeys(back1, STORAGE_KEYS.MIGRATION_BACKUP_PREFIX).length, 1);
+
+    nowMs += 1000;
+    assertEqual(store1.reloadFromStorage().status, 'loaded_persistence_warning');
+    nowMs += 1000;
+    assertEqual(store1.reloadFromStorage().status, 'loaded_persistence_warning');
+    assertEqual(
+      listStorageKeys(back1, STORAGE_KEYS.MIGRATION_BACKUP_PREFIX).length,
+      1,
+      'Repeated migration retries for identical payload must deduplicate without accumulating copies'
+    );
+    assertEqual(back1.getItem(STORAGE_KEYS.PRIMARY), v4Raw1);
+
+    flags1.failPrimary = false;
+    nowMs += 1000;
+    const okReload = store1.reloadFromStorage();
+    assertEqual(okReload.status, 'loaded');
+    const keysAfterOk = listStorageKeys(back1, STORAGE_KEYS.MIGRATION_BACKUP_PREFIX);
+    assertEqual(keysAfterOk.length, 1);
+    assertEqual(back1.getItem(keysAfterOk[0]), v4Raw1);
+
+    // 3, 4 & 5. Retention max 3 backups + numeric timestamp sorting across version prefixes + active backup preserved
+    const { backing: back2, storage: stor2 } = createCompatStorage();
+    back2.setItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}1_1000000000100`, '{"old":"v1_oldest"}');
+    back2.setItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}4_1000000000150`, '{"old":"v4_older"}');
+    back2.setItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}2_1000000000200`, '{"old":"v2_mid"}');
+    back2.setItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}3_1000000000300`, '{"old":"v3_keep"}');
+    // Newer timestamp with smaller version prefix ("v1_" < "v4_" lexicographically, but 400 > 150 numerically)
+    back2.setItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}1_1000000000400`, '{"old":"v1_newer"}');
+
+    nowMs = 1700000010000;
+    const v4Raw2 = buildV4Raw('prune');
+    back2.setItem(STORAGE_KEYS.PRIMARY, v4Raw2);
+    const store2 = createStore({ storage: stor2, getToday: () => today });
+    assertEqual(store2.init().status, 'loaded');
+
+    const retainedKeys = listStorageKeys(back2, STORAGE_KEYS.MIGRATION_BACKUP_PREFIX);
+    assertEqual(retainedKeys.length, 3, 'Retention must cap migration backups at 3 after primary save');
+    assert(
+      retainedKeys.some((k) => back2.getItem(k) === v4Raw2),
+      'Active migration backup must always be preserved'
+    );
+    assert(
+      back2.getItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}1_1000000000400`) !== null,
+      'Newer numeric timestamp (v1_...400) must be kept over older v4_...150'
+    );
+    assert(
+      back2.getItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}3_1000000000300`) !== null,
+      'Second newest prior backup (v3_...300) must be retained'
+    );
+    assertEqual(back2.getItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}4_1000000000150`), null);
+    assertEqual(back2.getItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}2_1000000000200`), null);
+    assertEqual(back2.getItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}1_1000000000100`), null);
+
+    // 6 & 7. No pruning before primary persistence succeeds; existing known-good backups survive failed migration
+    const flags3 = { failPrimary: true, failBackup: false };
+    const { backing: back3, storage: stor3 } = createCompatStorage(flags3);
+    back3.setItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}1_1000000000100`, '{"known":"good1"}');
+    back3.setItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}2_1000000000200`, '{"known":"good2"}');
+    back3.setItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}3_1000000000300`, '{"known":"good3"}');
+    back3.setItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}4_1000000000400`, '{"known":"good4"}');
+    nowMs = 1700000020000;
+    const v4Raw3 = buildV4Raw('fail_no_prune');
+    back3.setItem(STORAGE_KEYS.PRIMARY, v4Raw3);
+
+    const store3 = createStore({ storage: stor3, getToday: () => today });
+    assertEqual(store3.init().status, 'loaded_persistence_warning');
+    assertEqual(back3.getItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}1_1000000000100`), '{"known":"good1"}');
+    assertEqual(back3.getItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}2_1000000000200`), '{"known":"good2"}');
+    assertEqual(back3.getItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}3_1000000000300`), '{"known":"good3"}');
+    assertEqual(back3.getItem(`${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}4_1000000000400`), '{"known":"good4"}');
+
+    // 8. Same-millisecond distinct payloads must not overwrite each other
+    const sameMsBacking = createMemoryStorage();
+    const adapter = createStorageAdapter(sameMsBacking);
+    nowMs = 1700000030000;
+    adapter.saveMigrationBackup(4, '{"payload":"A"}');
+    adapter.saveMigrationBackup(4, '{"payload":"B"}');
+    const sameMsKeys = listStorageKeys(sameMsBacking, STORAGE_KEYS.MIGRATION_BACKUP_PREFIX);
+    const sameMsValues = sameMsKeys.map((k) => sameMsBacking.getItem(k));
+    assert(sameMsValues.includes('{"payload":"A"}'), 'First same-ms distinct payload must be preserved');
+    assert(sameMsValues.includes('{"payload":"B"}'), 'Second same-ms distinct payload must be preserved');
+  } finally {
+    Date.now = origDateNow;
+  }
+});
+
+test('phase4c batch2 M1-4: cross-tab storage sync reports accurate outcomes, handles clear(), and isolates memory harnesses', () => {
+  if (typeof document === 'undefined' || typeof window === 'undefined' || !window.localStorage) return;
+
+  const today = '2026-12-30';
+  const savedLocalSnapshot = new Map();
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const k = window.localStorage.key(i);
+    if (k !== null) savedLocalSnapshot.set(k, window.localStorage.getItem(k));
+  }
+
+  function dispatchStorageSync({ key, newValue = null, storageArea = window.localStorage }) {
+    const ev = new Event('storage');
+    Object.defineProperties(ev, {
+      key: { value: key, enumerable: true },
+      newValue: { value: newValue, enumerable: true },
+      storageArea: { value: storageArea, enumerable: true },
+    });
+    window.dispatchEvent(ev);
+  }
+
+  try {
+    window.localStorage.clear();
+
+    const store = createStore({ getToday: () => today });
+    store.init();
+    store.completeOnboarding({
+      onboardingDate: '2026-12-01',
+      cycleStartDay: 1,
+      openingCashPaise: 50000,
+      openingUpiPaise: 100000,
+    });
+
+    const { app, cleanup } = mountUiTestHarness(store);
+    try {
+      const toastRegion = document.getElementById('toast-region');
+
+      // 6 & 7. Foreign storageArea and unrelated storage keys must be ignored
+      const stateBeforeIgnore = JSON.stringify(store.getState());
+      toastRegion.textContent = '';
+      dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY, storageArea: window.sessionStorage });
+      dispatchStorageSync({ key: null, storageArea: window.sessionStorage });
+      dispatchStorageSync({ key: 'unrelated_app_key', storageArea: window.localStorage });
+      assertEqual(JSON.stringify(store.getState()), stateBeforeIgnore);
+      assertEqual(toastRegion.children.length, 0, 'Foreign storageArea and unrelated keys must emit no toasts');
+
+      // 1. Valid external PRIMARY update reloads store state and emits info notification
+      const extSeed = createStore({ storage: createMemoryStorage(), getToday: () => today });
+      extSeed.init();
+      extSeed.completeOnboarding({
+        onboardingDate: '2026-12-01',
+        cycleStartDay: 1,
+        openingCashPaise: 50000,
+        openingUpiPaise: 100000,
+      });
+      extSeed.logTransaction({
+        type: 'expense',
+        bucket: 'upi',
+        category: 'groceries',
+        amountPaise: 22000,
+        effectiveDate: '2026-12-15',
+        note: 'External tab grocery',
+      });
+      const extValidRaw = extSeed.exportBackup();
+      window.localStorage.setItem(STORAGE_KEYS.PRIMARY, extValidRaw);
+      toastRegion.textContent = '';
+      dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY, newValue: extValidRaw });
+      assertEqual(store.getBalances().upi, 78000, 'Valid external PRIMARY update must sync balances');
+      assert(Boolean(document.querySelector('.toast--info')), 'Valid cross-tab sync must show info toast');
+      assertEqual(document.querySelector('.toast--danger'), null);
+
+      // 2. Corrupt external PRIMARY data enters quarantine and displays danger toast (NOT info)
+      window.localStorage.setItem(STORAGE_KEYS.PRIMARY, '{corrupt external json');
+      toastRegion.textContent = '';
+      dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY, newValue: '{corrupt external json' });
+      assertEqual(store.getStartupNotice()?.type, 'corrupt_quarantined');
+      assert(Boolean(document.querySelector('.toast--danger')), 'Corrupt external sync must show danger toast');
+      assertEqual(document.querySelector('.toast--info'), null, 'Corrupt sync must never show misleading info toast');
+
+      // 3. External legacy state hitting persistence warning displays warning toast (NOT info)
+      const v4State = JSON.parse(extValidRaw);
+      v4State.schemaVersion = 4;
+      delete v4State.recurringOccurrences;
+      const v4Raw = JSON.stringify(v4State);
+      window.localStorage.setItem(STORAGE_KEYS.PRIMARY, v4Raw);
+      const origSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) {
+        if (this === window.localStorage && k === STORAGE_KEYS.PRIMARY) {
+          throw new DOMException('Simulated QuotaExceededError', 'QuotaExceededError');
+        }
+        return origSetItem.call(this, k, v);
+      };
+      try {
+        toastRegion.textContent = '';
+        dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY, newValue: v4Raw });
+        assertEqual(store.getStartupNotice()?.type, 'migration_persistence_failed');
+        assert(Boolean(document.querySelector('.toast--warning')), 'Persistence warning sync must show warning toast');
+        assertEqual(document.querySelector('.toast--info'), null);
+      } finally {
+        Storage.prototype.setItem = origSetItem;
+      }
+
+      // 4. Storage unavailable (SecurityError on getItem) displays danger toast cleanly
+      const origGetItem = Storage.prototype.getItem;
+      Storage.prototype.getItem = function (k) {
+        if (this === window.localStorage && k === STORAGE_KEYS.PRIMARY) {
+          throw new DOMException('Blocked storage read', 'SecurityError');
+        }
+        return origGetItem.call(this, k);
+      };
+      try {
+        toastRegion.textContent = '';
+        dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY });
+        assertEqual(store.getStartupNotice()?.type, 'storage_unavailable');
+        assert(Boolean(document.querySelector('.toast--danger')), 'Storage unavailable sync must show danger toast');
+        assertEqual(document.querySelector('.toast--info'), null);
+      } finally {
+        Storage.prototype.getItem = origGetItem;
+      }
+
+      // Restore valid loaded state, then verify 5 & 8: event.key === null (localStorage.clear())
+      window.localStorage.setItem(STORAGE_KEYS.PRIMARY, extValidRaw);
+      dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY, newValue: extValidRaw });
+      assertEqual(store.getState().onboardingCompleted, true);
+
+      window.localStorage.clear();
+      toastRegion.textContent = '';
+      dispatchStorageSync({ key: null, newValue: null, storageArea: window.localStorage });
+      assertEqual(store.getState().onboardingCompleted, false, 'key === null clear must reset in-memory state to fresh');
+      assertEqual(window.localStorage.getItem(STORAGE_KEYS.PRIMARY), null, 'Clear sync must never overwrite cleared storage');
+      assert(Boolean(document.querySelector('.toast--warning')), 'Clear sync must show warning toast');
+      assertEqual(document.querySelector('.toast--info'), null);
+    } finally {
+      cleanup();
+    }
+
+    // 9. Lifecycle cleanup: after app.destroy(), storage events no longer reload or toast
+    const postDestroyStore = createStore({ getToday: () => today });
+    const h2 = mountUiTestHarness(postDestroyStore);
+    h2.cleanup();
+    const regionAfterDestroy = document.getElementById('toast-region');
+    if (regionAfterDestroy) regionAfterDestroy.textContent = '';
+    const freshSeed = createStore({ storage: createMemoryStorage(), getToday: () => today });
+    freshSeed.init();
+    freshSeed.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 40000 });
+    window.localStorage.setItem(STORAGE_KEYS.PRIMARY, freshSeed.exportBackup());
+    dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY });
+    assertEqual(postDestroyStore.getState().onboardingCompleted, false, 'Destroyed app must remove storage listener');
+
+    // 10. Existing in-memory storage harnesses remain isolated from window.localStorage events
+    const memStore = createStore({ storage: createMemoryStorage(), getToday: () => today });
+    memStore.init();
+    memStore.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 10000 });
+    const hMem = mountUiTestHarness(memStore);
+    try {
+      const toastRegion = document.getElementById('toast-region');
+      toastRegion.textContent = '';
+      dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY, storageArea: window.localStorage });
+      dispatchStorageSync({ key: null, storageArea: window.localStorage });
+      assertEqual(memStore.getState().onboardingCompleted, true, 'Memory-backed store must ignore window.localStorage events');
+      assertEqual(memStore.getBalances().cash, 10000);
+      assertEqual(toastRegion.children.length, 0);
+    } finally {
+      hMem.cleanup();
+    }
+  } finally {
+    window.localStorage.clear();
+    for (const [k, v] of savedLocalSnapshot.entries()) {
+      window.localStorage.setItem(k, v);
+    }
+  }
+});
+
+test('phase4c batch2 L1-2: Settings CSV Import clears stale state, prevents re-entrancy, persists errors, and preserves atomicity', async () => {
+  if (typeof document === 'undefined') return;
+
+  const today = '2026-12-30';
+  const backing = createMemoryStorage();
+  let simulateConcurrentConflict = false;
+  let readCalls = 0;
+  let externalTabRaw = null;
+
+  const storage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) {
+      if (k === STORAGE_KEYS.PRIMARY && simulateConcurrentConflict) {
+        readCalls += 1;
+        if (readCalls >= 2 && externalTabRaw) {
+          backing.setItem(STORAGE_KEYS.PRIMARY, externalTabRaw);
+        }
+      }
+      return backing.getItem(k);
+    },
+    setItem(k, v) { backing.setItem(k, v); },
+    removeItem(k) { backing.removeItem(k); },
+  };
+
+  const store = createStore({ storage, getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 200000,
+  });
+
+  const header = 'id,effectiveDate,periodKey,type,categoryOrDetail,bucket,fromBucket,toBucket,amountINR,amountPaise,note';
+  const makeCsv = (rows) => [header, ...rows].join('\r\n');
+  const rowValid1 = 'csv_u1,2026-12-10,2026-12-01,expense,food_mess,upi,,,150.00,15000,Lunch CSV';
+  const rowValid2 = 'csv_u2,2026-12-11,2026-12-01,expense,travel,cash,,,50.00,5000,Auto CSV';
+  const rowValid3 = 'csv_u3,2026-12-12,2026-12-01,income,freelance,upi,,,300.00,30000,Gig CSV';
+  const rowClosed = 'csv_closed,2026-11-15,2026-11-01,expense,food_mess,upi,,,100.00,10000,Closed row';
+
+  function selectCsvFile(inputEl, fileObj) {
+    Object.defineProperty(inputEl, 'files', {
+      configurable: true,
+      get: () => (fileObj ? [fileObj] : []),
+    });
+    if (fileObj) {
+      Object.defineProperty(inputEl, 'value', {
+        configurable: true,
+        writable: true,
+        value: `C:\\fakepath\\${fileObj.name}`,
+      });
+    }
+    inputEl.dispatchEvent(new Event('change'));
+  }
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('settings');
+    const getCsvInput = () => document.getElementById('import-csv-input');
+    const getConfirmBtn = () =>
+      Array.from(document.querySelectorAll('.settings-card .confirm-box button')).find((b) =>
+        b.textContent.includes('Confirm Import')
+      );
+    const getCancelBtn = () =>
+      Array.from(document.querySelectorAll('.settings-card .confirm-box button')).find(
+        (b) => b.textContent.trim() === 'Cancel'
+      );
+    const getCsvConfirmBox = () =>
+      Array.from(document.querySelectorAll('.settings-card .confirm-box')).find((box) =>
+        box.textContent.includes('CSV Transaction Import Preview')
+      );
+    const getVisibleCsvErr = () =>
+      Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find(
+        (el) => !el.hidden && el.textContent.trim().length > 0
+      );
+
+    // 1 & 2. Failed confirmation clears stale pending CSV content, resets input.value, and preserves error across re-renders
+    const csv1Text = makeCsv([rowValid1]);
+    selectCsvFile(getCsvInput(), { name: 'dup.csv', text: async () => csv1Text });
+    await flushUiMicrotasks();
+    assert(Boolean(getCsvConfirmBox()) && !getCsvConfirmBox().hidden);
+
+    // Insert conflicting entry ID into backing storage (simulating cross-tab write) before clicking Confirm Import
+    const preConflictStore = createStore({ storage: createMemoryStorage(), getToday: () => today });
+    preConflictStore.init();
+    await preConflictStore.restoreCompleteBackup(backing.getItem(STORAGE_KEYS.PRIMARY));
+    preConflictStore.importTransactionsFromCSV(csv1Text);
+    backing.setItem(STORAGE_KEYS.PRIMARY, preConflictStore.exportBackup());
+
+    const confirmBtn1 = getConfirmBtn();
+    confirmBtn1.click();
+    assert(Boolean(getVisibleCsvErr()), 'Failed CSV confirm must show error alert');
+    assertEqual(getCsvInput().value, '', 'Failed CSV confirm must reset file input value');
+    assert(
+      !getCsvConfirmBox() || getCsvConfirmBox().hidden,
+      'Failed CSV confirm must hide confirm box'
+    );
+
+    // Re-clicking stale confirm button reference must NOT re-attempt import
+    const errTextAfterFail = getVisibleCsvErr().textContent;
+    document.getElementById('toast-region').textContent = '';
+    confirmBtn1.click();
+    assertEqual(document.querySelector('.toast--danger'), null, 'Stale confirm click must no-op cleanly');
+
+    // 8. CSV error must survive Settings re-render
+    app.render();
+    assert(Boolean(getVisibleCsvErr()), 'CSV error must persist across Settings re-render');
+    assertEqual(getVisibleCsvErr().textContent, errTextAfterFail);
+
+    // 3. Cancel clears pending content and resets file input
+    const csv2Text = makeCsv([rowValid2]);
+    selectCsvFile(getCsvInput(), { name: 'cancel.csv', text: async () => csv2Text });
+    await flushUiMicrotasks();
+    assertEqual(getVisibleCsvErr(), undefined, 'Selecting new CSV must clear prior CSV error');
+    const cancelBtn = getCancelBtn();
+    const staleConfirmAfterCancel = getConfirmBtn();
+    cancelBtn.click();
+    assertEqual(getCsvConfirmBox().hidden, true);
+    assertEqual(getCsvInput().value, '');
+    staleConfirmAfterCancel.click();
+    assertEqual(store.getBalances().cash, 50000, 'Cancelled pending CSV must never import');
+
+    // 4. Empty file selection clears previous selection state cleanly
+    selectCsvFile(getCsvInput(), { name: 'preempty.csv', text: async () => csv2Text });
+    await flushUiMicrotasks();
+    assertEqual(getCsvConfirmBox().hidden, false);
+    const staleConfirmAfterEmpty = getConfirmBtn();
+    selectCsvFile(getCsvInput(), null);
+    assertEqual(getCsvConfirmBox().hidden, true);
+    staleConfirmAfterEmpty.click();
+    assertEqual(store.getBalances().cash, 50000, 'Empty selection must clear pending CSV content');
+
+    // 6 & 7. Slow file.text() cannot override newer selection or reopen after Cancel
+    let resolveSlow1;
+    const slowFile1 = {
+      name: 'slow1.csv',
+      text: () => new Promise((r) => { resolveSlow1 = r; }),
+    };
+    selectCsvFile(getCsvInput(), slowFile1);
+    selectCsvFile(getCsvInput(), { name: 'fast2.csv', text: async () => makeCsv([rowValid2]) });
+    await flushUiMicrotasks();
+    assert(getCsvConfirmBox().textContent.includes('fast2.csv'));
+    resolveSlow1(makeCsv([rowValid3]));
+    await flushUiMicrotasks();
+    assert(
+      getCsvConfirmBox().textContent.includes('fast2.csv') && !getCsvConfirmBox().textContent.includes('slow1.csv'),
+      'Slow file.text() must never overwrite newer file selection'
+    );
+
+    // Cancel while slow file.text() is pending must prevent stale confirm box from reopening
+    let resolveSlow2;
+    const slowFile2 = {
+      name: 'slow_cancel.csv',
+      text: () => new Promise((r) => { resolveSlow2 = r; }),
+    };
+    getCancelBtn().click();
+    selectCsvFile(getCsvInput(), slowFile2);
+    selectCsvFile(getCsvInput(), null);
+    resolveSlow2(makeCsv([rowValid3]));
+    await flushUiMicrotasks();
+    assertEqual(getCsvConfirmBox().hidden, true, 'Pending file.text() resolved after clear/cancel must stay hidden');
+
+    // 5. Rapid repeated confirmation cannot trigger duplicate imports
+    const upiBeforeRapid = store.getBalances().upi;
+    const ledgerCountBeforeRapid = store.getState().ledger.length;
+    selectCsvFile(getCsvInput(), { name: 'rapid.csv', text: async () => makeCsv([rowValid3]) });
+    await flushUiMicrotasks();
+    const rapidBtn = getConfirmBtn();
+    rapidBtn.click();
+    rapidBtn.click();
+    assertEqual(store.getBalances().upi, upiBeforeRapid + 30000);
+    assertEqual(store.getState().ledger.length, ledgerCountBeforeRapid + 1);
+
+    // 9. CONCURRENT_STORAGE_WRITE shows actionable feedback and clears stale input
+    const otherBacking = createMemoryStorage();
+    otherBacking.setItem(STORAGE_KEYS.PRIMARY, backing.getItem(STORAGE_KEYS.PRIMARY));
+    const otherStore = createStore({ storage: otherBacking, getToday: () => today });
+    otherStore.init();
+    otherStore.logTransaction({
+      type: 'expense',
+      bucket: 'cash',
+      category: 'travel',
+      amountPaise: 2000,
+      effectiveDate: today,
+      note: 'Concurrent tab entry',
+    });
+    externalTabRaw = otherBacking.getItem(STORAGE_KEYS.PRIMARY);
+
+    const rowFresh = 'csv_u4,2026-12-13,2026-12-01,expense,travel,cash,,,40.00,4000,Fresh CSV';
+    selectCsvFile(getCsvInput(), { name: 'conflict.csv', text: async () => makeCsv([rowFresh]) });
+    await flushUiMicrotasks();
+
+    readCalls = 0;
+    simulateConcurrentConflict = true;
+    document.getElementById('toast-region').textContent = '';
+    getConfirmBtn().click();
+    simulateConcurrentConflict = false;
+
+    const conflictErr = getVisibleCsvErr();
+    assert(
+      conflictErr && /another tab|concurrent/i.test(conflictErr.textContent),
+      'CONCURRENT_STORAGE_WRITE must display actionable cross-tab conflict feedback'
+    );
+    assertEqual(getCsvInput().value, '');
+    assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), externalTabRaw, 'Concurrent external storage must remain preserved');
+
+    // 10 & 11. Whole-file atomicity and closed-period protection remain intact
+    const mixedAtomicCsv = makeCsv([
+      'csv_ok_atomic,2026-12-14,2026-12-01,expense,travel,cash,,,25.00,2500,Valid row',
+      rowClosed,
+    ]);
+    assertThrows(
+      () => parseAndValidateCSVImport(mixedAtomicCsv, store.getState(), { today }),
+      'Mixed active + closed-period CSV must reject whole file atomically'
+    );
+    assertThrows(
+      () => store.importTransactionsFromCSV(mixedAtomicCsv),
+      'Closed-period CSV import must continue throwing'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
 export async function runFoundationTests() {
   const results = [];
   let passed = 0;

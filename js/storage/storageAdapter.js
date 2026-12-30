@@ -156,12 +156,87 @@ export function createStorageAdapter(backend = undefined) {
 
     /**
      * Saves a pre-migration backup for older schema versions.
+     * Deduplicates exact raw payloads and avoids overwriting distinct payloads
+     * written within the same millisecond.
      * @param {number} oldVersion
      * @param {string} rawPayload
+     * @returns {string} The storage key holding the backup
      */
     saveMigrationBackup(oldVersion, rawPayload) {
-      const key = `${STORAGE_KEYS.MIGRATION_BACKUP_PREFIX}${oldVersion}_${Date.now()}`;
+      const prefix = STORAGE_KEYS.MIGRATION_BACKUP_PREFIX;
+      for (let i = 0; i < resolvedBackend.length; i += 1) {
+        const existingKey = resolvedBackend.key(i);
+        if (typeof existingKey === 'string' && existingKey.startsWith(prefix)) {
+          if (resolvedBackend.getItem(existingKey) === rawPayload) {
+            return existingKey;
+          }
+        }
+      }
+
+      const baseKey = `${prefix}${oldVersion}_${Date.now()}`;
+      let key = baseKey;
+      let suffix = 1;
+      while (resolvedBackend.getItem(key) !== null) {
+        key = `${baseKey}_${suffix}`;
+        suffix += 1;
+      }
       resolvedBackend.setItem(key, rawPayload);
+      return key;
+    },
+
+    /**
+     * Prunes older migration backups, keeping at most `maxCount` entries
+     * sorted by numeric timestamp descending while always preserving `preserveKey`.
+     * @param {string | null} [preserveKey]
+     * @param {number} [maxCount]
+     */
+    pruneMigrationBackups(preserveKey = null, maxCount = 3) {
+      const prefix = STORAGE_KEYS.MIGRATION_BACKUP_PREFIX;
+      const keys = [];
+      for (let i = 0; i < resolvedBackend.length; i += 1) {
+        const k = resolvedBackend.key(i);
+        if (typeof k === 'string' && k.startsWith(prefix)) {
+          keys.push(k);
+        }
+      }
+      if (keys.length <= maxCount) return;
+
+      function parseBackupSortMeta(key) {
+        const rest = key.slice(prefix.length);
+        const parts = rest.split('_');
+        const ts = Number(parts[1]);
+        const seq = parts.length > 2 ? Number(parts[2]) : 0;
+        return {
+          ts: Number.isFinite(ts) ? ts : -1,
+          seq: Number.isFinite(seq) ? seq : 0,
+        };
+      }
+
+      keys.sort((a, b) => {
+        const ma = parseBackupSortMeta(a);
+        const mb = parseBackupSortMeta(b);
+        if (mb.ts !== ma.ts) return mb.ts - ma.ts;
+        if (mb.seq !== ma.seq) return mb.seq - ma.seq;
+        return b.localeCompare(a);
+      });
+
+      const keep = new Set();
+      if (preserveKey && keys.includes(preserveKey)) {
+        keep.add(preserveKey);
+      }
+      for (const k of keys) {
+        if (keep.size >= maxCount) break;
+        keep.add(k);
+      }
+      for (const k of keys) {
+        if (!keep.has(k)) {
+          try {
+            resolvedBackend.removeItem(k);
+          } catch {
+            // Best-effort cleanup after primary state is already persisted.
+          }
+        }
+      }
     },
 
     /**

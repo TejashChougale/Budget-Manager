@@ -712,21 +712,101 @@ export function renderSettingsView(
     accept: '.csv,text/csv',
     className: 'sr-only',
   });
-  const csvError = el('div', { className: 'form-error', role: 'alert', hidden: true });
+  const csvError = el(
+    'div',
+    { className: 'form-error', role: 'alert', hidden: !settingsUiState.csvError },
+    settingsUiState.csvError || ''
+  );
   const csvConfirmBox = el('div', { className: 'confirm-box', hidden: true });
   let pendingCsvText = null;
+  let isImportingCsv = false;
+  let csvReadSeq = 0;
 
   csvInput.addEventListener('change', async () => {
+    const seq = ++csvReadSeq;
+    settingsUiState.csvError = null;
     csvError.hidden = true;
+    csvError.textContent = '';
+    pendingCsvText = null;
     csvConfirmBox.hidden = true;
     const file = csvInput.files?.[0];
-    if (!file) return;
+    if (!file) {
+      csvInput.value = '';
+      return;
+    }
 
     try {
       const text = await file.text();
+      if (seq !== csvReadSeq || !csvInput.isConnected) {
+        return;
+      }
       const preview = parseAndValidateCSVImport(text, store.getState(), { today: store.getToday() });
       pendingCsvText = text;
       csvConfirmBox.textContent = '';
+      let cancelCsvBtn = null;
+      const confirmCsvBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn--sm btn--primary',
+          onClick: () => {
+            if (isImportingCsv || !pendingCsvText) return;
+            isImportingCsv = true;
+            settingsUiState.csvError = null;
+            csvError.hidden = true;
+            confirmCsvBtn.disabled = true;
+            confirmCsvBtn.textContent = 'Importing...';
+            if (cancelCsvBtn) cancelCsvBtn.disabled = true;
+            csvInput.disabled = true;
+            try {
+              const res = store.importTransactionsFromCSV(pendingCsvText);
+              pendingCsvText = null;
+              csvInput.value = '';
+              csvConfirmBox.hidden = true;
+              showToast(`Imported ${res.importedCount} CSV transactions.`, 'success');
+            } catch (err) {
+              const isConflict = err?.code === 'CONCURRENT_STORAGE_WRITE';
+              const msg = isConflict
+                ? 'CSV import aborted: another tab modified your data. This tab has synced to the latest data; review it before importing again.'
+                : `CSV import failed: ${err?.message || 'Unable to import CSV.'}`;
+              pendingCsvText = null;
+              csvInput.value = '';
+              settingsUiState.csvError = msg;
+              showToast(msg, 'danger');
+              if (csvError.isConnected) {
+                csvError.textContent = msg;
+                csvError.hidden = false;
+                csvConfirmBox.hidden = true;
+              } else {
+                onSettingsUiChange?.();
+              }
+            } finally {
+              isImportingCsv = false;
+              if (confirmCsvBtn.isConnected) {
+                confirmCsvBtn.disabled = false;
+                confirmCsvBtn.textContent = `Confirm Import ${preview.rowCount} Transactions`;
+                if (cancelCsvBtn) cancelCsvBtn.disabled = false;
+                csvInput.disabled = false;
+              }
+            }
+          },
+        },
+        `Confirm Import ${preview.rowCount} Transactions`
+      );
+      cancelCsvBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn--sm btn--ghost',
+          onClick: () => {
+            csvReadSeq += 1;
+            pendingCsvText = null;
+            csvInput.value = '';
+            csvConfirmBox.hidden = true;
+          },
+        },
+        'Cancel'
+      );
       csvConfirmBox.append(
         el(
           'strong',
@@ -743,49 +823,18 @@ export function renderSettingsView(
           { className: 'tabular' },
           `Net wallet change: Cash ${formatPaiseINR(preview.deltaBalances.cash)} · UPI ${formatPaiseINR(preview.deltaBalances.upi)} · Savings ${formatPaiseINR(preview.deltaBalances.savings)}`
         ),
-        el(
-          'div',
-          { className: 'confirm-box__actions' },
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn--sm btn--primary',
-              onClick: () => {
-                try {
-                  const res = store.importTransactionsFromCSV(pendingCsvText);
-                  pendingCsvText = null;
-                  csvInput.value = '';
-                  showToast(`Imported ${res.importedCount} CSV transactions.`, 'success');
-                } catch (err) {
-                  csvError.textContent = `CSV import failed: ${err.message}`;
-                  csvError.hidden = false;
-                  csvConfirmBox.hidden = true;
-                }
-              },
-            },
-            `Confirm Import ${preview.rowCount} Transactions`
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn--sm btn--ghost',
-              onClick: () => {
-                pendingCsvText = null;
-                csvInput.value = '';
-                csvConfirmBox.hidden = true;
-              },
-            },
-            'Cancel'
-          )
-        )
+        el('div', { className: 'confirm-box__actions' }, confirmCsvBtn, cancelCsvBtn)
       );
       csvConfirmBox.hidden = false;
     } catch (err) {
+      if (seq !== csvReadSeq || !csvInput.isConnected) {
+        return;
+      }
       pendingCsvText = null;
       csvInput.value = '';
-      csvError.textContent = `CSV validation failed: ${err.message}`;
+      const msg = `CSV validation failed: ${err?.message || 'Invalid CSV file.'}`;
+      settingsUiState.csvError = msg;
+      csvError.textContent = msg;
       csvError.hidden = false;
     }
   });

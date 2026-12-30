@@ -255,10 +255,11 @@ export function createStore(options = {}) {
       ? `Migrated schema v${SCHEMA_VERSION} compatibility data`
       : `Migrated from schema v${migratedFromVersion}`;
     let backupSaved = false;
+    let backupKey = null;
     let primarySaved = false;
     let persistenceError = null;
     try {
-      adapter.saveMigrationBackup(backupVersion, rawPayload);
+      backupKey = adapter.saveMigrationBackup(backupVersion, rawPayload);
       backupSaved = true;
       lastPersistedRaw = adapter.savePrimaryState(migrated);
       primarySaved = true;
@@ -279,6 +280,10 @@ export function createStore(options = {}) {
         message: `${sourceLabel} in memory, but saving the ${stageLabel} failed (${persistenceError?.message || 'storage write error'}). Original stored data is preserved and edits are locked until persistence is resolved.`,
       };
       return { persisted: false, notice: startupNotice };
+    }
+
+    if (typeof adapter.pruneMigrationBackups === 'function') {
+      adapter.pruneMigrationBackups(backupKey, 3);
     }
 
     migrationPersistenceBlocked = false;
@@ -2477,6 +2482,9 @@ export function createStore(options = {}) {
     skipRecurringOccurrence,
     getRecurringCoordinationCapabilities,
     getToday,
+    getStorageBackend() {
+      return storage;
+    },
     getState() {
       return structuredClone(currentState);
     },
