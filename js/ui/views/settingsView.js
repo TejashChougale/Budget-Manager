@@ -598,17 +598,26 @@ export function renderSettingsView(
   const restoreConfirmBox = el('div', { className: 'confirm-box', hidden: true });
   let pendingBackupText = null;
   let isRestoring = false;
+  let restoreReadSeq = 0;
 
   restoreInput.addEventListener('change', async () => {
+    const seq = ++restoreReadSeq;
     settingsUiState.restoreError = null;
     restoreError.hidden = true;
     restoreError.textContent = '';
+    pendingBackupText = null;
     restoreConfirmBox.hidden = true;
     const file = restoreInput.files?.[0];
-    if (!file) return;
+    if (!file) {
+      restoreInput.value = '';
+      return;
+    }
 
     try {
       const text = await file.text();
+      if (seq !== restoreReadSeq || !restoreInput.isConnected) {
+        return;
+      }
       const preview = previewBackupJSON(text, { today: store.getToday() });
       pendingBackupText = text;
       restoreConfirmBox.textContent = '';
@@ -637,10 +646,8 @@ export function renderSettingsView(
               const msg = isConflict
                 ? 'Restore aborted: another tab modified your data. This tab has synced to the latest data; review it before restoring again.'
                 : `Restore failed: ${err?.message || 'Unable to restore backup.'}`;
-              if (isConflict) {
-                pendingBackupText = null;
-                restoreInput.value = '';
-              }
+              pendingBackupText = null;
+              restoreInput.value = '';
               settingsUiState.restoreError = msg;
               showToast(msg, 'danger');
               if (restoreError.isConnected) {
@@ -669,6 +676,7 @@ export function renderSettingsView(
           type: 'button',
           className: 'btn btn--sm btn--ghost',
           onClick: () => {
+            restoreReadSeq += 1;
             pendingBackupText = null;
             restoreInput.value = '';
             restoreConfirmBox.hidden = true;
@@ -696,6 +704,9 @@ export function renderSettingsView(
       );
       restoreConfirmBox.hidden = false;
     } catch (err) {
+      if (seq !== restoreReadSeq || !restoreInput.isConnected) {
+        return;
+      }
       pendingBackupText = null;
       restoreInput.value = '';
       const msg = `Backup validation failed: ${err?.message || 'Invalid backup file.'}`;

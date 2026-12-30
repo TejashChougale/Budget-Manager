@@ -739,13 +739,29 @@ export function mountApp({
                   type: 'button',
                   className: 'btn btn--xs btn--secondary',
                   onClick: () => {
-                    const blob = new Blob([quarantined.rawPayload], { type: 'application/json' });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = `budget-manager-corrupt-${store.getToday()}.json`;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    let url = null;
+                    try {
+                      const blob = new Blob([quarantined.rawPayload], { type: 'application/json' });
+                      url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `budget-manager-corrupt-${store.getToday()}.json`;
+                      a.click();
+                      showToast('Quarantined data downloaded.', 'success');
+                    } catch (err) {
+                      showToast(
+                        `Unable to download quarantined data: ${err?.message || 'download failed.'}`,
+                        'danger'
+                      );
+                    } finally {
+                      if (url) {
+                        try {
+                          URL.revokeObjectURL(url);
+                        } catch {
+                          // Best-effort URL cleanup.
+                        }
+                      }
+                    }
                   },
                 },
                 'Download Quarantined Data'

@@ -21209,6 +21209,177 @@ test('phase4c batch4 M2-3: window focus synchronizes after midnight without dupl
   }
 });
 
+test('phase4c batch5 restore: Settings JSON Restore prevents async file.text() races and clears stale state on cancel, empty pick, and failure', async () => {
+  if (typeof document === 'undefined') return;
+
+  const today = '2026-12-30';
+  const backing = createMemoryStorage();
+  let failPrimaryWrites = false;
+  const storage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) { return backing.getItem(k); },
+    setItem(k, v) {
+      if (failPrimaryWrites && k === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('Simulated quota error', 'QuotaExceededError');
+      }
+      backing.setItem(k, v);
+    },
+    removeItem(k) { backing.removeItem(k); },
+  };
+
+  const store = createStore({ storage, getToday: () => today });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 100000 });
+
+  const seedA = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  seedA.init();
+  seedA.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 222200 });
+  const backupA = seedA.exportBackup();
+
+  const seedB = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  seedB.init();
+  seedB.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 333300 });
+  const backupB = seedB.exportBackup();
+
+  function selectBackupFile(inputEl, fileObj) {
+    Object.defineProperty(inputEl, 'files', {
+      configurable: true,
+      get: () => (fileObj ? [fileObj] : []),
+    });
+    if (fileObj) {
+      Object.defineProperty(inputEl, 'value', {
+        configurable: true,
+        writable: true,
+        value: `C:\\fakepath\\${fileObj.name}`,
+      });
+    }
+    inputEl.dispatchEvent(new Event('change'));
+  }
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('settings');
+    const getRestoreInput = () => document.getElementById('restore-file-input');
+    const getRestoreConfirmBox = () =>
+      Array.from(document.querySelectorAll('.settings-card .confirm-box')).find((box) =>
+        box.textContent.includes('Backup Preview:')
+      );
+    const getConfirmRestoreBtn = () =>
+      Array.from(document.querySelectorAll('.settings-card .confirm-box button')).find((b) =>
+        b.textContent.includes('Confirm Replace Data')
+      );
+    const getCancelRestoreBtn = () =>
+      Array.from(document.querySelectorAll('.settings-card .confirm-box button')).find(
+        (b) => b.textContent.trim() === 'Cancel'
+      );
+    const getVisibleRestoreErr = () =>
+      Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find(
+        (el) => !el.hidden && el.textContent.trim().length > 0
+      );
+
+    // 1. Slow file.text() must never overwrite newer backup selection
+    let resolveSlowA;
+    selectBackupFile(getRestoreInput(), {
+      name: 'slowA.json',
+      text: () => new Promise((r) => { resolveSlowA = r; }),
+    });
+    selectBackupFile(getRestoreInput(), {
+      name: 'fastB.json',
+      text: async () => backupB,
+    });
+    await flushUiMicrotasks();
+    assert(getRestoreConfirmBox()?.textContent.includes('fastB.json'), 'Fast selection must open confirm preview');
+
+    resolveSlowA(backupA);
+    await flushUiMicrotasks();
+    assert(
+      getRestoreConfirmBox()?.textContent.includes('fastB.json') &&
+        !getRestoreConfirmBox()?.textContent.includes('slowA.json'),
+      'Slow file.text() must never overwrite newer JSON backup selection'
+    );
+
+    // 2. Cancel while slow file.text() is pending prevents stale confirm box from reopening
+    let resolveSlowCancel;
+    getCancelRestoreBtn().click();
+    selectBackupFile(getRestoreInput(), {
+      name: 'slowCancel.json',
+      text: () => new Promise((r) => { resolveSlowCancel = r; }),
+    });
+    selectBackupFile(getRestoreInput(), null);
+    resolveSlowCancel(backupA);
+    await flushUiMicrotasks();
+    assert(
+      !getRestoreConfirmBox() || getRestoreConfirmBox().hidden,
+      'Pending backup file.text() resolved after empty selection/cancel must stay hidden'
+    );
+
+    // 3. Non-conflict restore failure clears pendingBackupText and restoreInput.value
+    selectBackupFile(getRestoreInput(), {
+      name: 'failA.json',
+      text: async () => backupA,
+    });
+    await flushUiMicrotasks();
+    assert(!getRestoreConfirmBox().hidden);
+
+    failPrimaryWrites = true;
+    const confirmBtn1 = getConfirmRestoreBtn();
+    confirmBtn1.click();
+    for (let i = 0; i < 30 && !getVisibleRestoreErr(); i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    failPrimaryWrites = false;
+
+    assert(Boolean(getVisibleRestoreErr()), 'Failed restore must display error alert');
+    assertEqual(getRestoreInput().value, '', 'Failed restore must reset file input value');
+    assertEqual(getRestoreConfirmBox().hidden, true, 'Failed restore must hide confirm box');
+
+    // Re-clicking stale confirm button must be a no-op
+    document.getElementById('toast-region').textContent = '';
+    confirmBtn1.click();
+    await flushUiMicrotasks();
+    assertEqual(document.querySelector('.toast--danger'), null, 'Stale restore confirm click must no-op');
+    assertEqual(store.getBalances().upi, 100000, 'Failed restore must preserve original balances');
+  } finally {
+    cleanup();
+  }
+});
+
+test('phase4c batch5 quarantine download: Download Quarantined Data handles URL/download failure gracefully', () => {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+
+  const backing = createMemoryStorage();
+  backing.setItem(STORAGE_KEYS.PRIMARY, '{corrupt json');
+  const store = createStore({ storage: backing, getToday: () => '2026-12-30' });
+
+  const origCreateObjectURL = URL.createObjectURL;
+  let unhandledErrors = 0;
+  const onErr = () => { unhandledErrors += 1; };
+  window.addEventListener('error', onErr);
+
+  const { cleanup } = mountUiTestHarness(store);
+  try {
+    const dlBtn = Array.from(document.querySelectorAll('.notice-banner button')).find((b) =>
+      b.textContent.includes('Download Quarantined Data')
+    );
+    assert(Boolean(dlBtn), 'Quarantine recovery banner must render download button');
+
+    URL.createObjectURL = () => {
+      throw new Error('Simulated blob URL failure');
+    };
+    document.getElementById('toast-region').textContent = '';
+    dlBtn.click();
+
+    assert(Boolean(document.querySelector('.toast--danger')), 'Quarantine download failure must show danger toast');
+    assertEqual(unhandledErrors, 0, 'Quarantine download failure must not emit unhandled window error');
+  } finally {
+    URL.createObjectURL = origCreateObjectURL;
+    window.removeEventListener('error', onErr);
+    cleanup();
+  }
+});
+
 export async function runFoundationTests() {
   const results = [];
   let passed = 0;
