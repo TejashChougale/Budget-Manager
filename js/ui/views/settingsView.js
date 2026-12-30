@@ -839,6 +839,22 @@ export function renderSettingsView(
     }
   });
 
+  function runCsvExportAction(generateCsv, filename, successMessage) {
+    settingsUiState.csvError = null;
+    csvError.hidden = true;
+    csvError.textContent = '';
+    try {
+      const csv = generateCsv();
+      downloadBlob(csv, 'text/csv;charset=utf-8', filename);
+      showToast(successMessage, 'success');
+    } catch (err) {
+      const msg = `CSV export failed: ${err?.message || 'Unable to generate or download ledger CSV.'}`;
+      showToast(msg, 'danger');
+      csvError.textContent = msg;
+      csvError.hidden = false;
+    }
+  }
+
   const backupCard = el(
     'section',
     { className: 'glass-card settings-card card-accent--teal' },
@@ -945,22 +961,31 @@ export function renderSettingsView(
             type: 'button',
             className: 'btn btn--secondary',
             onClick: () => {
-              csvError.hidden = true;
-              csvError.textContent = '';
-              try {
-                const csv = store.exportCSV();
-                downloadBlob(csv, 'text/csv;charset=utf-8', `budget-manager-ledger-${store.getToday()}.csv`);
-                showToast('Ledger CSV downloaded.', 'success');
-              } catch (err) {
-                const msg = `CSV export failed: ${err?.message || 'Unable to generate or download ledger CSV.'}`;
-                showToast(msg, 'danger');
-                csvError.textContent = msg;
-                csvError.hidden = false;
-              }
+              runCsvExportAction(
+                () => store.exportCSV(),
+                `budget-manager-ledger-${store.getToday()}.csv`,
+                'Ledger CSV downloaded.'
+              );
             },
           },
           createIcon('download', 16),
           'Export CSV'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn--secondary',
+            onClick: () => {
+              runCsvExportAction(
+                () => store.exportImportableCSV(),
+                `budget-manager-importable-${store.getToday()}.csv`,
+                'Importable ledger CSV downloaded.'
+              );
+            },
+          },
+          createIcon('download', 16),
+          'Export Importable CSV'
         ),
       el(
         'label',

@@ -8,6 +8,7 @@ import {
 } from '../domain/constants.js';
 import { isValidCivilDate } from '../domain/dates.js';
 import { parseINRToPaise, toSafePaiseNumber } from '../domain/money.js';
+import { getActivePeriod } from '../domain/periods.js';
 import { validateEntryMutation, validateStateInvariants } from '../domain/validation.js';
 import { migrateState } from './migrations.js';
 
@@ -60,15 +61,19 @@ function paiseToPlainINRDecimal(paise) {
   return `${sign}${whole.toString()}.${rem}`;
 }
 
-/**
- * Exports ledger transactions to RFC-4180 CSV with BigInt INR conversion.
- * @param {object} state
- * @returns {string}
- */
-export function exportLedgerCSV(state) {
-  const header = EXPECTED_CSV_HEADERS.join(',');
+const IMPORTABLE_TRANSFER_KINDS = new Set(['internal', 'save', 'withdraw_savings']);
 
-  const ordered = sortLedgerChronologically(state.ledger || []);
+function isImportableCSVEntry(entry, activePeriodKey) {
+  if (!entry || !activePeriodKey || entry.periodKey !== activePeriodKey) return false;
+  if (entry.type === 'allowance' || entry.type === 'income' || entry.type === 'expense') {
+    return true;
+  }
+  return entry.type === 'transfer' && IMPORTABLE_TRANSFER_KINDS.has(entry.transferKind);
+}
+
+function formatLedgerCSVRows(entries) {
+  const header = EXPECTED_CSV_HEADERS.join(',');
+  const ordered = sortLedgerChronologically(entries || []);
   const rows = [header];
 
   for (const e of ordered) {
@@ -96,6 +101,31 @@ export function exportLedgerCSV(state) {
   }
 
   return rows.join('\r\n');
+}
+
+/**
+ * Exports ledger transactions to RFC-4180 CSV with BigInt INR conversion.
+ * @param {object} state
+ * @returns {string}
+ */
+export function exportLedgerCSV(state) {
+  return formatLedgerCSVRows(state.ledger || []);
+}
+
+/**
+ * Exports only active-period standalone transactions supported by CSV import
+ * (allowance, income, expense, and internal/save/withdraw_savings transfers).
+ * Excludes system-generated rows (opening_balance, rollover_sweep), fixed_expense,
+ * refunds, and closed-period entries.
+ * @param {object} state
+ * @returns {string}
+ */
+export function exportImportableLedgerCSV(state) {
+  const activePeriodKey = getActivePeriod(state)?.periodKey ?? null;
+  const importable = (state.ledger || []).filter((e) =>
+    isImportableCSVEntry(e, activePeriodKey)
+  );
+  return formatLedgerCSVRows(importable);
 }
 
 /**
@@ -230,19 +260,26 @@ export function parseAndValidateCSVImport(rawCsv, currentState, { today } = {}) 
 
     const [
       rawId,
-      effectiveDate,
-      periodKey,
-      type,
-      categoryOrDetail,
-      bucket,
-      fromBucket,
-      toBucket,
+      rawEffectiveDate,
+      rawPeriodKey,
+      rawType,
+      rawCategoryOrDetail,
+      rawBucket,
+      rawFromBucket,
+      rawToBucket,
       amountINR,
       amountPaiseStr,
       rawNote,
     ] = row;
 
     const id = rawId.trim();
+    const effectiveDate = rawEffectiveDate.trim();
+    const periodKey = rawPeriodKey.trim();
+    const type = rawType.trim();
+    const categoryOrDetail = rawCategoryOrDetail.trim();
+    const bucket = rawBucket.trim();
+    const fromBucket = rawFromBucket.trim();
+    const toBucket = rawToBucket.trim();
     if (!id || id.length > 100) {
       throw new TypeError(`CSV row ${lineNum}: invalid transaction id`);
     }

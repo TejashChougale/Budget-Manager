@@ -60,6 +60,7 @@ import {
 } from '../domain/validation.js';
 import {
   exportBackupJSON,
+  exportImportableLedgerCSV,
   exportLedgerCSV,
   parseAndValidateBackup,
   parseAndValidateCSVImport,
@@ -1631,6 +1632,10 @@ export function createStore(options = {}) {
     return exportLedgerCSV(currentState);
   }
 
+  function exportImportableCSV() {
+    return exportImportableLedgerCSV(currentState);
+  }
+
   function importTransactionsFromCSV(rawCsv) {
     return commitMutation(
       (draft, today) => {
@@ -2459,6 +2464,7 @@ export function createStore(options = {}) {
     updateSettings,
     exportBackup,
     exportCSV,
+    exportImportableCSV,
     importTransactionsFromCSV,
     restoreCompleteBackup,
     resetAllData,

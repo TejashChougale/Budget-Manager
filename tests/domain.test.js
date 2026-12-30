@@ -89,6 +89,7 @@ import {
   selectUpcomingRecurringOccurrences,
 } from '../js/state/selectors.js';
 import { createStore } from '../js/state/store.js';
+import * as backupApi from '../js/storage/backup.js';
 import { parseAndValidateBackup, parseAndValidateCSVImport, parseRFC4180CSV, previewBackupJSON } from '../js/storage/backup.js';
 import { createInitialAppState, migrateState } from '../js/storage/migrations.js';
 import { formatPaisePDF, generateMonthlyReportPdf } from '../js/storage/pdfReport.js';
@@ -20566,6 +20567,306 @@ test('phase4c batch2 L1-2: Settings CSV Import clears stale state, prevents re-e
   } finally {
     cleanup();
   }
+});
+
+test('phase4c batch3 L1-1: importable CSV export excludes system and closed rows while preserving full export and strict import', () => {
+  const s1 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-15' });
+  s1.init();
+  s1.completeOnboarding({
+    onboardingDate: '2026-11-10',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 200000,
+  });
+
+  // Closed period transaction (Nov)
+  s1.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 12000,
+    effectiveDate: '2026-11-15',
+    note: 'Closed Nov lunch',
+  });
+  s1.syncPeriodsToDate('2026-12-15');
+
+  // Fixed bill in active period (Dec)
+  s1.addFixedRule({
+    title: 'Internet',
+    category: 'utilities_recharge',
+    defaultAmountPaise: 50000,
+    dueDay: 5,
+    preferredBucket: 'upi',
+  });
+  const decBillInstId = s1.getState().fixedExpenseInstances['2026-12-01'][0].instanceId;
+  s1.payFixedBill({
+    instanceId: decBillInstId,
+    amountPaise: 50000,
+    bucket: 'upi',
+    effectiveDate: '2026-12-05',
+    settleOnPayment: true,
+  });
+
+  // Active standalone transactions + linked refund
+  s1.logTransaction({
+    type: 'allowance',
+    bucket: 'cash',
+    amountPaise: 100000,
+    effectiveDate: '2026-12-02',
+    note: 'Dec allowance',
+  });
+  s1.logTransaction({
+    type: 'income',
+    bucket: 'upi',
+    source: 'freelance',
+    amountPaise: 80000,
+    effectiveDate: '2026-12-03',
+    note: 'Dec freelance',
+  });
+  const exp = s1.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'shopping',
+    amountPaise: 30000,
+    effectiveDate: '2026-12-04',
+    note: 'Dec shoes',
+  });
+  s1.logTransaction({
+    type: 'refund',
+    bucket: 'upi',
+    category: 'shopping',
+    relatedEntryId: exp.entry.id,
+    relatedEffectiveDate: exp.entry.effectiveDate,
+    confirmCrossBucket: false,
+    amountPaise: 5000,
+    effectiveDate: '2026-12-06',
+    note: 'Partial refund',
+  });
+  s1.logTransaction({
+    type: 'transfer',
+    transferKind: 'save',
+    fromBucket: 'upi',
+    toBucket: 'savings',
+    amountPaise: 25000,
+    effectiveDate: '2026-12-07',
+    note: 'Dec save',
+  });
+
+  // Full export retains all rows (including opening_balance, closed, fixed_expense, refund) and still rejects direct import
+  const fullCsv = s1.exportCSV();
+  const fullRows = parseRFC4180CSV(fullCsv);
+  assert(fullRows.length > 6, 'Full CSV export must retain system and closed-period entries');
+  assertThrows(
+    () => s1.importTransactionsFromCSV(fullCsv),
+    'Direct import of full CSV with system/closed rows must remain rejected'
+  );
+
+  // Importable CSV export API exists and exports only active standalone rows
+  assertEqual(typeof backupApi.exportImportableLedgerCSV, 'function', 'exportImportableLedgerCSV must be exported');
+  assertEqual(typeof s1.exportImportableCSV, 'function', 'store.exportImportableCSV must exist');
+
+  const importableCsv = s1.exportImportableCSV();
+  const importableRows = parseRFC4180CSV(importableCsv);
+  assertEqual(importableRows.length, 5, 'Header + 4 active standalone rows (allowance, income, expense, transfer)');
+  const exportedTypes = importableRows.slice(1).map((r) => r[3]);
+  assertEqual(exportedTypes.includes('adjustment'), false);
+  assertEqual(exportedTypes.includes('fixed_expense'), false);
+  assertEqual(exportedTypes.includes('refund'), false);
+  assertEqual(exportedTypes.includes('rollover_sweep'), false);
+  assert(importableRows.slice(1).every((r) => r[2] === '2026-12-01'), 'All importable rows must belong to active period');
+
+  // Round-trip import into a clean active store succeeds with exact balances
+  const s2 = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-15' });
+  s2.init();
+  s2.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1 });
+  const res = s2.importTransactionsFromCSV(importableCsv);
+  assertEqual(res.importedCount, 4);
+  assertEqual(s2.getBalances().cash, 100000);
+  assertEqual(s2.getBalances().upi, 25000); // 80000 - 30000 - 25000
+  assertEqual(s2.getBalances().savings, 25000);
+
+  // Empty importable export case (only opening balance, no standalone rows)
+  const sEmpty = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-15' });
+  sEmpty.init();
+  sEmpty.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 10000 });
+  const emptyImportable = sEmpty.exportImportableCSV();
+  assertEqual(parseRFC4180CSV(emptyImportable).length, 1, 'Empty importable export must emit header row only');
+  assertThrows(() => s2.importTransactionsFromCSV(emptyImportable), 'Header-only CSV must reject import');
+});
+
+test('phase4c batch3 L1-1 UI: Settings Export Importable CSV button downloads valid active-only CSV', () => {
+  if (typeof document === 'undefined') return;
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-15' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 50000 });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 5000,
+    effectiveDate: '2026-12-10',
+    note: 'Coffee',
+  });
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('settings');
+    const btn = Array.from(document.querySelectorAll('.settings-card button')).find((b) =>
+      b.textContent.includes('Export Importable CSV')
+    );
+    assert(Boolean(btn), 'Settings must render Export Importable CSV button');
+    btn.click();
+    assert(Boolean(document.querySelector('.toast--success')), 'Export Importable CSV must show success toast');
+  } finally {
+    cleanup();
+  }
+});
+
+test('phase4c batch3 L1-3: CSV import trims date, period, type, detail, and wallet columns without weakening validation', () => {
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-15' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 100000 });
+
+  const header = 'id,effectiveDate,periodKey,type,categoryOrDetail,bucket,fromBucket,toBucket,amountINR,amountPaise,note';
+  const paddedValidCsv = [
+    header,
+    ' trim_exp_1 , 2026-12-10 , 2026-12-01 , expense , food_mess , upi ,   ,   , 150.00 , 15000 , Padded expense ',
+    ' trim_tr_1 , 2026-12-11 , 2026-12-01 , transfer , save ,   , upi , savings , 200.00 , 20000 , Padded save ',
+  ].join('\r\n');
+
+  const res = store.importTransactionsFromCSV(paddedValidCsv);
+  assertEqual(res.importedCount, 2);
+  const exp = store.getState().ledger.find((e) => e.id === 'trim_exp_1');
+  const tr = store.getState().ledger.find((e) => e.id === 'trim_tr_1');
+  assertEqual(exp.effectiveDate, '2026-12-10');
+  assertEqual(exp.periodKey, '2026-12-01');
+  assertEqual(exp.type, 'expense');
+  assertEqual(exp.category, 'food_mess');
+  assertEqual(exp.bucket, 'upi');
+  assertEqual(tr.transferKind, 'save');
+  assertEqual(tr.fromBucket, 'upi');
+  assertEqual(tr.toBucket, 'savings');
+
+  // Whitespace-only values must reject cleanly
+  const wsOnlyDate = `${header}\r\nws_1,   ,2026-12-01,expense,food_mess,upi,,,50.00,5000,Bad date`;
+  assertThrows(() => store.importTransactionsFromCSV(wsOnlyDate), 'Whitespace-only effectiveDate must reject');
+
+  const wsOnlyBucket = `${header}\r\nws_2,2026-12-10,2026-12-01,expense,food_mess,   ,,,50.00,5000,Bad bucket`;
+  assertThrows(() => store.importTransactionsFromCSV(wsOnlyBucket), 'Whitespace-only bucket must reject');
+
+  // Padded malformed values must still reject
+  const paddedInvalidDate = `${header}\r\nbad_1, 2026-02-30 ,2026-12-01,expense,food_mess,upi,,,50.00,5000,Invalid civil date`;
+  assertThrows(() => store.importTransactionsFromCSV(paddedInvalidDate), 'Padded invalid civil date must reject');
+
+  const paddedInvalidType = `${header}\r\nbad_2,2026-12-10,2026-12-01, bogus ,food_mess,upi,,,50.00,5000,Invalid type`;
+  assertThrows(() => store.importTransactionsFromCSV(paddedInvalidType), 'Padded invalid type must reject');
+});
+
+test('phase4c batch3 M4-1: validateStateInvariants and backup parsing enforce onboardingDate on onboarded state while preserving legacy migrations', () => {
+  const today = '2026-12-15';
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  seed.init();
+  seed.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 50000 });
+  const validState = seed.getState();
+
+  // 1. Missing (undefined) onboardingDate on onboarded state must reject
+  const missingDateState = structuredClone(validState);
+  delete missingDateState.onboardingDate;
+  assertThrows(
+    () => validateStateInvariants(missingDateState, { today }),
+    'Onboarded state with undefined onboardingDate must reject'
+  );
+  assertThrows(
+    () => parseAndValidateBackup(JSON.stringify(missingDateState), { today }),
+    'Backup with undefined onboardingDate on onboarded state must reject'
+  );
+
+  // 2. Null onboardingDate on onboarded state must reject
+  const nullDateState = structuredClone(validState);
+  nullDateState.onboardingDate = null;
+  assertThrows(
+    () => validateStateInvariants(nullDateState, { today }),
+    'Onboarded state with null onboardingDate must reject'
+  );
+  assertThrows(
+    () => parseAndValidateBackup(JSON.stringify(nullDateState), { today }),
+    'Backup with null onboardingDate on onboarded state must reject'
+  );
+
+  // 3. Incomplete onboarding state with null onboardingDate remains valid
+  const preOnboarding = createInitialAppState();
+  validateStateInvariants(preOnboarding, { today });
+
+  // 4. Legacy v1/v2 backup without onboardingDate migrates and backfills cleanly
+  const legacyV2 = structuredClone(validState);
+  legacyV2.schemaVersion = 2;
+  delete legacyV2.onboardingDate;
+  delete legacyV2.quickSpendShortcuts;
+  delete legacyV2.savingsGoals;
+  delete legacyV2.recurringRules;
+  delete legacyV2.recurringOccurrences;
+  const parsedLegacy = parseAndValidateBackup(JSON.stringify(legacyV2), { today });
+  assertEqual(parsedLegacy.onboardingDate, '2026-12-01');
+});
+
+test('phase4c batch3 M4-2: validateStateInvariants enforces reverse recurring occurrence linkage and uniqueness', async () => {
+  const today = '2026-12-15';
+  const seed = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  seed.init();
+  seed.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 100000 });
+  const rule = seed.addRecurringRule({
+    title: 'Gym',
+    kind: 'expense',
+    category: 'other',
+    amountPaise: 10000,
+    bucket: 'upi',
+    frequency: 'monthly',
+    startDate: '2026-12-05',
+  });
+  await seed.confirmRecurringOccurrence(rule.id, '2026-12-05');
+  const baseState = seed.getState();
+  validateStateInvariants(baseState, { today });
+
+  // 1. Recurring ledger entry with missing occurrence must reject
+  const missingOccState = structuredClone(baseState);
+  missingOccState.recurringOccurrences = [];
+  assertThrows(
+    () => validateStateInvariants(missingOccState, { today }),
+    'Recurring ledger entry with missing occurrence must reject'
+  );
+  assertThrows(
+    () => parseAndValidateBackup(JSON.stringify(missingOccState), { today }),
+    'Backup with recurring ledger entry missing occurrence must reject'
+  );
+
+  // 2. Recurring ledger entry associated with deleted occurrence must reject
+  const deletedOccState = structuredClone(baseState);
+  deletedOccState.recurringOccurrences[0].status = 'deleted';
+  deletedOccState.recurringOccurrences[0].ledgerEntryId = null;
+  assertThrows(
+    () => validateStateInvariants(deletedOccState, { today }),
+    'Recurring ledger entry paired with deleted occurrence must reject'
+  );
+
+  // 3. Recurring ledger entry associated with skipped occurrence must reject
+  const skippedOccState = structuredClone(baseState);
+  skippedOccState.recurringOccurrences[0].status = 'skipped';
+  skippedOccState.recurringOccurrences[0].ledgerEntryId = null;
+  assertThrows(
+    () => validateStateInvariants(skippedOccState, { today }),
+    'Recurring ledger entry paired with skipped occurrence must reject'
+  );
+
+  // 4. Duplicate recurring ledger entries for the same (ruleId, scheduledDate) must reject
+  const dupEntryState = structuredClone(baseState);
+  const postedEntry = dupEntryState.ledger.find((e) => e.recurringRuleId === rule.id);
+  const dupEntry = structuredClone(postedEntry);
+  dupEntry.id = `${postedEntry.id}_dup`;
+  dupEntryState.ledger.push(dupEntry);
+  assertThrows(
+    () => validateStateInvariants(dupEntryState, { today }),
+    'Duplicate recurring ledger entries for same rule and date must reject'
+  );
 });
 
 export async function runFoundationTests() {

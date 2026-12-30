@@ -241,6 +241,9 @@ export function validateStateInvariants(state, { today } = {}) {
   if (typeof state.onboardingCompleted !== 'boolean') {
     throw new TypeError('onboardingCompleted must be boolean');
   }
+  if (state.onboardingCompleted && (state.onboardingDate === null || state.onboardingDate === undefined)) {
+    throw new Error('Onboarded state must set onboardingDate');
+  }
   if (state.onboardingDate !== null && state.onboardingDate !== undefined) {
     if (!isValidCivilDate(state.onboardingDate)) {
       throw new TypeError(`Invalid onboardingDate: "${state.onboardingDate}"`);
@@ -526,6 +529,7 @@ export function validateStateInvariants(state, { today } = {}) {
   }
 
   // Referential integrity for active posted recurring occurrences
+  const postedByEntryId = new Map();
   for (const occ of state.recurringOccurrences) {
     if (occ.status !== 'posted') continue;
     const linkedEntry = entriesById.get(occ.ledgerEntryId);
@@ -549,6 +553,7 @@ export function validateStateInvariants(state, { today } = {}) {
         `Posted recurring occurrence "${occ.id}" scheduledDate "${occ.scheduledDate}" does not match ledger entry recurringScheduledDate "${linkedEntry.recurringScheduledDate}"`
       );
     }
+    postedByEntryId.set(occ.ledgerEntryId, occ);
   }
 
   // Cross-entry ledger validation (period ownership, opening balances, linked refunds, fixed links, sweeps)
@@ -557,9 +562,33 @@ export function validateStateInvariants(state, { today } = {}) {
   const sweepSumByPeriod = new Map();
   const sweepIdsSeen = new Set();
   const refundedSumByOrigId = new Map();
+  const seenRecurringLedgerRuleDates = new Set();
   const initialPeriodKey = sortedPeriods[0]?.periodKey ?? null;
 
   for (const entry of state.ledger) {
+    if (entry.recurringRuleId !== undefined) {
+      const matchedOcc = postedByEntryId.get(entry.id);
+      if (!matchedOcc) {
+        throw new Error(
+          `Recurring ledger entry "${entry.id}" has no matching posted recurring occurrence`
+        );
+      }
+      if (
+        matchedOcc.ruleId !== entry.recurringRuleId ||
+        matchedOcc.scheduledDate !== entry.recurringScheduledDate
+      ) {
+        throw new Error(
+          `Recurring ledger entry "${entry.id}" does not match posted occurrence "${matchedOcc.id}"`
+        );
+      }
+      const ruleDateKey = `${entry.recurringRuleId}::${entry.recurringScheduledDate}`;
+      if (seenRecurringLedgerRuleDates.has(ruleDateKey)) {
+        throw new Error(
+          `Duplicate recurring ledger entries for rule "${entry.recurringRuleId}" on "${entry.recurringScheduledDate}"`
+        );
+      }
+      seenRecurringLedgerRuleDates.add(ruleDateKey);
+    }
     const period = state.periods[entry.periodKey];
     if (!period) {
       throw new Error(`Ledger entry "${entry.id}" references missing period "${entry.periodKey}"`);
