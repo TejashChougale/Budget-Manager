@@ -6137,7 +6137,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v19 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v20 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6157,6 +6157,7 @@ test('serviceWorker script: v19 install asset caching, selective activate cleanu
     ['budget-manager-shell-v16', new Map([['./index.html', 'v16-index'], ['./js/app.js', 'v16-app']])],
     ['budget-manager-shell-v17', new Map([['./index.html', 'v17-index'], ['./js/state/store.js', 'v17-store']])],
     ['budget-manager-shell-v18', new Map([['./index.html', 'v18-index'], ['./js/state/store.js', 'v18-store']])],
+    ['budget-manager-shell-v19', new Map([['./index.html', 'v19-index'], ['./js/state/store.js', 'v19-store']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6232,13 +6233,13 @@ test('serviceWorker script: v19 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v19 (NOT v18)
+  // 1. Install caches complete shell under budget-manager-shell-v20 (NOT v19)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v19'), 'Install must open budget-manager-shell-v19 cache');
+  assert(backingCaches.has('budget-manager-shell-v20'), 'Install must open budget-manager-shell-v20 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6256,7 +6257,7 @@ test('serviceWorker script: v19 install asset caching, selective activate cleanu
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v19 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v20 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
@@ -6277,7 +6278,8 @@ test('serviceWorker script: v19 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v16'), false, 'Obsolete v16 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v17'), false, 'Obsolete v17 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v18'), false, 'Obsolete v18 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v19'), true, 'Active v19 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v19'), false, 'Obsolete v19 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v20'), true, 'Active v20 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6291,7 +6293,7 @@ test('serviceWorker script: v19 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v19');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v20');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -20867,6 +20869,344 @@ test('phase4c batch3 M4-2: validateStateInvariants enforces reverse recurring oc
     () => validateStateInvariants(dupEntryState, { today }),
     'Duplicate recurring ledger entries for same rule and date must reject'
   );
+});
+
+test('phase4c batch4 M2-1: Service Worker v20 handles ignoreSearch query matching, offline navigation fallback, and rejects non-navigation HTML fallback', async () => {
+  if (typeof fetch !== 'function') return;
+
+  const swResp = await fetch('../sw.js');
+  assertEqual(swResp.ok, true, 'sw.js must be readable from app root');
+  const swSource = await swResp.text();
+
+  const backingCaches = new Map([
+    ['budget-manager-shell-v19', new Map([['./index.html', 'v19-index']])],
+    ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
+  ]);
+  let cachePutCalls = 0;
+  let networkFetchCalls = 0;
+  let networkOffline = false;
+  const listeners = new Map();
+
+  function resolveCacheEntry(storeMap, req, options = {}) {
+    const rawUrl = typeof req === 'string' ? req : req.url;
+    const parsed = rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+      ? new URL(rawUrl)
+      : new URL(rawUrl, 'http://127.0.0.1/');
+    const pathOnly = '.' + parsed.pathname;
+    const pathWithSearch = pathOnly + parsed.search;
+
+    if (options?.ignoreSearch) {
+      if (storeMap.has(pathOnly)) return storeMap.get(pathOnly);
+      if (pathOnly === './' && storeMap.has('./')) return storeMap.get('./');
+      if (storeMap.has(rawUrl)) return storeMap.get(rawUrl);
+      return undefined;
+    }
+    return storeMap.get(rawUrl) ?? storeMap.get(pathWithSearch) ?? (parsed.search === '' ? storeMap.get(pathOnly) : undefined);
+  }
+
+  const fakeCaches = {
+    async open(name) {
+      if (!backingCaches.has(name)) backingCaches.set(name, new Map());
+      const storeMap = backingCaches.get(name);
+      return {
+        async addAll(urls) {
+          for (const url of urls) storeMap.set(url, `cached:${url}`);
+        },
+        async put(req, val) {
+          cachePutCalls += 1;
+          storeMap.set(typeof req === 'string' ? req : req.url, val);
+        },
+        async match(req, options) {
+          const hit = resolveCacheEntry(storeMap, req, options);
+          return hit ? { fromCache: name, body: hit } : undefined;
+        },
+      };
+    },
+    async keys() {
+      return Array.from(backingCaches.keys());
+    },
+    async delete(name) {
+      return backingCaches.delete(name);
+    },
+    async match(req, options) {
+      for (const [name, storeMap] of backingCaches.entries()) {
+        if (!name.startsWith('budget-manager-shell-')) continue;
+        const hit = resolveCacheEntry(storeMap, req, options);
+        if (hit) return { fromCache: name, body: hit };
+      }
+      return undefined;
+    },
+  };
+
+  const fakeSelf = {
+    location: { origin: 'http://127.0.0.1' },
+    caches: fakeCaches,
+    clients: { async claim() {} },
+    skipWaiting() { return Promise.resolve(); },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+  };
+  fakeSelf.self = fakeSelf;
+
+  const fakeFetch = async (req) => {
+    networkFetchCalls += 1;
+    if (networkOffline) {
+      throw new TypeError('Failed to fetch (offline)');
+    }
+    return { fromNetwork: true, url: typeof req === 'string' ? req : req.url };
+  };
+
+  new Function('self', 'caches', 'fetch', swSource)(fakeSelf, fakeCaches, fakeFetch);
+
+  // 1 & 2. v20 install and v19 cleanup
+  let installP = null;
+  for (const fn of listeners.get('install') || []) fn({ waitUntil(p) { installP = p; } });
+  await installP;
+  assert(backingCaches.has('budget-manager-shell-v20'), 'Install must open budget-manager-shell-v20 cache');
+
+  let activateP = null;
+  for (const fn of listeners.get('activate') || []) fn({ waitUntil(p) { activateP = p; } });
+  await activateP;
+  assertEqual(backingCaches.has('budget-manager-shell-v19'), false, 'Activate must delete obsolete v19 cache');
+  assertEqual(backingCaches.has('budget-manager-shell-v20'), true);
+  assertEqual(backingCaches.has('unrelated-user-cache'), true);
+
+  // 3. Query-string cache matching with ignoreSearch: true offline
+  networkOffline = true;
+  networkFetchCalls = 0;
+  for (const queryUrl of [
+    'http://127.0.0.1/?source=pwa',
+    'http://127.0.0.1/index.html?utm_source=launcher',
+    'http://127.0.0.1/js/app.js?v=1',
+  ]) {
+    let respP = null;
+    for (const fn of listeners.get('fetch') || []) {
+      fn({
+        request: { method: 'GET', mode: 'navigate', url: queryUrl },
+        respondWith(p) { respP = p; },
+      });
+    }
+    const resp = await respP;
+    assert(resp && resp.fromCache === 'budget-manager-shell-v20', `Query URL ${queryUrl} must hit v20 cache offline`);
+  }
+  assertEqual(networkFetchCalls, 0, 'Query-string cache hits must not hit network');
+
+  // 4. Offline navigation fallback to cached ./index.html
+  let navFallbackP = null;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({
+      request: { method: 'GET', mode: 'navigate', url: 'http://127.0.0.1/app-route?tab=bills' },
+      respondWith(p) { navFallbackP = p; },
+    });
+  }
+  const navResp = await navFallbackP;
+  assertEqual(navResp?.body, 'cached:./index.html', 'Offline navigate miss must fall back to cached ./index.html');
+
+  // 5. Non-navigation asset failure must NOT receive HTML fallback
+  let assetErr = null;
+  let assetP = null;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({
+      request: { method: 'GET', mode: 'no-cors', url: 'http://127.0.0.1/missing-asset.js' },
+      respondWith(p) { assetP = p; },
+    });
+  }
+  try {
+    await assetP;
+  } catch (err) {
+    assetErr = err;
+  }
+  assert(assetErr !== null, 'Offline non-navigation asset miss must reject rather than returning ./index.html');
+
+  // 6. Online dynamic response must never be runtime-cached
+  networkOffline = false;
+  let dynP = null;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({
+      request: { method: 'GET', mode: 'cors', url: 'http://127.0.0.1/api/sensitive.json' },
+      respondWith(p) { dynP = p; },
+    });
+  }
+  const dynResp = await dynP;
+  assertEqual(dynResp?.fromNetwork, true);
+  assertEqual(cachePutCalls, 0, 'Dynamic network responses must never be cached');
+});
+
+test('phase4c batch4 M2-2: midnight visibilitychange rolls expired periods, refreshes all routes without duplicate renders, and guards failed sync or open modals', () => {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+
+  let currentToday = '2026-11-30';
+  let visState = 'visible';
+  const origVisibilityDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => visState,
+  });
+
+  const backing = createMemoryStorage();
+  let failPrimaryWrites = false;
+  const storage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) { return backing.getItem(k); },
+    setItem(k, v) {
+      if (failPrimaryWrites && k === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('Simulated write failure', 'QuotaExceededError');
+      }
+      backing.setItem(k, v);
+    },
+    removeItem(k) { backing.removeItem(k); },
+  };
+
+  const store = createStore({ storage, getToday: () => currentToday });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-15',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+  });
+  store.addFixedRule({
+    title: 'Rent',
+    category: 'rent_hostel',
+    defaultAmountPaise: 20000,
+    dueDay: 5,
+    preferredBucket: 'upi',
+  });
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    // 1, 2 & 3. Failed sync across expired period boundary must not mark new date as rendered; recovery rolls over cleanly without duplicate render
+    currentToday = '2026-12-01';
+    failPrimaryWrites = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+    assertEqual(getActivePeriod(store.getState()).periodKey, '2026-11-01', 'Failed sync must leave prior period active');
+
+    failPrimaryWrites = false;
+    let subscribeCount = 0;
+    const unsub = store.subscribe(() => { subscribeCount += 1; });
+    const mainEl = document.getElementById('app-main');
+    const childBeforeRoll = mainEl.firstElementChild;
+    const observer = new MutationObserver(() => {});
+    observer.observe(mainEl, { childList: true });
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    const addedCount = observer
+      .takeRecords()
+      .reduce((sum, rec) => sum + rec.addedNodes.length, 0);
+    observer.disconnect();
+    unsub();
+
+    assertEqual(getActivePeriod(store.getState()).periodKey, '2026-12-01', 'Recovered midnight visibilitychange must roll active period');
+    assert(mainEl.firstElementChild !== childBeforeRoll, 'Dashboard must re-render after rolled period');
+    assertEqual(subscribeCount, 1, 'Rollover must commit once');
+    assertEqual(addedCount, 1, 'Rollover must render #app-main exactly once without duplicate render');
+
+    // 4. Intra-cycle date change must not mutate financial state
+    const stateBeforeIntra = JSON.stringify(store.getState());
+    currentToday = '2026-12-02';
+    document.dispatchEvent(new Event('visibilitychange'));
+    assertEqual(JSON.stringify(store.getState()), stateBeforeIntra, 'Intra-cycle midnight refresh must not mutate financial state');
+
+    // 5. Bills, History, and Settings routes all refresh on a new day
+    app.navigate('bills');
+    currentToday = '2026-12-03';
+    const billsChildBefore = mainEl.firstElementChild;
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert(mainEl.firstElementChild !== billsChildBefore, 'Bills route must re-render on midnight visibilitychange');
+
+    app.navigate('history');
+    currentToday = '2026-12-04';
+    const historyChildBefore = mainEl.firstElementChild;
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert(mainEl.firstElementChild !== historyChildBefore, 'History route must re-render on midnight visibilitychange');
+
+    app.navigate('settings');
+    currentToday = '2026-12-05';
+    const settingsChildBefore = mainEl.firstElementChild;
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert(mainEl.firstElementChild !== settingsChildBefore, 'Settings route must re-render on midnight visibilitychange');
+
+    // 6. Open-modal guard prevents refresh while open, then refreshes after closing
+    app.navigate('dashboard');
+    Array.from(document.querySelectorAll('.quick-action')).find((b) => b.textContent.includes('Add Expense'))?.click();
+    assert(Boolean(document.querySelector('#modal-root .modal-card')), 'Modal must open');
+    currentToday = '2026-12-06';
+    const dashChildWithModal = mainEl.firstElementChild;
+    document.dispatchEvent(new Event('visibilitychange'));
+    assertEqual(mainEl.firstElementChild, dashChildWithModal, 'Open modal must defer midnight refresh');
+
+    Array.from(document.querySelectorAll('#modal-root button')).find((b) => b.textContent.trim() === 'Cancel')?.click();
+    assertEqual(document.querySelector('#modal-root .modal-card'), null);
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert(mainEl.firstElementChild !== dashChildWithModal, 'Closing modal and resuming visibility must refresh Dashboard');
+  } finally {
+    if (origVisibilityDesc) {
+      Object.defineProperty(document, 'visibilityState', origVisibilityDesc);
+    }
+    cleanup();
+  }
+});
+
+test('phase4c batch4 M2-3: window focus synchronizes after midnight without duplicate renders, respects open modals, and cleans up on destroy()', () => {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+
+  let currentToday = '2026-11-30';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => currentToday });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-11-15',
+    cycleStartDay: 1,
+    openingCashPaise: 40000,
+    openingUpiPaise: 100000,
+  });
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  const mainEl = document.getElementById('app-main');
+  try {
+    // 1. Focus after midnight rolls expired period and updates UI
+    const childBeforeFocus = mainEl.firstElementChild;
+    currentToday = '2026-12-01';
+    window.dispatchEvent(new Event('focus'));
+    assertEqual(getActivePeriod(store.getState()).periodKey, '2026-12-01', 'Window focus after midnight must roll expired period');
+    assert(mainEl.firstElementChild !== childBeforeFocus, 'Dashboard UI must re-render after midnight focus rollover');
+
+    // 2. Repeated focus on same day does not cause duplicate mutations or renders
+    const childAfterRoll = mainEl.firstElementChild;
+    const stateSnap = JSON.stringify(store.getState());
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('focus'));
+    assertEqual(mainEl.firstElementChild, childAfterRoll, 'Repeated same-day focus must not re-render');
+    assertEqual(JSON.stringify(store.getState()), stateSnap);
+
+    // 3. Open-modal guard blocks focus refresh until closed
+    Array.from(document.querySelectorAll('.quick-action')).find((b) => b.textContent.includes('Add Expense'))?.click();
+    assert(Boolean(document.querySelector('#modal-root .modal-card')), 'Modal must open');
+    currentToday = '2026-12-02';
+    const childWhileModal = mainEl.firstElementChild;
+    window.dispatchEvent(new Event('focus'));
+    assertEqual(mainEl.firstElementChild, childWhileModal, 'Open modal must block focus refresh');
+    Array.from(document.querySelectorAll('#modal-root button')).find((b) => b.textContent.trim() === 'Cancel')?.click();
+
+    // 4. Visibility + focus together on the same new day do not duplicate synchronization or renders
+    const renderNode = mainEl.firstElementChild;
+    document.dispatchEvent(new Event('visibilitychange'));
+    const childAfterVis = mainEl.firstElementChild;
+    assert(childAfterVis !== renderNode, 'Visibilitychange must refresh once for new day');
+    window.dispatchEvent(new Event('focus'));
+    assertEqual(mainEl.firstElementChild, childAfterVis, 'Immediate focus after visibilitychange must not re-render');
+
+    // 5. Destroyed app removes focus listener
+    cleanup();
+    currentToday = '2026-12-03';
+    window.dispatchEvent(new Event('focus'));
+    assertEqual(mainEl.firstElementChild, childAfterVis, 'Destroyed app must remove window focus listener');
+  } finally {
+    cleanup();
+  }
 });
 
 export async function runFoundationTests() {

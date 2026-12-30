@@ -1,4 +1,4 @@
-const CACHE_NAME = 'budget-manager-shell-v19';
+const CACHE_NAME = 'budget-manager-shell-v20';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -72,7 +72,18 @@ self.addEventListener('fetch', (event) => {
   if (requestUrl.origin !== self.location.origin) return;
 
   event.respondWith(
-    caches.match(event.request).then((cachedResponse) => cachedResponse || fetch(event.request))
+    caches.match(event.request, { ignoreSearch: true }).then((cachedResponse) => {
+      if (cachedResponse) return cachedResponse;
+      return fetch(event.request).catch((err) => {
+        if (event.request.mode === 'navigate') {
+          return caches.match('./index.html').then((fallback) => {
+            if (fallback) return fallback;
+            throw err;
+          });
+        }
+        throw err;
+      });
+    })
   );
 });
 

@@ -932,17 +932,33 @@ export function mountApp({
     render();
   }
 
-  function onVisibilityChange() {
-    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
-    if (document.querySelector('#modal-root .modal-card')) return;
+  function syncForNewDayIfNeeded() {
+    if (typeof document !== 'undefined' && document.querySelector('#modal-root .modal-card')) return;
+    if (!store.getState().onboardingCompleted) return;
     const currentToday = store.getToday();
-    if (
-      currentToday !== lastRenderedToday &&
-      (activeRoute === 'dashboard' || activeRoute === 'analytics') &&
-      store.getState().onboardingCompleted
-    ) {
+    if (currentToday === lastRenderedToday) return;
+
+    try {
+      const syncRes = store.syncPeriodsToDate(currentToday);
+      if (syncRes?.changed && lastRenderedToday === currentToday) {
+        return;
+      }
+    } catch {
+      return;
+    }
+
+    if (lastRenderedToday !== currentToday) {
       render();
     }
+  }
+
+  function onVisibilityChange() {
+    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+    syncForNewDayIfNeeded();
+  }
+
+  function onWindowFocus() {
+    syncForNewDayIfNeeded();
   }
 
   function onStorageSync(event) {
@@ -978,6 +994,7 @@ export function mountApp({
   if (typeof window !== 'undefined') {
     window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
     window.addEventListener('storage', onStorageSync);
+    window.addEventListener('focus', onWindowFocus);
   }
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -1059,6 +1076,7 @@ export function mountApp({
     if (typeof window !== 'undefined') {
       window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
       window.removeEventListener('storage', onStorageSync);
+      window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('keydown', onShellKeyDown);
       window.removeEventListener('resize', onShellResize);
     }
