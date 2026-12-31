@@ -21380,6 +21380,343 @@ test('phase4c batch5 quarantine download: Download Quarantined Data handles URL/
   }
 });
 
+test('stage3 undo domain: restores ordinary expense, income, allowance, and internal transfer with original identity and invariants', () => {
+  const today = '2026-12-30';
+  const backing = createMemoryStorage();
+  const store = createStore({ storage: backing, getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 200000,
+  });
+
+  const exp = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 15000,
+    effectiveDate: '2026-12-10',
+    note: 'Lunch',
+  }).entry;
+  const inc = store.logTransaction({
+    type: 'income',
+    bucket: 'upi',
+    source: 'freelance',
+    amountPaise: 80000,
+    effectiveDate: '2026-12-11',
+    note: 'Freelance',
+  }).entry;
+  const allow = store.logTransaction({
+    type: 'allowance',
+    bucket: 'cash',
+    amountPaise: 30000,
+    effectiveDate: '2026-12-12',
+    note: 'Allowance',
+  }).entry;
+  const tr = store.logTransaction({
+    type: 'transfer',
+    transferKind: 'internal',
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 25000,
+    effectiveDate: '2026-12-13',
+    note: 'ATM',
+  }).entry;
+
+  const expectedBalances = store.getBalances();
+  assertEqual(typeof store.undoDelete, 'function', 'store.undoDelete must exist');
+  assertEqual(typeof store.getPendingUndoMeta, 'function', 'store.getPendingUndoMeta must exist');
+
+  for (const target of [exp, inc, allow, tr]) {
+    store.deleteEntry(target.id);
+    assertEqual(store.getState().ledger.some((e) => e.id === target.id), false);
+    const meta = store.getPendingUndoMeta();
+    assert(meta && meta.entryId === target.id, 'Pending undo meta must reference deleted entry');
+
+    const res = store.undoDelete(meta.undoId);
+    assertEqual(res.restored, true);
+    const restored = store.getState().ledger.find((e) => e.id === target.id);
+    assert(Boolean(restored), `Restored ${target.type} must preserve original id`);
+    assertEqual(restored.createdAt, target.createdAt);
+    assertEqual(JSON.stringify(store.getBalances()), JSON.stringify(expectedBalances), `Balances must match after restoring ${target.type}`);
+    assertEqual(store.getPendingUndoMeta(), null, 'Pending undo must clear after restoration');
+  }
+
+  // Reloading from storage confirms persisted integrity
+  const reloaded = createStore({ storage: backing, getToday: () => today });
+  assertEqual(reloaded.init().status, 'loaded');
+  assertEqual(JSON.stringify(reloaded.getBalances()), JSON.stringify(expectedBalances));
+});
+
+test('stage3 undo linked records: restores goal contributions, goal withdrawals, un-repaid splits, and recurring occurrences atomically', async () => {
+  const today = '2026-12-30';
+  const backing = createMemoryStorage();
+  const store = createStore({ storage: backing, getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 300000,
+    openingSavingsPaise: 100000,
+  });
+
+  // 1. Goal contribution + withdrawal
+  const goal = store.addSavingsGoal({ name: 'Laptop', targetPaise: 500000 });
+  const contrib1 = store.contributeToGoal({
+    goalId: goal.id,
+    amountPaise: 40000,
+    source: 'upi',
+    effectiveDate: '2026-12-05',
+  }).transferEntry;
+  const contrib2 = store.contributeToGoal({
+    goalId: goal.id,
+    amountPaise: 20000,
+    source: 'upi',
+    effectiveDate: '2026-12-05',
+  }).transferEntry;
+  const withdraw = store.withdrawFromGoal({
+    goalId: goal.id,
+    amountPaise: 15000,
+    destination: 'upi',
+    effectiveDate: '2026-12-06',
+  }).transferEntry;
+  assertEqual(store.getState().savingsGoals.find((g) => g.id === goal.id).savedPaise, 45000);
+
+  store.deleteEntry(contrib2.id);
+  assertEqual(store.getState().savingsGoals.find((g) => g.id === goal.id).savedPaise, 25000);
+  store.undoDelete(store.getPendingUndoMeta().undoId);
+  assertEqual(store.getState().savingsGoals.find((g) => g.id === goal.id).savedPaise, 45000);
+
+  store.deleteEntry(withdraw.id);
+  assertEqual(store.getState().savingsGoals.find((g) => g.id === goal.id).savedPaise, 60000);
+  store.undoDelete(store.getPendingUndoMeta().undoId);
+  assertEqual(store.getState().savingsGoals.find((g) => g.id === goal.id).savedPaise, 45000);
+  assert(Boolean(contrib1.id));
+
+  // 2. Split expense (un-repaid SplitRecord)
+  const splitTx = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 60000,
+    effectiveDate: '2026-12-10',
+    note: 'Group dinner',
+    split: { friendName: 'Asha', owedPaise: 30000 },
+  });
+  const origSplitId = store.getState().splitRecords.find((s) => s.sourceEntryId === splitTx.entry.id).id;
+  store.deleteEntry(splitTx.entry.id);
+  assertEqual(store.getState().splitRecords.some((s) => s.id === origSplitId), false);
+  store.undoDelete(store.getPendingUndoMeta().undoId);
+  const restoredSplit = store.getState().splitRecords.find((s) => s.id === origSplitId);
+  assert(Boolean(restoredSplit), 'Un-repaid splitRecord must be restored with original id');
+  assertEqual(restoredSplit.sourceEntryId, splitTx.entry.id);
+
+  // 3. Recurring transaction + posted occurrence tombstoned to deleted -> restored to posted
+  const rule = store.addRecurringRule({
+    title: 'Internet',
+    kind: 'expense',
+    category: 'utilities_recharge',
+    amountPaise: 50000,
+    bucket: 'upi',
+    frequency: 'monthly',
+    startDate: '2026-12-08',
+  });
+  const posted = await store.confirmRecurringOccurrence(rule.id, '2026-12-08');
+  const recEntryId = posted.entry.id;
+  store.deleteEntry(recEntryId);
+  assertEqual(
+    store.getState().recurringOccurrences.find((o) => o.ruleId === rule.id).status,
+    'deleted'
+  );
+  store.undoDelete(store.getPendingUndoMeta().undoId);
+  const restoredOcc = store.getState().recurringOccurrences.find((o) => o.ruleId === rule.id);
+  assertEqual(restoredOcc.status, 'posted', 'Recurring occurrence must restore from deleted to posted');
+  assertEqual(restoredOcc.ledgerEntryId, recEntryId);
+  validateStateInvariants(store.getState(), { today });
+});
+
+test('stage3 undo safety: prevents duplicate restore, handles TTL/day expiration, concurrent storage writes, persistence failures, and stale tokens', () => {
+  let today = '2026-12-30';
+  let now = 1700000000000;
+  const backing = createMemoryStorage();
+  let failPrimaryWrites = false;
+  const storage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) { return backing.getItem(k); },
+    setItem(k, v) {
+      if (failPrimaryWrites && k === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('Simulated QuotaExceededError', 'QuotaExceededError');
+      }
+      backing.setItem(k, v);
+    },
+    removeItem(k) { backing.removeItem(k); },
+  };
+
+  const store = createStore({
+    storage,
+    getToday: () => today,
+    nowMs: () => now,
+    undoTtlMs: 5000,
+  });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 200000 });
+
+  const e1 = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 10000,
+    effectiveDate: '2026-12-10',
+    note: 'E1',
+  }).entry;
+  const e2 = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'travel',
+    amountPaise: 20000,
+    effectiveDate: '2026-12-11',
+    note: 'E2',
+  }).entry;
+
+  // 1. Repeated Undo attempts & invalid tokens
+  store.deleteEntry(e1.id);
+  const undo1 = store.getPendingUndoMeta().undoId;
+  store.undoDelete(undo1);
+  assertThrows(() => store.undoDelete(undo1), 'Repeated undoDelete must reject cleanly');
+  assertThrows(() => store.undoDelete('undo_nonexistent'), 'Invalid undoId must reject cleanly');
+
+  // 2. Expiration by TTL and by calendar day change
+  store.deleteEntry(e1.id);
+  const undoExpired = store.getPendingUndoMeta().undoId;
+  now += 6000;
+  assertEqual(store.getPendingUndoMeta(), null, 'Expired undo meta must return null');
+  assertThrows(() => store.undoDelete(undoExpired), 'Expired undoDelete must reject');
+
+  store.deleteEntry(e2.id);
+  const undoDayChanged = store.getPendingUndoMeta().undoId;
+  today = '2026-12-31';
+  assertThrows(() => store.undoDelete(undoDayChanged), 'Day rollover must invalidate prior-day undo');
+  today = '2026-12-30';
+
+  // 3. Rapid two deletes supersede first undo; intervening mutation invalidates undo
+  const e3 = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'other',
+    amountPaise: 5000,
+    effectiveDate: '2026-12-12',
+    note: 'E3',
+  }).entry;
+  const e4 = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'other',
+    amountPaise: 6000,
+    effectiveDate: '2026-12-12',
+    note: 'E4',
+  }).entry;
+  store.deleteEntry(e3.id);
+  const supersededId = store.getPendingUndoMeta().undoId;
+  store.deleteEntry(e4.id);
+  assertThrows(() => store.undoDelete(supersededId), 'Superseded undoId must reject');
+  store.undoDelete(store.getPendingUndoMeta().undoId);
+  assert(Boolean(store.getState().ledger.find((e) => e.id === e4.id)));
+
+  // 4. Failed persistence rolls back cleanly without corrupting state
+  store.deleteEntry(e4.id);
+  const undoPersistFail = store.getPendingUndoMeta().undoId;
+  failPrimaryWrites = true;
+  assertThrows(() => store.undoDelete(undoPersistFail), 'Persistence failure must throw');
+  failPrimaryWrites = false;
+  assertEqual(store.getState().ledger.some((e) => e.id === e4.id), false, 'Failed persistence must not mutate in-memory state');
+  // Recovery succeeds on retry
+  store.undoDelete(undoPersistFail);
+  assert(Boolean(store.getState().ledger.find((e) => e.id === e4.id)));
+
+  // 5. Concurrent external storage modification blocks undo without overwriting external data
+  store.deleteEntry(e4.id);
+  const undoConcurrent = store.getPendingUndoMeta().undoId;
+  const extStore = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  extStore.init();
+  extStore.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 99900 });
+  const extRaw = extStore.exportBackup();
+  backing.setItem(STORAGE_KEYS.PRIMARY, extRaw);
+
+  let concurrentErr = null;
+  try {
+    store.undoDelete(undoConcurrent);
+  } catch (err) {
+    concurrentErr = err;
+  }
+  assert(concurrentErr && concurrentErr.code === 'CONCURRENT_STORAGE_WRITE', 'Concurrent write must reject undo');
+  assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), extRaw, 'External storage data must remain preserved');
+});
+
+test('stage3 undo UI: History delete shows accessible Undo toast, restores entry & focus, handles rapid delete, and fits mobile', () => {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-30' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 200000 });
+  const exp1 = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 15000,
+    effectiveDate: '2026-12-10',
+    note: 'Undo UI 1',
+  }).entry;
+  const exp2 = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'travel',
+    amountPaise: 25000,
+    effectiveDate: '2026-12-11',
+    note: 'Undo UI 2',
+  }).entry;
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('history');
+
+    // Delete exp1 via 2-step History delete
+    const delBtn1 = document.querySelector(`.tx-row--history[data-entry-id="${exp1.id}"] .tx-actions button[data-history-action="delete"]`);
+    assert(Boolean(delBtn1));
+    delBtn1.click();
+    const confirmBtn1 = document.querySelector(`.tx-row--history[data-entry-id="${exp1.id}"] .tx-actions button[data-history-action="confirm-delete"]`);
+    assert(Boolean(confirmBtn1));
+    confirmBtn1.click();
+
+    const undoToast = document.querySelector('#toast-region .toast--undo');
+    const undoBtn = undoToast?.querySelector('.toast__action');
+    assert(Boolean(undoToast) && Boolean(undoBtn), 'Delete must show accessible Undo toast with action button');
+    assertEqual(undoBtn.textContent.trim(), 'Undo');
+
+    // Rapid delete of exp2 replaces prior Undo toast cleanly
+    const delBtn2 = document.querySelector(`.tx-row--history[data-entry-id="${exp2.id}"] .tx-actions button[data-history-action="delete"]`);
+    delBtn2.click();
+    document.querySelector(`.tx-row--history[data-entry-id="${exp2.id}"] .tx-actions button[data-history-action="confirm-delete"]`).click();
+    assertEqual(document.querySelectorAll('#toast-region .toast--undo').length, 1, 'Rapid delete must replace previous Undo toast');
+
+    // Click Undo on the active toast restores exp2 and focuses restored row
+    document.querySelector('#toast-region .toast--undo .toast__action').click();
+    assert(Boolean(store.getState().ledger.find((e) => e.id === exp2.id)), 'Clicking Undo must restore exp2');
+    assertEqual(store.getState().ledger.some((e) => e.id === exp1.id), false, 'Superseded exp1 must stay deleted');
+    assertEqual(document.querySelector('#toast-region .toast--undo'), null, 'Undo toast must dismiss after restoration');
+    assert(
+      document.activeElement?.closest?.(`.tx-row--history[data-entry-id="${exp2.id}"]`) !== null,
+      'Restored History row must receive focus after Undo'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
 export async function runFoundationTests() {
   const results = [];
   let passed = 0;

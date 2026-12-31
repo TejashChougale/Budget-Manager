@@ -1046,6 +1046,16 @@ export function mountApp({
       settingsUiState.csvError = null;
     }
     prevLedgerIds = nextLedgerIds;
+    if (
+      meta?.reason === 'backup_restore' ||
+      meta?.reason === 'reset' ||
+      meta?.reason === 'reload' ||
+      store.getPendingUndoMeta?.() === null
+    ) {
+      for (const stale of document.querySelectorAll('#toast-region .toast--undo')) {
+        stale.remove();
+      }
+    }
     render();
   });
   function syncUpdateBannerOnly() {

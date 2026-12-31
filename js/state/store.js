@@ -90,7 +90,9 @@ function generateId(prefix = 'txn') {
  *   storage?: Storage,
  *   getToday?: () => string,
  *   generateRecurringId?: () => string,
- *   locks?: { request: Function } | null
+ *   locks?: { request: Function } | null,
+ *   nowMs?: () => number,
+ *   undoTtlMs?: number
  * }} [options]
  */
 export function createStore(options = {}) {
@@ -98,6 +100,8 @@ export function createStore(options = {}) {
     getToday = getTodayLocal,
     generateRecurringId = () => generateId('rec'),
     locks = undefined,
+    nowMs = () => Date.now(),
+    undoTtlMs = 7000,
   } = options && typeof options === 'object' ? options : {};
 
   const hasExplicitStorage =
@@ -121,6 +125,7 @@ export function createStore(options = {}) {
   let currentState = createInitialAppState();
   let startupNotice = null;
   let lastQuickSpendTap = null;
+  let pendingUndo = null;
   let lastPersistedRaw = null;
   let quarantinedRawAtInit = null;
   let quarantinedPayloadFallback = null;
@@ -332,6 +337,7 @@ export function createStore(options = {}) {
   }
 
   function init() {
+    pendingUndo = null;
     const today = getToday();
     if (!adapter) {
       currentState = createInitialAppState();
@@ -485,6 +491,7 @@ export function createStore(options = {}) {
     }
     currentState = migrated;
     lastPersistedRaw = rawResult.raw;
+    pendingUndo = null;
     quarantinedRawAtInit = null;
     quarantinedPayloadFallback = null;
     migrationPersistenceBlocked = false;
@@ -1246,30 +1253,33 @@ export function createStore(options = {}) {
   }
 
   function deleteEntry(entryId) {
-    return commitMutation((draft, today) => {
+    let deletedCapture = null;
+    const previousEntry = commitMutation((draft, today) => {
       const idx = draft.ledger.findIndex((e) => e.id === entryId);
-      const previousEntry = idx >= 0 ? draft.ledger[idx] : null;
+      const targetEntry = idx >= 0 ? draft.ledger[idx] : null;
       validateEntryMutation({
         state: draft,
         action: 'delete',
-        previousEntry,
+        previousEntry: targetEntry,
         today,
       });
 
-      if (typeof previousEntry.goalId === 'string') {
+      if (typeof targetEntry.goalId === 'string') {
         reconcileLinkedGoalProgress(
           draft,
-          previousEntry.goalId,
-          -getGoalTransferSignedDeltaBigInt(previousEntry),
+          targetEntry.goalId,
+          -getGoalTransferSignedDeltaBigInt(targetEntry),
           'delete transfer'
         );
       }
 
+      let tombstonedOccurrenceId = null;
       if (Array.isArray(draft.recurringOccurrences)) {
         for (const occ of draft.recurringOccurrences) {
-          if (occ && occ.status === 'posted' && occ.ledgerEntryId === previousEntry.id) {
+          if (occ && occ.status === 'posted' && occ.ledgerEntryId === targetEntry.id) {
             occ.status = 'deleted';
             occ.ledgerEntryId = null;
+            tombstonedOccurrenceId = occ.id;
           }
         }
       }
@@ -1277,13 +1287,155 @@ export function createStore(options = {}) {
       draft.ledger.splice(idx, 1);
 
       // Remove un-repaid split record attached to deleted expense
+      let removedSplit = null;
       const splitIdx = draft.splitRecords.findIndex((s) => s.sourceEntryId === entryId);
       if (splitIdx >= 0) {
+        removedSplit = draft.splitRecords[splitIdx];
         draft.splitRecords.splice(splitIdx, 1);
       }
 
-      return previousEntry;
+      deletedCapture = {
+        previousEntry: structuredClone(targetEntry),
+        removedSplit: removedSplit ? structuredClone(removedSplit) : null,
+        tombstonedOccurrenceId,
+        deletedOnDate: today,
+      };
+      return targetEntry;
     });
+
+    pendingUndo = {
+      undoId: generateId('undo'),
+      entry: deletedCapture.previousEntry,
+      split: deletedCapture.removedSplit,
+      tombstonedOccurrenceId: deletedCapture.tombstonedOccurrenceId,
+      deletedOnDate: deletedCapture.deletedOnDate,
+      expectedPersistedRaw: lastPersistedRaw,
+      expiresAtMs: nowMs() + undoTtlMs,
+    };
+    return previousEntry;
+  }
+
+  function getPendingUndoMeta() {
+    if (!pendingUndo) return null;
+    if (
+      nowMs() > pendingUndo.expiresAtMs ||
+      getToday() !== pendingUndo.deletedOnDate ||
+      lastPersistedRaw !== pendingUndo.expectedPersistedRaw
+    ) {
+      pendingUndo = null;
+      return null;
+    }
+    return {
+      undoId: pendingUndo.undoId,
+      entryId: pendingUndo.entry.id,
+      type: pendingUndo.entry.type,
+      amountPaise: pendingUndo.entry.amountPaise,
+      expiresAtMs: pendingUndo.expiresAtMs,
+    };
+  }
+
+  function undoDelete(undoId) {
+    if (typeof undoId !== 'string' || !pendingUndo || pendingUndo.undoId !== undoId) {
+      throw new Error('This undo option has expired or been replaced.');
+    }
+    if (nowMs() > pendingUndo.expiresAtMs || getToday() !== pendingUndo.deletedOnDate) {
+      pendingUndo = null;
+      throw new Error('Undo window has expired.');
+    }
+
+    const undoSlot = pendingUndo;
+    const restoredEntry = commitMutation((draft, today) => {
+      if (lastPersistedRaw !== undoSlot.expectedPersistedRaw) {
+        pendingUndo = null;
+        throw createConcurrentWriteError(
+          'Cannot undo deletion because data changed after the transaction was deleted.'
+        );
+      }
+
+      const entryToRestore = structuredClone(undoSlot.entry);
+      if (draft.ledger.some((e) => e.id === entryToRestore.id)) {
+        throw new Error('Transaction has already been restored.');
+      }
+      if (
+        undoSlot.split &&
+        draft.splitRecords.some(
+          (s) => s.id === undoSlot.split.id || s.sourceEntryId === entryToRestore.id
+        )
+      ) {
+        throw new Error('Split record already exists for this transaction.');
+      }
+
+      const targetPeriod = draft.periods?.[entryToRestore.periodKey];
+      if (!targetPeriod || targetPeriod.status !== 'active') {
+        throw new Error('Cannot undo deletion because its budget period is no longer active.');
+      }
+
+      if (typeof entryToRestore.goalId === 'string') {
+        reconcileLinkedGoalProgress(
+          draft,
+          entryToRestore.goalId,
+          getGoalTransferSignedDeltaBigInt(entryToRestore),
+          'undo delete transfer'
+        );
+      }
+
+      if (undoSlot.tombstonedOccurrenceId !== null || entryToRestore.recurringRuleId !== undefined) {
+        const occ = (draft.recurringOccurrences || []).find((o) =>
+          undoSlot.tombstonedOccurrenceId
+            ? o.id === undoSlot.tombstonedOccurrenceId
+            : o.ruleId === entryToRestore.recurringRuleId &&
+              o.scheduledDate === entryToRestore.recurringScheduledDate
+        );
+        if (
+          !occ ||
+          occ.status !== 'deleted' ||
+          occ.ledgerEntryId !== null ||
+          occ.ruleId !== entryToRestore.recurringRuleId ||
+          occ.scheduledDate !== entryToRestore.recurringScheduledDate
+        ) {
+          throw new Error(
+            'Cannot restore recurring transaction because its occurrence record has changed.'
+          );
+        }
+        occ.status = 'posted';
+        occ.ledgerEntryId = entryToRestore.id;
+      }
+
+      if (entryToRestore.type === 'fixed_expense' && entryToRestore.fixedInstanceId) {
+        const instList = draft.fixedExpenseInstances?.[entryToRestore.periodKey] || [];
+        const inst = instList.find((i) => i.instanceId === entryToRestore.fixedInstanceId);
+        if (!inst || inst.isSkipped || inst.isCarriedOver) {
+          throw new Error('Cannot restore fixed bill payment because the bill instance changed.');
+        }
+      }
+
+      if (entryToRestore.type === 'refund' && entryToRestore.relatedEntryId) {
+        const orig = draft.ledger.find((e) => e.id === entryToRestore.relatedEntryId);
+        if (
+          !orig ||
+          orig.effectiveDate !== entryToRestore.relatedEffectiveDate ||
+          orig.category !== entryToRestore.category
+        ) {
+          throw new Error('Cannot restore linked refund because its original expense changed.');
+        }
+      }
+
+      if (
+        entryToRestore.splitId &&
+        !(draft.splitRecords || []).some((s) => s.id === entryToRestore.splitId)
+      ) {
+        throw new Error('Cannot restore split-linked entry because its split record is missing.');
+      }
+
+      draft.ledger.push(entryToRestore);
+      if (undoSlot.split) {
+        draft.splitRecords.push(structuredClone(undoSlot.split));
+      }
+      return entryToRestore;
+    });
+
+    pendingUndo = null;
+    return { restored: true, entry: restoredEntry };
   }
 
   /**
@@ -1688,6 +1840,7 @@ export function createStore(options = {}) {
       }
       currentState = nextState;
       lastPersistedRaw = savedRaw;
+      pendingUndo = null;
       quarantinedRawAtInit = null;
       quarantinedPayloadFallback = null;
       migrationPersistenceBlocked = false;
@@ -2455,6 +2608,8 @@ export function createStore(options = {}) {
     addEntry,
     editEntry,
     deleteEntry,
+    undoDelete,
+    getPendingUndoMeta,
     addFixedRule,
     payFixedBill,
     skipFixedBill,

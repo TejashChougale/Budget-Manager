@@ -281,7 +281,46 @@ export function renderHistoryView(
                 try {
                   store.deleteEntry(entry.id);
                   confirmDeleteId = null;
-                  showToast('Transaction deleted.', 'info');
+                  const undoMeta =
+                    typeof store.getPendingUndoMeta === 'function'
+                      ? store.getPendingUndoMeta()
+                      : null;
+                  if (undoMeta) {
+                    showToast('Transaction deleted.', 'info', {
+                      actionLabel: 'Undo',
+                      durationMs: 7000,
+                      toastClass: 'toast--undo',
+                      onAction: () => {
+                        try {
+                          const res = store.undoDelete(undoMeta.undoId);
+                          showToast('Transaction restored.', 'success');
+                          const restoredId = res?.entry?.id;
+                          const activeHistoryRoot = root.isConnected
+                            ? root
+                            : (containerParent?.querySelector('.history-layout') ?? null);
+                          if (activeHistoryRoot && restoredId) {
+                            const restoredRow = findRowElement(
+                              activeHistoryRoot.querySelector('.history-groups-mount') ||
+                                activeHistoryRoot,
+                              restoredId
+                            );
+                            const focusTarget =
+                              restoredRow?.querySelector('.tx-actions button') ||
+                              activeHistoryRoot.querySelector('.history-clear-btn') ||
+                              activeHistoryRoot.querySelector('input[type="search"]');
+                            focusTarget?.focus();
+                          }
+                        } catch (undoErr) {
+                          showToast(
+                            undoErr?.message || 'Unable to undo transaction deletion.',
+                            undoErr?.code === 'CONCURRENT_STORAGE_WRITE' ? 'warning' : 'danger'
+                          );
+                        }
+                      },
+                    });
+                  } else {
+                    showToast('Transaction deleted.', 'info');
+                  }
                   if (root.isConnected) {
                     renderGroups({ refreshState: true });
                   }

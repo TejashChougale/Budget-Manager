@@ -42,15 +42,93 @@ export function el(tag, attrs = {}, ...children) {
  * @param {string} message
  * @param {'info' | 'success' | 'warning' | 'danger'} [tone]
  */
-export function showToast(message, tone = 'info') {
+export function showToast(message, tone = 'info', options = {}) {
   const region = document.getElementById('toast-region');
-  if (!region) return;
-  const toast = el('div', { className: `toast toast--${tone}`, role: 'status' }, message);
+  if (!region) return null;
+  const {
+    actionLabel = null,
+    onAction = null,
+    durationMs = 4200,
+    toastClass = '',
+    pauseOnHoverOrFocus = true,
+  } = options || {};
+
+  if (toastClass === 'toast--undo') {
+    for (const stale of region.querySelectorAll('.toast--undo')) {
+      stale.remove();
+    }
+  }
+
+  const classes = ['toast', `toast--${tone}`];
+  if (toastClass) classes.push(toastClass);
+
+  const toast = el('div', { className: classes.join(' '), role: 'status' });
+  toast.appendChild(el('span', { className: 'toast__message' }, message));
+
+  let leaveTimer = null;
+  let removeTimer = null;
+  let closed = false;
+
+  function clearTimers() {
+    if (leaveTimer !== null) {
+      window.clearTimeout(leaveTimer);
+      leaveTimer = null;
+    }
+    if (removeTimer !== null) {
+      window.clearTimeout(removeTimer);
+      removeTimer = null;
+    }
+  }
+
+  function scheduleDismiss() {
+    clearTimers();
+    if (closed) return;
+    const leaveDelay = Math.max(0, durationMs - 260);
+    leaveTimer = window.setTimeout(() => {
+      toast.classList.add('toast--leaving');
+    }, leaveDelay);
+    removeTimer = window.setTimeout(() => {
+      closed = true;
+      toast.remove();
+    }, durationMs);
+  }
+
+  if (actionLabel && typeof onAction === 'function') {
+    let acted = false;
+    const actionBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn--xs toast__action',
+        onClick: () => {
+          if (acted) return;
+          acted = true;
+          closed = true;
+          clearTimers();
+          actionBtn.disabled = true;
+          toast.remove();
+          onAction();
+        },
+      },
+      actionLabel
+    );
+    toast.appendChild(actionBtn);
+
+    if (pauseOnHoverOrFocus) {
+      toast.addEventListener('mouseenter', clearTimers);
+      toast.addEventListener('mouseleave', scheduleDismiss);
+      toast.addEventListener('focusin', clearTimers);
+      toast.addEventListener('focusout', () => {
+        if (!toast.contains(document.activeElement)) {
+          scheduleDismiss();
+        }
+      });
+    }
+  }
+
   region.appendChild(toast);
-  window.setTimeout(() => {
-    toast.classList.add('toast--leaving');
-  }, 3940);
-  window.setTimeout(() => toast.remove(), 4200);
+  scheduleDismiss();
+  return toast;
 }
 
 /**
