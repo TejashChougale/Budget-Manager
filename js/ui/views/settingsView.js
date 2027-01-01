@@ -628,7 +628,7 @@ export function renderSettingsView(
           type: 'button',
           className: 'btn btn--sm btn--primary',
           onClick: async () => {
-            if (isRestoring || !pendingBackupText) return;
+            if (isRestoring || !pendingBackupText || !confirmRestoreBtn.isConnected) return;
             isRestoring = true;
             settingsUiState.restoreError = null;
             restoreError.hidden = true;
@@ -761,7 +761,7 @@ export function renderSettingsView(
           type: 'button',
           className: 'btn btn--sm btn--primary',
           onClick: () => {
-            if (isImportingCsv || !pendingCsvText) return;
+            if (isImportingCsv || !pendingCsvText || !confirmCsvBtn.isConnected) return;
             isImportingCsv = true;
             settingsUiState.csvError = null;
             csvError.hidden = true;
@@ -860,9 +860,14 @@ export function renderSettingsView(
       showToast(successMessage, 'success');
     } catch (err) {
       const msg = `CSV export failed: ${err?.message || 'Unable to generate or download ledger CSV.'}`;
+      settingsUiState.csvError = msg;
       showToast(msg, 'danger');
-      csvError.textContent = msg;
-      csvError.hidden = false;
+      if (csvError.isConnected) {
+        csvError.textContent = msg;
+        csvError.hidden = false;
+      } else {
+        onSettingsUiChange?.();
+      }
     }
   }
 

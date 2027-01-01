@@ -102,6 +102,7 @@ import {
   playNonBlockingModalExit,
   prefersReducedMotion,
 } from '../js/ui/animate.js';
+import { downloadBlob } from '../js/ui/dom.js';
 import { openEntryModal } from '../js/ui/modals/entryModal.js';
 import { createSmartInsightsSection, resolveInsightHistoryPreset } from '../js/ui/smartInsights.js';
 import {
@@ -6137,7 +6138,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v20 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v21 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6158,6 +6159,7 @@ test('serviceWorker script: v20 install asset caching, selective activate cleanu
     ['budget-manager-shell-v17', new Map([['./index.html', 'v17-index'], ['./js/state/store.js', 'v17-store']])],
     ['budget-manager-shell-v18', new Map([['./index.html', 'v18-index'], ['./js/state/store.js', 'v18-store']])],
     ['budget-manager-shell-v19', new Map([['./index.html', 'v19-index'], ['./js/state/store.js', 'v19-store']])],
+    ['budget-manager-shell-v20', new Map([['./index.html', 'v20-index'], ['./js/state/store.js', 'v20-store']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6233,13 +6235,13 @@ test('serviceWorker script: v20 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v20 (NOT v19)
+  // 1. Install caches complete shell under budget-manager-shell-v21 (NOT v20)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v20'), 'Install must open budget-manager-shell-v20 cache');
+  assert(backingCaches.has('budget-manager-shell-v21'), 'Install must open budget-manager-shell-v21 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6257,7 +6259,7 @@ test('serviceWorker script: v20 install asset caching, selective activate cleanu
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v20 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v21 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
@@ -6279,7 +6281,8 @@ test('serviceWorker script: v20 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v17'), false, 'Obsolete v17 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v18'), false, 'Obsolete v18 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v19'), false, 'Obsolete v19 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v20'), true, 'Active v20 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v20'), false, 'Obsolete v20 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v21'), true, 'Active v21 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6293,7 +6296,7 @@ test('serviceWorker script: v20 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v20');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v21');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -20871,7 +20874,7 @@ test('phase4c batch3 M4-2: validateStateInvariants enforces reverse recurring oc
   );
 });
 
-test('phase4c batch4 M2-1: Service Worker v20 handles ignoreSearch query matching, offline navigation fallback, and rejects non-navigation HTML fallback', async () => {
+test('phase4c batch4 M2-1: Service Worker v21 handles ignoreSearch query matching, offline navigation fallback, and rejects non-navigation HTML fallback', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -20879,7 +20882,7 @@ test('phase4c batch4 M2-1: Service Worker v20 handles ignoreSearch query matchin
   const swSource = await swResp.text();
 
   const backingCaches = new Map([
-    ['budget-manager-shell-v19', new Map([['./index.html', 'v19-index']])],
+    ['budget-manager-shell-v20', new Map([['./index.html', 'v20-index']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
   ]);
   let cachePutCalls = 0;
@@ -20960,17 +20963,17 @@ test('phase4c batch4 M2-1: Service Worker v20 handles ignoreSearch query matchin
 
   new Function('self', 'caches', 'fetch', swSource)(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1 & 2. v20 install and v19 cleanup
+  // 1 & 2. v21 install and v20 cleanup
   let installP = null;
   for (const fn of listeners.get('install') || []) fn({ waitUntil(p) { installP = p; } });
   await installP;
-  assert(backingCaches.has('budget-manager-shell-v20'), 'Install must open budget-manager-shell-v20 cache');
+  assert(backingCaches.has('budget-manager-shell-v21'), 'Install must open budget-manager-shell-v21 cache');
 
   let activateP = null;
   for (const fn of listeners.get('activate') || []) fn({ waitUntil(p) { activateP = p; } });
   await activateP;
-  assertEqual(backingCaches.has('budget-manager-shell-v19'), false, 'Activate must delete obsolete v19 cache');
-  assertEqual(backingCaches.has('budget-manager-shell-v20'), true);
+  assertEqual(backingCaches.has('budget-manager-shell-v20'), false, 'Activate must delete obsolete v20 cache');
+  assertEqual(backingCaches.has('budget-manager-shell-v21'), true);
   assertEqual(backingCaches.has('unrelated-user-cache'), true);
 
   // 3. Query-string cache matching with ignoreSearch: true offline
@@ -20989,7 +20992,7 @@ test('phase4c batch4 M2-1: Service Worker v20 handles ignoreSearch query matchin
       });
     }
     const resp = await respP;
-    assert(resp && resp.fromCache === 'budget-manager-shell-v20', `Query URL ${queryUrl} must hit v20 cache offline`);
+    assert(resp && resp.fromCache === 'budget-manager-shell-v21', `Query URL ${queryUrl} must hit v21 cache offline`);
   }
   assertEqual(networkFetchCalls, 0, 'Query-string cache hits must not hit network');
 
@@ -21712,6 +21715,304 @@ test('stage3 undo UI: History delete shows accessible Undo toast, restores entry
       document.activeElement?.closest?.(`.tx-row--history[data-entry-id="${exp2.id}"]`) !== null,
       'Restored History row must receive focus after Undo'
     );
+  } finally {
+    cleanup();
+  }
+});
+
+test('phase4d batch1 restore concurrency: detects external write between preview and confirm, preserves newer data, and allows recovery', async () => {
+  if (typeof document === 'undefined') return;
+
+  const today = '2026-12-30';
+  const backing = createMemoryStorage();
+  const store = createStore({ storage: backing, getToday: () => today });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 100000 });
+
+  const seedBackup = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  seedBackup.init();
+  seedBackup.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 250000 });
+  const staleRestoreJson = seedBackup.exportBackup();
+
+  const extTab = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  extTab.init();
+  extTab.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 77700 });
+  const extRaw = extTab.exportBackup();
+
+  function selectBackupFile(inputEl, fileObj) {
+    Object.defineProperty(inputEl, 'files', {
+      configurable: true,
+      get: () => (fileObj ? [fileObj] : []),
+    });
+    if (fileObj) {
+      Object.defineProperty(inputEl, 'value', {
+        configurable: true,
+        writable: true,
+        value: `C:\\fakepath\\${fileObj.name}`,
+      });
+    }
+    inputEl.dispatchEvent(new Event('change'));
+  }
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('settings');
+    const getRestoreInput = () => document.getElementById('restore-file-input');
+    const getConfirmBtn = () =>
+      Array.from(document.querySelectorAll('.settings-card .confirm-box button')).find((b) =>
+        b.textContent.includes('Confirm Replace Data')
+      );
+    const getVisibleRestoreErr = () =>
+      Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find(
+        (el) => !el.hidden && el.textContent.trim().length > 0
+      );
+
+    selectBackupFile(getRestoreInput(), { name: 'restore.json', text: async () => staleRestoreJson });
+    await flushUiMicrotasks();
+    const confirmBtn = getConfirmBtn();
+    assert(Boolean(confirmBtn), 'Confirm Replace Data button must render');
+
+    // External tab modifies storage between preview and confirm click
+    backing.setItem(STORAGE_KEYS.PRIMARY, extRaw);
+    document.getElementById('toast-region').textContent = '';
+    confirmBtn.click();
+    for (let i = 0; i < 30 && !getVisibleRestoreErr(); i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const errEl = getVisibleRestoreErr();
+    assert(errEl && /another tab|concurrent/i.test(errEl.textContent), 'Must show actionable CONCURRENT_STORAGE_WRITE message');
+    assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), extRaw, 'External tab data must remain preserved');
+    assertEqual(store.getBalances().upi, 77700, 'Store must sync to newer external data');
+
+    // Stale confirm click must not overwrite newer data
+    confirmBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), extRaw);
+
+    // Recovery: selecting and confirming a valid backup after failure succeeds
+    selectBackupFile(getRestoreInput(), { name: 'recover.json', text: async () => staleRestoreJson });
+    await flushUiMicrotasks();
+    assertEqual(getVisibleRestoreErr(), undefined, 'New file pick must clear prior restore error');
+    getConfirmBtn().click();
+    for (let i = 0; i < 30 && store.getBalances().upi !== 250000; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assertEqual(store.getBalances().upi, 250000, 'Subsequent valid restore must recover cleanly');
+  } finally {
+    cleanup();
+  }
+});
+
+test('phase4d batch1 downloadBlob cleanup: revokes Object URL in finally even when a.click() throws', () => {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  const origClick = HTMLAnchorElement.prototype.click;
+
+  const revokedUrls = [];
+  URL.createObjectURL = () => 'blob:mock-url-123';
+  URL.revokeObjectURL = (u) => { revokedUrls.push(u); };
+  HTMLAnchorElement.prototype.click = () => {
+    throw new Error('Simulated anchor click failure');
+  };
+
+  try {
+    let caught = null;
+    try {
+      downloadBlob('col1,col2\r\na,b', 'text/csv', 'test.csv');
+    } catch (err) {
+      caught = err;
+    }
+    assert(caught && caught.message.includes('Simulated anchor click failure'), 'Original error must propagate');
+    assertEqual(revokedUrls.length, 1, 'URL.revokeObjectURL must run in finally');
+    assertEqual(revokedUrls[0], 'blob:mock-url-123');
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+    HTMLAnchorElement.prototype.click = origClick;
+  }
+});
+
+test('phase4d batch1 csv export failure: Export Importable CSV surfaces errors without false success toast and persists across re-render', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-30' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 50000 });
+
+  const origExportImportable = store.exportImportableCSV;
+  const origClick = HTMLAnchorElement.prototype.click;
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('settings');
+    const getBtn = () =>
+      Array.from(document.querySelectorAll('.settings-card button')).find((b) =>
+        b.textContent.includes('Export Importable CSV')
+      );
+    const getVisibleCsvErr = () =>
+      Array.from(document.querySelectorAll('.settings-card .form-error[role="alert"]')).find(
+        (el) => !el.hidden && el.textContent.trim().length > 0
+      );
+
+    // 1. exportImportableCSV() throws
+    store.exportImportableCSV = () => {
+      throw new Error('Simulated importable CSV failure');
+    };
+    document.getElementById('toast-region').textContent = '';
+    getBtn().click();
+    assert(Boolean(getVisibleCsvErr()), 'Must display inline CSV error');
+    assert(Boolean(document.querySelector('.toast--danger')), 'Must display danger toast');
+    assertEqual(document.querySelector('.toast--success'), null, 'Must never show false success toast');
+
+    // Error must survive Settings re-render
+    const errText = getVisibleCsvErr().textContent;
+    app.render();
+    assert(Boolean(getVisibleCsvErr()), 'CSV export error must persist across Settings re-render');
+    assertEqual(getVisibleCsvErr().textContent, errText);
+
+    // 2. downloadBlob() failure via anchor click throw
+    store.exportImportableCSV = origExportImportable;
+    HTMLAnchorElement.prototype.click = () => {
+      throw new Error('Simulated download failure');
+    };
+    document.getElementById('toast-region').textContent = '';
+    getBtn().click();
+    assert(getVisibleCsvErr()?.textContent.includes('Simulated download failure'));
+    assert(Boolean(document.querySelector('.toast--danger')));
+    assertEqual(document.querySelector('.toast--success'), null);
+
+    // 3. Recovery clears prior error on successful export
+    HTMLAnchorElement.prototype.click = origClick;
+    document.getElementById('toast-region').textContent = '';
+    getBtn().click();
+    assertEqual(getVisibleCsvErr(), undefined, 'Successful export must clear prior CSV error');
+    assert(Boolean(document.querySelector('.toast--success')));
+  } finally {
+    store.exportImportableCSV = origExportImportable;
+    HTMLAnchorElement.prototype.click = origClick;
+    cleanup();
+  }
+});
+
+test('phase4d batch1 cross-tab confirmation: external PRIMARY update and localStorage.clear() discard stale Settings confirm boxes', async () => {
+  if (typeof document === 'undefined' || typeof window === 'undefined' || !window.localStorage) return;
+
+  const today = '2026-12-30';
+  const savedLocalSnapshot = new Map();
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const k = window.localStorage.key(i);
+    if (k !== null) savedLocalSnapshot.set(k, window.localStorage.getItem(k));
+  }
+
+  function dispatchStorageSync({ key, newValue = null, storageArea = window.localStorage }) {
+    const ev = new Event('storage');
+    Object.defineProperties(ev, {
+      key: { value: key, enumerable: true },
+      newValue: { value: newValue, enumerable: true },
+      storageArea: { value: storageArea, enumerable: true },
+    });
+    window.dispatchEvent(ev);
+  }
+
+  function selectFile(inputEl, fileObj) {
+    Object.defineProperty(inputEl, 'files', {
+      configurable: true,
+      get: () => (fileObj ? [fileObj] : []),
+    });
+    Object.defineProperty(inputEl, 'value', {
+      configurable: true,
+      writable: true,
+      value: `C:\\fakepath\\${fileObj.name}`,
+    });
+    inputEl.dispatchEvent(new Event('change'));
+  }
+
+  try {
+    window.localStorage.clear();
+    const store = createStore({ getToday: () => today });
+    store.init();
+    store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 100000 });
+
+    const { app, cleanup } = mountUiTestHarness(store);
+    try {
+      app.navigate('settings');
+
+      // Open CSV confirm box, then fire external PRIMARY update
+      const csvHeader = 'id,effectiveDate,periodKey,type,categoryOrDetail,bucket,fromBucket,toBucket,amountINR,amountPaise,note';
+      const csvText = `${csvHeader}\r\nct_1,2026-12-10,2026-12-01,expense,food_mess,upi,,,100.00,10000,Stale CSV`;
+      selectFile(document.getElementById('import-csv-input'), { name: 'ct.csv', text: async () => csvText });
+      await flushUiMicrotasks();
+
+      const staleCsvConfirmBtn = Array.from(document.querySelectorAll('.settings-card .confirm-box button')).find((b) =>
+        b.textContent.includes('Confirm Import')
+      );
+      assert(Boolean(staleCsvConfirmBtn));
+
+      const extSeed = createStore({ storage: createMemoryStorage(), getToday: () => today });
+      extSeed.init();
+      extSeed.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 88800 });
+      const extRaw = extSeed.exportBackup();
+      window.localStorage.setItem(STORAGE_KEYS.PRIMARY, extRaw);
+      dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY, newValue: extRaw });
+
+      assertEqual(staleCsvConfirmBtn.isConnected, false, 'External sync must detach stale CSV confirm box');
+      assertEqual(store.getBalances().upi, 88800);
+      staleCsvConfirmBtn.click();
+      assertEqual(store.getBalances().upi, 88800, 'Clicking detached CSV confirm must not mutate state');
+
+      // Open Restore confirm box, then fire localStorage.clear() (key === null)
+      selectFile(document.getElementById('restore-file-input'), { name: 'ct.json', text: async () => extRaw });
+      await flushUiMicrotasks();
+      const staleRestoreConfirmBtn = Array.from(document.querySelectorAll('.settings-card .confirm-box button')).find((b) =>
+        b.textContent.includes('Confirm Replace Data')
+      );
+      assert(Boolean(staleRestoreConfirmBtn));
+
+      window.localStorage.clear();
+      dispatchStorageSync({ key: null, newValue: null });
+      assertEqual(staleRestoreConfirmBtn.isConnected, false, 'Clear sync must detach stale Restore confirm box');
+      assertEqual(store.getState().onboardingCompleted, false);
+    } finally {
+      cleanup();
+    }
+  } finally {
+    window.localStorage.clear();
+    for (const [k, v] of savedLocalSnapshot.entries()) {
+      window.localStorage.setItem(k, v);
+    }
+  }
+});
+
+test('phase4d batch1 app-shell integrity: all APP_SHELL_ASSETS exist and support multi-route navigation without network fallback errors', async () => {
+  if (typeof fetch !== 'function' || typeof document === 'undefined') return;
+
+  const swResp = await fetch('../sw.js');
+  assertEqual(swResp.ok, true);
+  const swSource = await swResp.text();
+  const match = swSource.match(/const APP_SHELL_ASSETS = \[([\s\S]*?)\];/);
+  assert(Boolean(match), 'sw.js must define APP_SHELL_ASSETS');
+
+  const assetPaths = Array.from(match[1].matchAll(/'([^']+)'/g)).map((m) => m[1]);
+  assert(assetPaths.length >= 40, 'APP_SHELL_ASSETS must include complete app shell');
+
+  for (const rel of assetPaths) {
+    const url = rel === './' ? '../index.html' : `../${rel.slice(2)}`;
+    const r = await fetch(url);
+    assertEqual(r.ok, true, `APP_SHELL_ASSETS entry ${rel} must be fetchable`);
+  }
+
+  // Multi-route navigation across all 5 supported routes succeeds cleanly
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-30' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 100000 });
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    for (const route of ['dashboard', 'analytics', 'bills', 'history', 'settings']) {
+      app.navigate(route);
+      assert(document.getElementById('app-main').children.length > 0, `Route ${route} must render content`);
+    }
   } finally {
     cleanup();
   }
