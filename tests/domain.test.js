@@ -22018,6 +22018,491 @@ test('phase4d batch1 app-shell integrity: all APP_SHELL_ASSETS exist and support
   }
 });
 
+test('phase4d batch2 A: complete backup round trip preserves all transactions, goals, splits, recurring records, and resists failed restore', async () => {
+  const today = '2026-12-30';
+  const s1 = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  s1.init();
+  s1.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 300000,
+    openingSavingsPaise: 100000,
+  });
+
+  const inc = s1.logTransaction({
+    type: 'income',
+    bucket: 'upi',
+    source: 'freelance',
+    amountPaise: 120000,
+    effectiveDate: '2026-12-03',
+    note: 'Client A',
+  }).entry;
+  const allow = s1.logTransaction({
+    type: 'allowance',
+    bucket: 'cash',
+    amountPaise: 40000,
+    effectiveDate: '2026-12-04',
+    note: 'Pocket',
+  }).entry;
+  const exp = s1.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 30000,
+    effectiveDate: '2026-12-05',
+    note: 'Dinner',
+    split: { friendName: 'Riya', owedPaise: 15000 },
+  }).entry;
+  const tr = s1.logTransaction({
+    type: 'transfer',
+    transferKind: 'internal',
+    fromBucket: 'upi',
+    toBucket: 'cash',
+    amountPaise: 20000,
+    effectiveDate: '2026-12-06',
+    note: 'ATM',
+  }).entry;
+
+  const goal = s1.addSavingsGoal({ name: 'Emergency', targetPaise: 500000 });
+  s1.contributeToGoal({
+    goalId: goal.id,
+    amountPaise: 50000,
+    source: 'upi',
+    effectiveDate: '2026-12-07',
+  });
+
+  const rule = s1.addRecurringRule({
+    title: 'Cloud',
+    kind: 'expense',
+    category: 'subscriptions',
+    amountPaise: 10000,
+    bucket: 'upi',
+    frequency: 'monthly',
+    startDate: '2026-12-08',
+  });
+  await s1.confirmRecurringOccurrence(rule.id, '2026-12-08');
+
+  const backupJson = s1.exportBackup();
+  const origState = s1.getState();
+
+  const freshBacking = createMemoryStorage();
+  let failWrites = false;
+  const freshStorage = {
+    get length() { return freshBacking.length; },
+    clear() { freshBacking.clear(); },
+    key(i) { return freshBacking.key(i); },
+    getItem(k) { return freshBacking.getItem(k); },
+    setItem(k, v) {
+      if (failWrites && k === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      freshBacking.setItem(k, v);
+    },
+    removeItem(k) { freshBacking.removeItem(k); },
+  };
+  const s2 = createStore({ storage: freshStorage, getToday: () => today });
+  s2.init();
+  await s2.restoreCompleteBackup(backupJson);
+
+  const restored = s2.getState();
+  assertEqual(restored.ledger.length, origState.ledger.length, 'Ledger entry count must match');
+  for (const id of [inc.id, allow.id, exp.id, tr.id]) {
+    assert(restored.ledger.some((e) => e.id === id), `Entry ${id} must preserve original ID`);
+  }
+  assertEqual(restored.savingsGoals.find((g) => g.id === goal.id).savedPaise, 50000);
+  assertEqual(restored.splitRecords.length, origState.splitRecords.length);
+  assertEqual(restored.recurringOccurrences.length, origState.recurringOccurrences.length);
+  assertEqual(JSON.stringify(s2.getBalances()), JSON.stringify(s1.getBalances()));
+  validateStateInvariants(restored, { today });
+
+  // Failed restore (corrupt JSON & quota write failure) must preserve existing restored data
+  await assertRejects(() => s2.restoreCompleteBackup('{broken json'), 'Corrupt backup must reject');
+  failWrites = true;
+  await assertRejects(() => s2.restoreCompleteBackup(backupJson), 'Quota failure must reject');
+  failWrites = false;
+  assertEqual(JSON.stringify(s2.getBalances()), JSON.stringify(s1.getBalances()));
+});
+
+test('phase4d batch2 B: CSV export/import round trip preserves special chars, enforces strict rejections, and isolates closed periods', () => {
+  const today = '2026-12-30';
+  const s1 = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  s1.init();
+  s1.completeOnboarding({
+    onboardingDate: '2026-11-10',
+    cycleStartDay: 1,
+    openingUpiPaise: 150000,
+  });
+  s1.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 10000,
+    effectiveDate: '2026-11-15',
+    note: 'Closed Nov',
+  });
+  s1.syncPeriodsToDate(today);
+
+  s1.logTransaction({
+    type: 'allowance',
+    bucket: 'cash',
+    amountPaise: 50000,
+    effectiveDate: '2026-12-02',
+    note: 'Dec "allowance", cash',
+  });
+  s1.logTransaction({
+    type: 'income',
+    bucket: 'upi',
+    source: 'freelance',
+    amountPaise: 70000,
+    effectiveDate: '2026-12-03',
+    note: '=SUM(A1:A2) note',
+  });
+  s1.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'travel',
+    amountPaise: 15000,
+    effectiveDate: '2026-12-04',
+    note: 'Cab\nreceipt',
+  });
+
+  const importableCsv = s1.exportImportableCSV();
+  const s2 = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  s2.init();
+  s2.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1 });
+  const res = s2.importTransactionsFromCSV(importableCsv);
+  assertEqual(res.importedCount, 3);
+  assertEqual(s2.getBalances().cash, 50000);
+  assertEqual(s2.getBalances().upi, 55000);
+
+  // Duplicate import into s2 rejects
+  assertThrows(() => s2.importTransactionsFromCSV(importableCsv), 'Re-importing same CSV IDs must reject');
+
+  // Empty dataset & malformed CSV reject
+  const sEmpty = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  sEmpty.init();
+  sEmpty.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1 });
+  assertThrows(() => s2.importTransactionsFromCSV(sEmpty.exportImportableCSV()), 'Header-only CSV must reject');
+  assertThrows(() => s2.importTransactionsFromCSV('bad,csv'), 'Malformed CSV must reject');
+
+  // Full export containing closed-period & opening_balance rejects direct import
+  assertThrows(() => s2.importTransactionsFromCSV(s1.exportCSV()), 'Full CSV with closed/opening rows must reject');
+});
+
+test('phase4d batch2 C: multi-tab conflicts prevent stale overwrites, sync UI, and discard open Settings confirmations', async () => {
+  if (typeof document === 'undefined' || typeof window === 'undefined' || !window.localStorage) return;
+
+  const today = '2026-12-30';
+  const savedLocalSnapshot = new Map();
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const k = window.localStorage.key(i);
+    if (k !== null) savedLocalSnapshot.set(k, window.localStorage.getItem(k));
+  }
+
+  function dispatchStorageSync({ key, newValue = null, storageArea = window.localStorage }) {
+    const ev = new Event('storage');
+    Object.defineProperties(ev, {
+      key: { value: key, enumerable: true },
+      newValue: { value: newValue, enumerable: true },
+      storageArea: { value: storageArea, enumerable: true },
+    });
+    window.dispatchEvent(ev);
+  }
+
+  try {
+    window.localStorage.clear();
+    const tabA = createStore({ getToday: () => today });
+    tabA.init();
+    tabA.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 100000 });
+    const backupBeforeB = tabA.exportBackup();
+
+    const { app, cleanup } = mountUiTestHarness(tabA);
+    try {
+      tabA.logTransaction({
+        type: 'expense',
+        bucket: 'upi',
+        category: 'food_mess',
+        amountPaise: 10000,
+        effectiveDate: '2026-12-10',
+        note: 'Tab A',
+      });
+      assertEqual(tabA.getBalances().upi, 90000);
+
+      // Tab B writes independently to shared localStorage
+      const tabB = createStore({ getToday: () => today });
+      tabB.init();
+      tabB.logTransaction({
+        type: 'expense',
+        bucket: 'upi',
+        category: 'travel',
+        amountPaise: 20000,
+        effectiveDate: '2026-12-11',
+        note: 'Tab B',
+      });
+      const rawAfterB = window.localStorage.getItem(STORAGE_KEYS.PRIMARY);
+
+      // Stale Tab A destructive restore detects Tab B write and rejects without overwriting
+      let conflictErr = null;
+      try {
+        await tabA.restoreCompleteBackup(backupBeforeB);
+      } catch (err) {
+        conflictErr = err;
+      }
+      assert(conflictErr && conflictErr.code === 'CONCURRENT_STORAGE_WRITE');
+      assertEqual(window.localStorage.getItem(STORAGE_KEYS.PRIMARY), rawAfterB);
+      assertEqual(tabA.getBalances().upi, 70000, 'Tab A must sync Tab B change');
+
+      // Tab A receives storage event on Settings with open confirm box -> discards stale confirm
+      app.navigate('settings');
+      const restoreInput = document.getElementById('restore-file-input');
+      Object.defineProperty(restoreInput, 'files', { configurable: true, get: () => [{ name: 'b.json', text: async () => backupBeforeB }] });
+      restoreInput.dispatchEvent(new Event('change'));
+      await flushUiMicrotasks();
+      const staleBtn = Array.from(document.querySelectorAll('.settings-card .confirm-box button')).find((b) =>
+        b.textContent.includes('Confirm Replace Data')
+      );
+      assert(Boolean(staleBtn));
+
+      dispatchStorageSync({ key: STORAGE_KEYS.PRIMARY, newValue: rawAfterB });
+      assertEqual(staleBtn.isConnected, false, 'Storage sync must detach stale confirm button');
+
+      // Storage clear event resets Tab A cleanly without overwriting cleared storage
+      window.localStorage.clear();
+      dispatchStorageSync({ key: null, newValue: null });
+      assertEqual(tabA.getState().onboardingCompleted, false);
+      assertEqual(window.localStorage.getItem(STORAGE_KEYS.PRIMARY), null);
+    } finally {
+      cleanup();
+    }
+  } finally {
+    window.localStorage.clear();
+    for (const [k, v] of savedLocalSnapshot.entries()) {
+      window.localStorage.setItem(k, v);
+    }
+  }
+});
+
+test('phase4d batch2 D: undo delete under concurrent changes, linked records, expiry, and persistence failures', async () => {
+  let today = '2026-12-30';
+  let now = 1700000000000;
+  const backing = createMemoryStorage();
+  let failPrimary = false;
+  const storage = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) { return backing.getItem(k); },
+    setItem(k, v) {
+      if (failPrimary && k === STORAGE_KEYS.PRIMARY) {
+        throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+      }
+      backing.setItem(k, v);
+    },
+    removeItem(k) { backing.removeItem(k); },
+  };
+  const store = createStore({ storage, getToday: () => today, nowMs: () => now, undoTtlMs: 5000 });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 300000 });
+
+  const goal = store.addSavingsGoal({ name: 'Trip', targetPaise: 100000 });
+  const contrib = store.contributeToGoal({ goalId: goal.id, amountPaise: 30000, source: 'upi', effectiveDate: '2026-12-05' }).transferEntry;
+  const splitExp = store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 40000,
+    effectiveDate: '2026-12-06',
+    note: 'Split',
+    split: { friendName: 'Sam', owedPaise: 20000 },
+  }).entry;
+  const rule = store.addRecurringRule({
+    title: 'Music',
+    kind: 'expense',
+    category: 'subscriptions',
+    amountPaise: 10000,
+    bucket: 'upi',
+    frequency: 'monthly',
+    startDate: '2026-12-07',
+  });
+  const recEntry = (await store.confirmRecurringOccurrence(rule.id, '2026-12-07')).entry;
+
+  for (const id of [contrib.id, splitExp.id, recEntry.id]) {
+    store.deleteEntry(id);
+    const undoId = store.getPendingUndoMeta().undoId;
+    store.undoDelete(undoId);
+    assertThrows(() => store.undoDelete(undoId), 'Duplicate undo must reject');
+  }
+  assertEqual(store.getState().savingsGoals.find((g) => g.id === goal.id).savedPaise, 30000);
+  assertEqual(store.getState().splitRecords.length, 1);
+  assertEqual(store.getState().recurringOccurrences[0].status, 'posted');
+
+  // Persistence failure rolls back cleanly and allows retry
+  store.deleteEntry(contrib.id);
+  const undoRetryId = store.getPendingUndoMeta().undoId;
+  failPrimary = true;
+  assertThrows(() => store.undoDelete(undoRetryId));
+  failPrimary = false;
+  store.undoDelete(undoRetryId);
+  assertEqual(store.getState().savingsGoals.find((g) => g.id === goal.id).savedPaise, 30000);
+
+  // Expiry & external modification block undo
+  store.deleteEntry(splitExp.id);
+  const expiredId = store.getPendingUndoMeta().undoId;
+  now += 6000;
+  assertThrows(() => store.undoDelete(expiredId), 'Expired undo must reject');
+
+  store.deleteEntry(recEntry.id);
+  const concurrentId = store.getPendingUndoMeta().undoId;
+  const ext = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  ext.init();
+  ext.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 99000 });
+  const extRaw = ext.exportBackup();
+  backing.setItem(STORAGE_KEYS.PRIMARY, extRaw);
+  let errCaught = null;
+  try { store.undoDelete(concurrentId); } catch (e) { errCaught = e; }
+  assert(errCaught && errCaught.code === 'CONCURRENT_STORAGE_WRITE');
+  assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), extRaw);
+});
+
+test('phase4d batch2 E: Service Worker v20->v21 upgrade, offline navigation, missing asset rejection, and network recovery', async () => {
+  if (typeof fetch !== 'function' || typeof document === 'undefined') return;
+
+  const swResp = await fetch('../sw.js');
+  const swSource = await swResp.text();
+
+  const backingCaches = new Map([
+    ['budget-manager-shell-v20', new Map([['./index.html', 'v20-index']])],
+  ]);
+  let offline = true;
+  const listeners = new Map();
+  function matchInMap(storeMap, req, opts = {}) {
+    const raw = typeof req === 'string' ? req : req.url;
+    const u = new URL(raw, 'http://127.0.0.1/');
+    const pathOnly = '.' + u.pathname;
+    if (opts?.ignoreSearch) return storeMap.get(pathOnly) ?? storeMap.get(raw);
+    return storeMap.get(raw) ?? (u.search === '' ? storeMap.get(pathOnly) : undefined);
+  }
+  const fakeCaches = {
+    async open(name) {
+      if (!backingCaches.has(name)) backingCaches.set(name, new Map());
+      const m = backingCaches.get(name);
+      return {
+        async addAll(urls) { for (const u of urls) m.set(u, `cached:${u}`); },
+        async match(req, opts) { const h = matchInMap(m, req, opts); return h ? { fromCache: name, body: h } : undefined; },
+      };
+    },
+    async keys() { return Array.from(backingCaches.keys()); },
+    async delete(name) { return backingCaches.delete(name); },
+    async match(req, opts) {
+      for (const [name, m] of backingCaches.entries()) {
+        if (!name.startsWith('budget-manager-shell-')) continue;
+        const h = matchInMap(m, req, opts);
+        if (h) return { fromCache: name, body: h };
+      }
+      return undefined;
+    },
+  };
+  const fakeSelf = {
+    location: { origin: 'http://127.0.0.1' },
+    caches: fakeCaches,
+    clients: { async claim() {} },
+    skipWaiting() { return Promise.resolve(); },
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+  };
+  fakeSelf.self = fakeSelf;
+  const fakeFetch = async (req) => {
+    if (offline) throw new TypeError('Offline');
+    return { fromNetwork: true, url: typeof req === 'string' ? req : req.url };
+  };
+
+  new Function('self', 'caches', 'fetch', swSource)(fakeSelf, fakeCaches, fakeFetch);
+  let p1 = null;
+  for (const fn of listeners.get('install') || []) fn({ waitUntil(p) { p1 = p; } });
+  await p1;
+  let p2 = null;
+  for (const fn of listeners.get('activate') || []) fn({ waitUntil(p) { p2 = p; } });
+  await p2;
+
+  assertEqual(backingCaches.has('budget-manager-shell-v20'), false, 'v20 must be removed');
+  assertEqual(backingCaches.has('budget-manager-shell-v21'), true, 'v21 must be active');
+
+  // Offline query-string & navigation fallback
+  let qResp = null;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({ request: { method: 'GET', mode: 'navigate', url: 'http://127.0.0.1/?source=pwa' }, respondWith(p) { qResp = p; } });
+  }
+  assertEqual((await qResp)?.fromCache, 'budget-manager-shell-v21');
+
+  let navResp = null;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({ request: { method: 'GET', mode: 'navigate', url: 'http://127.0.0.1/bills' }, respondWith(p) { navResp = p; } });
+  }
+  assertEqual((await navResp)?.body, 'cached:./index.html');
+
+  // Missing non-navigation asset must reject
+  let assetErr = null;
+  let assetP = null;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({ request: { method: 'GET', mode: 'no-cors', url: 'http://127.0.0.1/missing.js' }, respondWith(p) { assetP = p; } });
+  }
+  try { await assetP; } catch (e) { assetErr = e; }
+  assert(assetErr !== null);
+
+  // Network recovery after reconnecting
+  offline = false;
+  let onlineP = null;
+  for (const fn of listeners.get('fetch') || []) {
+    fn({ request: { method: 'GET', mode: 'cors', url: 'http://127.0.0.1/api/ping.json' }, respondWith(p) { onlineP = p; } });
+  }
+  assertEqual((await onlineP)?.fromNetwork, true);
+});
+
+test('phase4d batch2 F: storage SecurityError, QuotaExceededError, quarantine, and post-recovery backup restore', async () => {
+  const today = '2026-12-30';
+
+  // 1. SecurityError on storage access
+  const secStore = createStore({ storage: null, getToday: () => today });
+  assertEqual(secStore.init().status, 'storage_unavailable');
+  assertThrows(() => secStore.completeOnboarding({ onboardingDate: today, cycleStartDay: 1 }));
+
+  // 2. Corrupt PRIMARY -> quarantine -> recovery once storage works
+  const backing = createMemoryStorage();
+  backing.setItem(STORAGE_KEYS.PRIMARY, '{corrupt json');
+  let blockWrites = false;
+  const stor = {
+    get length() { return backing.length; },
+    clear() { backing.clear(); },
+    key(i) { return backing.key(i); },
+    getItem(k) { return backing.getItem(k); },
+    setItem(k, v) {
+      if (blockWrites && k === STORAGE_KEYS.PRIMARY) throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+      backing.setItem(k, v);
+    },
+    removeItem(k) { backing.removeItem(k); },
+  };
+
+  const s = createStore({ storage: stor, getToday: () => today });
+  assertEqual(s.init().status, 'quarantined');
+  assertEqual(s.getQuarantinedPayload()?.rawPayload, '{corrupt json');
+
+  // Seed a valid backup, simulate QuotaExceededError during restore, then recover cleanly
+  const validSeed = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  validSeed.init();
+  validSeed.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 123400 });
+  const validBackup = validSeed.exportBackup();
+
+  blockWrites = true;
+  await assertRejects(() => s.restoreCompleteBackup(validBackup), 'Quota failure must reject restore');
+  blockWrites = false;
+  await s.restoreCompleteBackup(validBackup);
+  assertEqual(s.getBalances().upi, 123400);
+  assertEqual(s.getStartupNotice(), null);
+});
+
 export async function runFoundationTests() {
   const results = [];
   let passed = 0;
