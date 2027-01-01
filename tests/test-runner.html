@@ -3,23 +3,28 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Budget Manager — Phase 1 Foundation Tests</title>
+  <title>Budget Manager — Browser Test Suite</title>
   <link rel="stylesheet" href="../css/tokens.css">
   <link rel="stylesheet" href="../css/base.css">
   <style>
-    body { padding: 1rem; max-width: 44rem; margin: 0 auto; }
-    .summary { font-weight: 700; margin-bottom: 1rem; padding: 0.75rem 1rem; border-radius: 0.5rem; }
+    body { padding: 1rem; max-width: 52rem; margin: 0 auto; }
+    .summary { font-weight: 700; margin-bottom: 0.75rem; padding: 0.75rem 1rem; border-radius: 0.5rem; }
     .summary--pass { background: #dcfce7; color: #166534; }
     .summary--fail { background: #fee2e2; color: #991b1b; }
+    .module-summary { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; font-size: 0.875rem; }
+    .module-pill { padding: 0.25rem 0.625rem; border-radius: 999px; border: 1px solid var(--color-border); background: var(--color-surface); }
+    .module-pill--fail { border-color: #fca5a5; background: #fef2f2; color: #991b1b; }
     .test-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
     .test-item { padding: 0.625rem 0.75rem; border: 1px solid var(--color-border); border-radius: 0.5rem; background: var(--color-surface); }
     .test-item--fail { border-color: #fca5a5; background: #fef2f2; }
+    .test-module { margin-top: 0.2rem; font-size: 0.75rem; color: var(--color-text-muted, #64748b); }
     .test-err { margin-top: 0.25rem; font-family: var(--font-mono); font-size: 0.8125rem; color: #991b1b; }
   </style>
 </head>
 <body>
-  <h1>Budget Manager — Phase 1 Foundation Test Runner</h1>
+  <h1>Budget Manager — Modular Browser Test Runner</h1>
   <div id="summary" class="summary">Running tests...</div>
+  <div id="module-summary" class="module-summary" aria-label="Module breakdown"></div>
   <ul id="results" class="test-list"></ul>
 
   <script>
@@ -47,32 +52,122 @@
     })();
   </script>
   <script type="module">
+    const TEST_MODULES = [
+      { key: 'domain-core', label: 'Domain Core', path: './domain-core.test.js' },
+      { key: 'storage-safety', label: 'Storage & Safety', path: './storage-safety.test.js' },
+      { key: 'ui-workflows', label: 'UI Workflows', path: './ui-workflows.test.js' },
+      { key: 'integration', label: 'Integration', path: './integration.test.js' },
+    ];
+
     const summaryEl = document.getElementById('summary');
+    const moduleSummaryEl = document.getElementById('module-summary');
     const resultsEl = document.getElementById('results');
 
     try {
       if (window.location.protocol === 'file:') {
         window.__BM_TESTS_FINISHED__ = true;
       } else {
-        const { runFoundationTests } = await import('./domain.test.js');
-        const report = await runFoundationTests();
-        window.__BM_TESTS_FINISHED__ = true;
-        summaryEl.textContent = `${report.passed}/${report.total} tests passed (${report.failed} failed)`;
-        summaryEl.className = `summary ${report.failed === 0 ? 'summary--pass' : 'summary--fail'}`;
+        const params = new URLSearchParams(window.location.search);
+        const requestedModule = params.get('module');
+        const selectedModules = requestedModule
+          ? TEST_MODULES.filter((m) => m.key === requestedModule)
+          : TEST_MODULES;
 
-        for (const item of report.results) {
-          const li = document.createElement('li');
-          li.className = `test-item ${item.ok ? '' : 'test-item--fail'}`;
-          const title = document.createElement('div');
-          title.textContent = `${item.ok ? 'PASS' : 'FAIL'}: ${item.name}`;
-          li.appendChild(title);
-          if (!item.ok && item.error) {
-            const errEl = document.createElement('div');
-            errEl.className = 'test-err';
-            errEl.textContent = item.error;
-            li.appendChild(errEl);
+        if (requestedModule && selectedModules.length === 0) {
+          window.__BM_TESTS_FINISHED__ = true;
+          summaryEl.textContent = `0/0 tests passed (1 failed) — Unknown test module "${requestedModule}"`;
+          summaryEl.className = 'summary summary--fail';
+        } else {
+          // Wait until every selected ES test module finishes importing & registering tests before running
+          const settledLoads = await Promise.allSettled(
+            selectedModules.map((modSpec) => import(modSpec.path))
+          );
+
+          const moduleReports = [];
+          const allResults = [];
+          let totalPassed = 0;
+          let totalFailed = 0;
+          let totalCount = 0;
+
+          for (let i = 0; i < selectedModules.length; i += 1) {
+            const spec = selectedModules[i];
+            const loaded = settledLoads[i];
+
+            if (loaded.status === 'rejected') {
+              const errMsg =
+                loaded.reason instanceof Error ? loaded.reason.message : String(loaded.reason);
+              totalFailed += 1;
+              totalCount += 1;
+              moduleReports.push({ key: spec.key, label: spec.label, passed: 0, failed: 1, total: 1 });
+              allResults.push({
+                module: spec.key,
+                name: `${spec.label} module load`,
+                ok: false,
+                error: errMsg,
+              });
+              continue;
+            }
+
+            try {
+              const modReport = await loaded.value.runTests();
+              totalPassed += modReport.passed;
+              totalFailed += modReport.failed;
+              totalCount += modReport.total;
+              moduleReports.push({
+                key: spec.key,
+                label: spec.label,
+                passed: modReport.passed,
+                failed: modReport.failed,
+                total: modReport.total,
+              });
+              allResults.push(...modReport.results);
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              totalFailed += 1;
+              totalCount += 1;
+              moduleReports.push({ key: spec.key, label: spec.label, passed: 0, failed: 1, total: 1 });
+              allResults.push({
+                module: spec.key,
+                name: `${spec.label} module execution`,
+                ok: false,
+                error: errMsg,
+              });
+            }
           }
-          resultsEl.appendChild(li);
+
+          window.__BM_TESTS_FINISHED__ = true;
+          summaryEl.textContent = `${totalPassed}/${totalCount} tests passed (${totalFailed} failed)`;
+          summaryEl.className = `summary ${totalFailed === 0 ? 'summary--pass' : 'summary--fail'}`;
+
+          for (const mr of moduleReports) {
+            const pill = document.createElement('span');
+            pill.className = `module-pill ${mr.failed > 0 ? 'module-pill--fail' : ''}`;
+            pill.dataset.module = mr.key;
+            pill.textContent = `${mr.key}: ${mr.passed}/${mr.total}`;
+            moduleSummaryEl.appendChild(pill);
+          }
+
+          for (const item of allResults) {
+            const li = document.createElement('li');
+            li.className = `test-item ${item.ok ? '' : 'test-item--fail'}`;
+            li.dataset.module = item.module;
+            const title = document.createElement('div');
+            title.textContent = item.ok
+              ? `PASS: ${item.name}`
+              : `FAIL [${item.module}]: ${item.name}`;
+            li.appendChild(title);
+            const modEl = document.createElement('div');
+            modEl.className = 'test-module';
+            modEl.textContent = `Module: ${item.module}`;
+            li.appendChild(modEl);
+            if (!item.ok && item.error) {
+              const errEl = document.createElement('div');
+              errEl.className = 'test-err';
+              errEl.textContent = item.error;
+              li.appendChild(errEl);
+            }
+            resultsEl.appendChild(li);
+          }
         }
       }
     } catch (err) {
