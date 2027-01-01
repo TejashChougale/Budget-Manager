@@ -6138,7 +6138,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v21 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v22 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6160,6 +6160,7 @@ test('serviceWorker script: v21 install asset caching, selective activate cleanu
     ['budget-manager-shell-v18', new Map([['./index.html', 'v18-index'], ['./js/state/store.js', 'v18-store']])],
     ['budget-manager-shell-v19', new Map([['./index.html', 'v19-index'], ['./js/state/store.js', 'v19-store']])],
     ['budget-manager-shell-v20', new Map([['./index.html', 'v20-index'], ['./js/state/store.js', 'v20-store']])],
+    ['budget-manager-shell-v21', new Map([['./index.html', 'v21-index'], ['./js/state/store.js', 'v21-store']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6235,13 +6236,13 @@ test('serviceWorker script: v21 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v21 (NOT v20)
+  // 1. Install caches complete shell under budget-manager-shell-v22 (NOT v21)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v21'), 'Install must open budget-manager-shell-v21 cache');
+  assert(backingCaches.has('budget-manager-shell-v22'), 'Install must open budget-manager-shell-v22 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6259,7 +6260,7 @@ test('serviceWorker script: v21 install asset caching, selective activate cleanu
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v21 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v22 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
@@ -6282,7 +6283,8 @@ test('serviceWorker script: v21 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v18'), false, 'Obsolete v18 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v19'), false, 'Obsolete v19 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v20'), false, 'Obsolete v20 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v21'), true, 'Active v21 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v21'), false, 'Obsolete v21 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v22'), true, 'Active v22 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6296,7 +6298,7 @@ test('serviceWorker script: v21 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v21');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v22');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -20874,7 +20876,7 @@ test('phase4c batch3 M4-2: validateStateInvariants enforces reverse recurring oc
   );
 });
 
-test('phase4c batch4 M2-1: Service Worker v21 handles ignoreSearch query matching, offline navigation fallback, and rejects non-navigation HTML fallback', async () => {
+test('phase4c batch4 M2-1: Service Worker v22 handles ignoreSearch query matching, offline navigation fallback, and rejects non-navigation HTML fallback', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -20882,7 +20884,7 @@ test('phase4c batch4 M2-1: Service Worker v21 handles ignoreSearch query matchin
   const swSource = await swResp.text();
 
   const backingCaches = new Map([
-    ['budget-manager-shell-v20', new Map([['./index.html', 'v20-index']])],
+    ['budget-manager-shell-v21', new Map([['./index.html', 'v21-index']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
   ]);
   let cachePutCalls = 0;
@@ -20963,17 +20965,17 @@ test('phase4c batch4 M2-1: Service Worker v21 handles ignoreSearch query matchin
 
   new Function('self', 'caches', 'fetch', swSource)(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1 & 2. v21 install and v20 cleanup
+  // 1 & 2. v22 install and v21 cleanup
   let installP = null;
   for (const fn of listeners.get('install') || []) fn({ waitUntil(p) { installP = p; } });
   await installP;
-  assert(backingCaches.has('budget-manager-shell-v21'), 'Install must open budget-manager-shell-v21 cache');
+  assert(backingCaches.has('budget-manager-shell-v22'), 'Install must open budget-manager-shell-v22 cache');
 
   let activateP = null;
   for (const fn of listeners.get('activate') || []) fn({ waitUntil(p) { activateP = p; } });
   await activateP;
-  assertEqual(backingCaches.has('budget-manager-shell-v20'), false, 'Activate must delete obsolete v20 cache');
-  assertEqual(backingCaches.has('budget-manager-shell-v21'), true);
+  assertEqual(backingCaches.has('budget-manager-shell-v21'), false, 'Activate must delete obsolete v21 cache');
+  assertEqual(backingCaches.has('budget-manager-shell-v22'), true);
   assertEqual(backingCaches.has('unrelated-user-cache'), true);
 
   // 3. Query-string cache matching with ignoreSearch: true offline
@@ -20992,7 +20994,7 @@ test('phase4c batch4 M2-1: Service Worker v21 handles ignoreSearch query matchin
       });
     }
     const resp = await respP;
-    assert(resp && resp.fromCache === 'budget-manager-shell-v21', `Query URL ${queryUrl} must hit v21 cache offline`);
+    assert(resp && resp.fromCache === 'budget-manager-shell-v22', `Query URL ${queryUrl} must hit v22 cache offline`);
   }
   assertEqual(networkFetchCalls, 0, 'Query-string cache hits must not hit network');
 
@@ -22365,14 +22367,14 @@ test('phase4d batch2 D: undo delete under concurrent changes, linked records, ex
   assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), extRaw);
 });
 
-test('phase4d batch2 E: Service Worker v20->v21 upgrade, offline navigation, missing asset rejection, and network recovery', async () => {
+test('phase4d batch2 E: Service Worker v21->v22 upgrade, offline navigation, missing asset rejection, and network recovery', async () => {
   if (typeof fetch !== 'function' || typeof document === 'undefined') return;
 
   const swResp = await fetch('../sw.js');
   const swSource = await swResp.text();
 
   const backingCaches = new Map([
-    ['budget-manager-shell-v20', new Map([['./index.html', 'v20-index']])],
+    ['budget-manager-shell-v21', new Map([['./index.html', 'v21-index']])],
   ]);
   let offline = true;
   const listeners = new Map();
@@ -22427,15 +22429,15 @@ test('phase4d batch2 E: Service Worker v20->v21 upgrade, offline navigation, mis
   for (const fn of listeners.get('activate') || []) fn({ waitUntil(p) { p2 = p; } });
   await p2;
 
-  assertEqual(backingCaches.has('budget-manager-shell-v20'), false, 'v20 must be removed');
-  assertEqual(backingCaches.has('budget-manager-shell-v21'), true, 'v21 must be active');
+  assertEqual(backingCaches.has('budget-manager-shell-v21'), false, 'v21 must be removed');
+  assertEqual(backingCaches.has('budget-manager-shell-v22'), true, 'v22 must be active');
 
   // Offline query-string & navigation fallback
   let qResp = null;
   for (const fn of listeners.get('fetch') || []) {
     fn({ request: { method: 'GET', mode: 'navigate', url: 'http://127.0.0.1/?source=pwa' }, respondWith(p) { qResp = p; } });
   }
-  assertEqual((await qResp)?.fromCache, 'budget-manager-shell-v21');
+  assertEqual((await qResp)?.fromCache, 'budget-manager-shell-v22');
 
   let navResp = null;
   for (const fn of listeners.get('fetch') || []) {
@@ -22501,6 +22503,190 @@ test('phase4d batch2 F: storage SecurityError, QuotaExceededError, quarantine, a
   await s.restoreCompleteBackup(validBackup);
   assertEqual(s.getBalances().upi, 123400);
   assertEqual(s.getStartupNotice(), null);
+});
+
+test('phase4e batch1 settings accessibility: Quick Spend add/edit fields and showPaiseCheckbox have unique accessible labels and working interactions', () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-30' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 100000 });
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    app.navigate('settings');
+
+    // 1. Explicit showPaiseCheckbox label association & toggle
+    const paiseCb = document.getElementById('set-show-paise');
+    const paiseLabel = document.querySelector('label[for="set-show-paise"]');
+    assert(Boolean(paiseCb) && Boolean(paiseLabel), 'showPaiseCheckbox must have explicit label[for="set-show-paise"]');
+    const wasChecked = paiseCb.checked;
+    paiseLabel.click();
+    assertEqual(paiseCb.checked, !wasChecked, 'Clicking explicit label must toggle checkbox');
+
+    // 2. No duplicate IDs in Settings
+    const allIds = Array.from(document.querySelectorAll('#app-main [id]')).map((el) => el.id);
+    assertEqual(new Set(allIds).size, allIds.length, 'Settings must contain zero duplicate IDs');
+
+    // 3. Quick Spend Add form fields have accessible names and add works
+    const shortcutsCard = Array.from(document.querySelectorAll('.settings-card')).find((c) =>
+      c.textContent.includes('Quick Spend Shortcuts')
+    );
+    const addBtn = Array.from(shortcutsCard?.querySelectorAll('button') || []).find((b) =>
+      b.textContent.includes('+ Add')
+    );
+    assert(Boolean(addBtn), 'Quick Spend + Add button must exist');
+    addBtn.click();
+
+    const addForm = Array.from(document.querySelectorAll('.settings-card form')).find((f) =>
+      f.querySelector('button[type="submit"]')?.textContent.includes('Save Shortcut')
+    );
+    assert(Boolean(addForm));
+    const addName = addForm.querySelector('input[type="text"]');
+    const addAmt = addForm.querySelector('input[inputmode="decimal"]');
+    const addCat = addForm.querySelector('select');
+    assert(Boolean(addName?.getAttribute('aria-label')?.trim()), 'addName must have aria-label');
+    assert(Boolean(addAmt?.getAttribute('aria-label')?.trim()), 'addAmt must have aria-label');
+    assert(Boolean(addCat?.getAttribute('aria-label')?.trim()), 'addCat must have aria-label');
+
+    addName.value = 'Tea';
+    addAmt.value = '20';
+    addForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assert(store.getState().quickSpendShortcuts.some((s) => s.name === 'Tea' && s.amountPaise === 2000));
+
+    // 4. Quick Spend Edit form fields have accessible names and edit works
+    const editBtn = Array.from(document.querySelectorAll('.settings-card button')).find(
+      (b) => b.getAttribute('aria-label')?.includes('Edit shortcut Tea') || b.title === 'Edit shortcut'
+    );
+    const shortcutEditBtn =
+      editBtn ||
+      Array.from(document.querySelectorAll('.settings-card .icon-btn')).find((b) =>
+        b.getAttribute('aria-label')?.toLowerCase().includes('edit')
+      );
+    assert(Boolean(shortcutEditBtn), 'Quick Spend edit button must exist');
+    shortcutEditBtn.click();
+
+    const editForm = Array.from(document.querySelectorAll('.settings-card form')).find((f) =>
+      f.querySelector('button[type="submit"]')?.textContent.includes('Update Shortcut')
+    );
+    assert(Boolean(editForm));
+    const editName = editForm.querySelector('input[type="text"]');
+    const editAmt = editForm.querySelector('input[inputmode="decimal"]');
+    const editCat = editForm.querySelector('select');
+    assert(Boolean(editName?.getAttribute('aria-label')?.trim()), 'editName must have aria-label');
+    assert(Boolean(editAmt?.getAttribute('aria-label')?.trim()), 'editAmt must have aria-label');
+    assert(Boolean(editCat?.getAttribute('aria-label')?.trim()), 'editCat must have aria-label');
+
+    editName.value = 'Masala Tea';
+    editAmt.value = '25';
+    editForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assert(store.getState().quickSpendShortcuts.some((s) => s.name === 'Masala Tea' && s.amountPaise === 2500));
+  } finally {
+    cleanup();
+  }
+});
+
+test('phase4e batch1 mobile touch targets: targeted controls meet >= 44px on 320px/375px/430px without overflow or desktop regression', async () => {
+  if (typeof document === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-30' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 150000 });
+  store.addQuickSpendShortcut({ name: 'Coffee', amountPaise: 3000, category: 'chai_snacks' });
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 10000,
+    effectiveDate: '2026-12-10',
+    note: 'Lunch',
+  });
+
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.top = '0';
+  iframe.style.height = '844px';
+  iframe.style.border = '0';
+  iframe.style.visibility = 'hidden';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en"><head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/layout.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div id="app" class="app-shell">
+        <header class="app-header"><div class="app-header__inner"><nav id="top-nav" class="top-nav"></nav></div></header>
+        <main id="app-main" class="app-main"></main>
+        <nav id="bottom-nav" class="bottom-nav"></nav>
+      </div>
+    </body></html>`);
+    iframeDoc.close();
+
+    const styleLinks = Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.all(
+      styleLinks.map((link) =>
+        link.sheet
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+              link.addEventListener('load', resolve, { once: true });
+              link.addEventListener('error', resolve, { once: true });
+            })
+      )
+    );
+
+    // Render Dashboard & Settings inside iframe to verify real computed CSS dimensions
+    const mainEl = iframeDoc.getElementById('app-main');
+    const measureForWidth = (widthPx, routeFn) => {
+      iframe.style.width = `${widthPx}px`;
+      mainEl.textContent = '';
+      mainEl.appendChild(routeFn());
+      // Force layout
+      void iframeDoc.documentElement.offsetWidth;
+      return iframeDoc.documentElement.scrollWidth - iframeDoc.documentElement.clientWidth;
+    };
+
+    for (const widthPx of [320, 375, 430]) {
+      const dashOverflow = measureForWidth(widthPx, () =>
+        renderDashboardView(store, { onOpenEntryModal: () => {}, onNavigate: () => {} })
+      );
+      assertEqual(dashOverflow <= 0, true, `Dashboard must not overflow at ${widthPx}px`);
+      for (const el of mainEl.querySelectorAll('.quick-bucket-btn, .quick-chip, .btn--sm, .btn--xs, .link-btn')) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        assert(rect.height >= 43.5, `Mobile control ${el.className} height ${rect.height}px < 44px at ${widthPx}px`);
+        if (el.classList.contains('quick-bucket-btn')) {
+          assert(rect.width >= 43.5, `quick-bucket-btn width ${rect.width}px < 44px at ${widthPx}px`);
+        }
+      }
+
+      const settingsOverflow = measureForWidth(widthPx, () => renderSettingsView(store));
+      assertEqual(settingsOverflow <= 0, true, `Settings must not overflow at ${widthPx}px`);
+      for (const el of mainEl.querySelectorAll('.icon-btn, .btn--sm, .btn--xs')) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        assert(rect.height >= 43.5, `Settings control ${el.className} height ${rect.height}px < 44px at ${widthPx}px`);
+        if (el.classList.contains('icon-btn')) {
+          assert(rect.width >= 43.5, `Settings icon-btn width ${rect.width}px < 44px at ${widthPx}px`);
+        }
+      }
+    }
+
+    // Desktop (1280px) preserves compact .btn--sm / .icon-btn sizing (< 44px)
+    measureForWidth(1280, () => renderSettingsView(store));
+    const desktopIconBtn = mainEl.querySelector('.icon-btn');
+    assert(Boolean(desktopIconBtn));
+    assert(desktopIconBtn.getBoundingClientRect().height < 44, 'Desktop .icon-btn must remain compact (< 44px)');
+  } finally {
+    iframe.remove();
+  }
 });
 
 export async function runFoundationTests() {

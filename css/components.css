@@ -3072,3 +3072,26 @@
     transition: none;
   }
 }
+
+@media (max-width: 767px) {
+  .icon-btn,
+  .quick-bucket-btn {
+    min-width: var(--tap-min);
+    min-height: var(--tap-min);
+  }
+
+  .btn--sm,
+  .btn--xs,
+  .quick-chip,
+  .summary-period-select,
+  .link-btn,
+  .link-btn--xs {
+    min-height: var(--tap-min);
+  }
+
+  .link-btn,
+  .link-btn--xs {
+    display: inline-flex;
+    align-items: center;
+  }
+}

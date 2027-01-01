@@ -486,7 +486,7 @@ export function renderSettingsView(
     ),
     el(
       'label',
-      { className: 'checkbox-row' },
+      { className: 'checkbox-row', for: 'set-show-paise' },
       showPaiseCheckbox,
       el('span', {}, 'Always show .00 paise in summary figures')
     ),
@@ -1158,9 +1158,19 @@ export function renderSettingsView(
     );
 
     if (showAddShortcut) {
-      const addName = el('input', { type: 'text', maxLength: MAX_SHORTCUT_NAME_LENGTH, placeholder: 'e.g. Coffee' });
-      const addAmt = el('input', { type: 'text', inputMode: 'decimal', placeholder: 'e.g. 25' });
-      const addCat = el('select', {});
+      const addName = el('input', {
+        type: 'text',
+        maxLength: MAX_SHORTCUT_NAME_LENGTH,
+        placeholder: 'e.g. Coffee',
+        'aria-label': 'Shortcut name',
+      });
+      const addAmt = el('input', {
+        type: 'text',
+        inputMode: 'decimal',
+        placeholder: 'e.g. 25',
+        'aria-label': 'Shortcut amount in INR',
+      });
+      const addCat = el('select', { 'aria-label': 'Shortcut category' });
       for (const c of EXPENSE_CATEGORIES) {
         addCat.appendChild(el('option', { value: c, selected: c === 'chai_snacks' }, CATEGORY_LABELS[c]));
       }
@@ -1265,9 +1275,19 @@ export function renderSettingsView(
       );
 
       if (isEditing) {
-        const editName = el('input', { type: 'text', maxLength: MAX_SHORTCUT_NAME_LENGTH, value: sc.name });
-        const editAmt = el('input', { type: 'text', inputMode: 'decimal', value: paiseToEditableString(sc.amountPaise) });
-        const editCat = el('select', {});
+        const editName = el('input', {
+          type: 'text',
+          maxLength: MAX_SHORTCUT_NAME_LENGTH,
+          value: sc.name,
+          'aria-label': 'Edit shortcut name',
+        });
+        const editAmt = el('input', {
+          type: 'text',
+          inputMode: 'decimal',
+          value: paiseToEditableString(sc.amountPaise),
+          'aria-label': 'Edit shortcut amount in INR',
+        });
+        const editCat = el('select', { 'aria-label': 'Edit shortcut category' });
         for (const c of EXPENSE_CATEGORIES) {
           editCat.appendChild(el('option', { value: c, selected: c === sc.category }, CATEGORY_LABELS[c]));
         }
