@@ -63,6 +63,7 @@ function getTimeGreeting() {
 export function renderDashboardView(
   store,
   {
+    initialState = null,
     onOpenEntryModal,
     onNavigate,
     summaryPeriodKey = null,
@@ -76,7 +77,7 @@ export function renderDashboardView(
     selectViewModel = selectDashboardViewModel,
   } = {}
 ) {
-  const state = store.getState();
+  const state = initialState ?? store.getState();
   const today = store.getToday();
   const vm = selectViewModel(state, today, { summaryPeriodKey });
   const showPaise = state.settings.showPaiseInSummary;
@@ -627,9 +628,9 @@ export function renderDashboardView(
   let showLeftoverConfirm = false;
   let activeGoalAction = null;
 
-  function renderGoalsCard(initialGoalsVm = null) {
+  function renderGoalsCard(initialGoalsVm = null, stateSnapshot = null) {
     goalsCard.textContent = '';
-    const latestState = store.getState();
+    const latestState = initialGoalsVm ? stateSnapshot : (stateSnapshot ?? store.getState());
     const gVm = initialGoalsVm ?? selectSavingsGoalsViewModel(latestState);
     const goalErr = el('div', { className: 'form-error', role: 'alert', hidden: true });
 
@@ -1000,7 +1001,7 @@ export function renderDashboardView(
     }
     goalsCard.appendChild(goalsList);
   }
-  renderGoalsCard(vm.savingsGoals);
+  renderGoalsCard(vm.savingsGoals, state);
 
   // Smart Monthly Summary Card
   const ms = vm.monthlySummary;
@@ -1350,15 +1351,19 @@ export function renderDashboardView(
     'aria-label': 'Recurring Transactions',
   });
 
-  function renderRecurringCard(initialRecurring = null) {
+  function renderRecurringCard(initialRecurring = null, stateSnapshot = null) {
     recurringCard.textContent = '';
-    const latestState = store.getState();
-    const latestToday = store.getToday();
-    const { pending, upcoming } =
-      initialRecurring ?? {
-        pending: selectPendingRecurringOccurrences(latestState, latestToday),
-        upcoming: selectUpcomingRecurringOccurrences(latestState, latestToday, { horizonDays: 30 }),
-      };
+    let pending;
+    let upcoming;
+    if (initialRecurring) {
+      pending = initialRecurring.pending;
+      upcoming = initialRecurring.upcoming;
+    } else {
+      const latestState = stateSnapshot ?? store.getState();
+      const latestToday = store.getToday();
+      pending = selectPendingRecurringOccurrences(latestState, latestToday);
+      upcoming = selectUpcomingRecurringOccurrences(latestState, latestToday, { horizonDays: 30 });
+    }
     const coordination = store.getRecurringCoordinationCapabilities();
     const processingEnabled = Boolean(coordination.recurringProcessingEnabled);
     const overdueCount = pending.filter((item) => item.isOverdue).length;

@@ -102,6 +102,7 @@ function resolveDisplayMetaPart(part, note) {
 export function renderHistoryView(
   store,
   {
+    initialState = null,
     onOpenEntryModal,
     filterState,
     onFilterChange,
@@ -110,8 +111,8 @@ export function renderHistoryView(
   } = {}
 ) {
   const today = store.getToday();
-  let state = store.getState();
-  let historyContext = prepareHistorySearchContext(state);
+  let state = initialState ?? store.getState();
+  let historyContext = null;
   const defaults = createDefaultHistoryFilters();
   const filters = filterState ?? createDefaultHistoryFilters();
   for (const [k, v] of Object.entries(defaults)) {
@@ -477,7 +478,7 @@ export function renderHistoryView(
   function renderGroups({ refreshState = false } = {}) {
     if (refreshState) {
       state = store.getState();
-      historyContext = prepareHistorySearchContext(state);
+      historyContext = null;
     }
     listMount.textContent = '';
     const result = selectHistoryResults(state, filters, historyContext);

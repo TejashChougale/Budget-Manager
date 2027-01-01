@@ -323,6 +323,7 @@ function buildRecurringRuleForm({
 export function renderSettingsView(
   store,
   {
+    initialState = null,
     installPrompt = null,
     onTriggerInstall,
     settingsUiState = { restoreError: null, resetError: null, exportWarning: null, exportError: null },
@@ -332,7 +333,7 @@ export function renderSettingsView(
     animateEntrance = false,
   } = {}
 ) {
-  const state = store.getState();
+  const state = initialState ?? store.getState();
   const activePeriod = getActivePeriod(state);
   const closedPeriods = getSortedPeriods(state)
     .filter((p) => p.status === 'closed' && p.summary)
@@ -1122,9 +1123,9 @@ export function renderSettingsView(
   let editingShortcutId = null;
   let showAddShortcut = false;
 
-  function renderShortcutsCard() {
+  function renderShortcutsCard(stateSnapshot = null) {
     shortcutsCard.textContent = '';
-    const latestState = store.getState();
+    const latestState = stateSnapshot ?? store.getState();
     const shortcuts = latestState.quickSpendShortcuts || [];
     const scErr = el('div', { className: 'form-error', role: 'alert', hidden: true });
 
@@ -1321,7 +1322,7 @@ export function renderSettingsView(
     });
     shortcutsCard.appendChild(list);
   }
-  renderShortcutsCard();
+  renderShortcutsCard(state);
 
   // Recurring Transactions Management & Occurrence History Card
   const recurringSettingsCard = el('section', {
@@ -1333,9 +1334,9 @@ export function renderSettingsView(
   let confirmDeleteRecurringId = null;
   let recurringRuleActionError = null;
 
-  function renderRecurringSettingsCard() {
+  function renderRecurringSettingsCard(stateSnapshot = null) {
     recurringSettingsCard.textContent = '';
-    const latestState = store.getState();
+    const latestState = stateSnapshot ?? store.getState();
     const rules = latestState.recurringRules || [];
     const historyItems = selectRecurringHistoryViewModel(latestState);
     const today = store.getToday();
@@ -1722,7 +1723,7 @@ export function renderSettingsView(
     }
     recurringSettingsCard.appendChild(historyBlock);
   }
-  renderRecurringSettingsCard();
+  renderRecurringSettingsCard(state);
 
   // Appearance / Theme Card (saved separately from financial AppState in localStorage)
   let appearanceCard = null;

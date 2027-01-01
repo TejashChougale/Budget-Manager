@@ -29,6 +29,179 @@ import {
   describeLedgerEntry,
 } from '../ui/formatters.js';
 
+const MAX_SELECTOR_CACHE_ENTRIES = 4;
+const dashboardViewModelCache = [];
+const historySearchContextCache = [];
+const historyResultsCache = [];
+const smartSpendingInsightsCache = [];
+
+function hashNum(acc, n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) {
+    acc.a = Math.imul(acc.a ^ 0x7f, 0x01000193) >>> 0;
+    acc.b = Math.imul(acc.b ^ 0x3d, 0x85ebca6b) >>> 0;
+    return;
+  }
+  const lo = n | 0;
+  const hi = Math.floor(n / 4294967296) | 0;
+  acc.a = Math.imul(acc.a ^ lo, 0x01000193) >>> 0;
+  acc.b = Math.imul(acc.b ^ (lo ^ Math.imul(hi, 0x9e3779b1)), 0x85ebca6b) >>> 0;
+  acc.b = Math.imul(acc.b ^ hi, 0xc2b2ae35) >>> 0;
+}
+
+function hashStr(acc, str) {
+  if (typeof str !== 'string') {
+    const tag =
+      str === null ? 0x11 : str === undefined ? 0x22 : str === false ? 0x33 : str === true ? 0x44 : 0x55;
+    acc.a = Math.imul(acc.a ^ tag, 0x01000193) >>> 0;
+    acc.b = Math.imul(acc.b ^ tag, 0x85ebca6b) >>> 0;
+    return;
+  }
+  const len = str.length;
+  acc.a = Math.imul(acc.a ^ len, 0x01000193) >>> 0;
+  acc.b = Math.imul(acc.b ^ (len + 0x51), 0x85ebca6b) >>> 0;
+  for (let i = 0; i < len; i += 1) {
+    const ch = str.charCodeAt(i);
+    acc.a = Math.imul(acc.a ^ ch, 0x01000193) >>> 0;
+    acc.b = Math.imul(acc.b ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+}
+
+function hashValue(acc, val) {
+  if (val === null || val === undefined || typeof val === 'boolean' || typeof val === 'string') {
+    hashStr(acc, val);
+    return;
+  }
+  if (typeof val === 'number') {
+    hashNum(acc, val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    hashNum(acc, val.length);
+    for (let i = 0; i < val.length; i += 1) {
+      hashValue(acc, val[i]);
+    }
+    return;
+  }
+  if (typeof val === 'object') {
+    const keys = Object.keys(val);
+    hashNum(acc, keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      hashStr(acc, k);
+      hashValue(acc, val[k]);
+    }
+  }
+}
+
+function computeStateDigest(state) {
+  if (!state || typeof state !== 'object') return 'invalid';
+  const acc = { a: 0x811c9dc5, b: 0x9e3779b9 };
+  hashNum(acc, state.schemaVersion);
+  hashValue(acc, state.onboardingCompleted);
+  hashStr(acc, state.onboardingDate);
+  hashStr(acc, state.lastCompletedRolloverPeriodKey);
+  hashStr(acc, state.dismissedRolloverSummaryKey);
+  hashValue(acc, state.settings);
+  hashValue(acc, state.allowancePlan);
+  hashValue(acc, state.periods);
+  hashValue(acc, state.fixedExpenseRules);
+  hashValue(acc, state.fixedExpenseInstances);
+  hashValue(acc, state.splitRecords);
+  hashValue(acc, state.savingsGoals);
+  hashValue(acc, state.recurringRules);
+  hashValue(acc, state.recurringOccurrences);
+  hashValue(acc, state.quickSpendShortcuts);
+
+  const ledger = state.ledger;
+  if (Array.isArray(ledger)) {
+    hashNum(acc, ledger.length);
+    for (let i = 0; i < ledger.length; i += 1) {
+      const e = ledger[i];
+      if (!e || typeof e !== 'object') {
+        hashStr(acc, null);
+        continue;
+      }
+      hashStr(acc, e.id);
+      hashStr(acc, e.type);
+      hashNum(acc, e.amountPaise);
+      hashStr(acc, e.effectiveDate);
+      hashStr(acc, e.periodKey);
+      hashStr(acc, e.createdAt);
+      hashStr(acc, e.updatedAt);
+      hashStr(acc, e.bucket);
+      hashStr(acc, e.fromBucket);
+      hashStr(acc, e.toBucket);
+      hashStr(acc, e.category);
+      hashStr(acc, e.source);
+      hashStr(acc, e.transferKind);
+      hashStr(acc, e.reason);
+      hashStr(acc, e.direction);
+      hashStr(acc, e.relatedEntryId);
+      hashStr(acc, e.relatedEffectiveDate);
+      hashStr(acc, e.instanceId);
+      hashValue(acc, e.settleOnPayment);
+      hashValue(acc, e.confirmCrossBucket);
+      hashStr(acc, e.splitId);
+      hashStr(acc, e.goalId);
+      hashStr(acc, e.recurringRuleId);
+      hashStr(acc, e.recurringScheduledDate);
+      hashStr(acc, e.note);
+    }
+  } else {
+    hashNum(acc, -1);
+  }
+  return `${acc.a.toString(36)}:${acc.b.toString(36)}:${Array.isArray(ledger) ? ledger.length : -1}`;
+}
+
+function lruGet(cache, digest, extraKey) {
+  for (let i = 0; i < cache.length; i += 1) {
+    const item = cache[i];
+    if (item.digest === digest && item.extraKey === extraKey) {
+      if (i > 0) {
+        cache.splice(i, 1);
+        cache.unshift(item);
+      }
+      return item.value;
+    }
+  }
+  return undefined;
+}
+
+function lruSet(cache, digest, extraKey, value) {
+  for (let i = cache.length - 1; i >= 0; i -= 1) {
+    if (cache[i].digest === digest && cache[i].extraKey === extraKey) {
+      cache.splice(i, 1);
+    }
+  }
+  cache.unshift({ digest, extraKey, value });
+  while (cache.length > MAX_SELECTOR_CACHE_ENTRIES) {
+    cache.pop();
+  }
+}
+
+function selectRecentEntriesAndLinkedParents(ledger, limit = 5) {
+  const top = [];
+  const linkedRefundParents = new Set();
+  for (let i = ledger.length - 1; i >= 0; i -= 1) {
+    const entry = ledger[i];
+    if (entry.type === 'refund' && entry.relatedEntryId) {
+      linkedRefundParents.add(entry.relatedEntryId);
+    }
+    if (top.length === limit && compareChronoDesc(entry, top[limit - 1]) >= 0) {
+      continue;
+    }
+    let insertAt = top.length;
+    while (insertAt > 0 && compareChronoDesc(entry, top[insertAt - 1]) < 0) {
+      insertAt -= 1;
+    }
+    top.splice(insertAt, 0, entry);
+    if (top.length > limit) {
+      top.pop();
+    }
+  }
+  return { topEntries: top, linkedRefundParents };
+}
+
 export const HISTORY_PAGE_SIZE = 50;
 
 export const DEFAULT_HISTORY_FILTERS = Object.freeze({
@@ -274,6 +447,13 @@ export function selectSavingsGoalsViewModel(state) {
  * @param {{ summaryPeriodKey?: string | null }} [options]
  */
 export function selectDashboardViewModel(state, today, { summaryPeriodKey = null } = {}) {
+  const digest = computeStateDigest(state);
+  const cacheKey = `${today ?? ''}\u0000${summaryPeriodKey ?? ''}`;
+  const cached = lruGet(dashboardViewModelCache, digest, cacheKey);
+  if (cached !== undefined) {
+    return structuredClone(cached);
+  }
+
   const balances = computeBucketBalances(state.ledger);
   const activePeriod = getActivePeriod(state);
   const safeToSpend = computeSafeToSpend(state, today);
@@ -319,10 +499,10 @@ export function selectDashboardViewModel(state, today, { summaryPeriodKey = null
     'Net saved this period'
   );
 
-  const reverseOrdered = [...sortLedgerChronologically(state.ledger)].reverse();
-  const recentTransactions = reverseOrdered.slice(0, 5).map((entry) => ({
+  const { topEntries, linkedRefundParents } = selectRecentEntriesAndLinkedParents(state.ledger || [], 5);
+  const recentTransactions = topEntries.map((entry) => ({
     entry,
-    permissions: getEntryPermissions(entry, state),
+    permissions: getEntryPermissionsFast(entry, state, linkedRefundParents),
   }));
 
   const sortedPeriods = getSortedPeriods(state);
@@ -351,7 +531,7 @@ export function selectDashboardViewModel(state, today, { summaryPeriodKey = null
     .filter((p) => p.status === 'closed' && p.summary)
     .reverse();
 
-  return {
+  const result = {
     activePeriod,
     availablePeriods,
     summaryPeriodKey: resolvedSummaryPeriodKey,
@@ -380,6 +560,8 @@ export function selectDashboardViewModel(state, today, { summaryPeriodKey = null
     closedPeriods,
     recentTransactions,
   };
+  lruSet(dashboardViewModelCache, digest, cacheKey, result);
+  return structuredClone(result);
 }
 
 const INCOMPLETE_TRAILING_DOT_INR_REGEX = /^(?:\d+|\d{1,2}(?:,\d{2})*,\d{3})\.$/;
@@ -547,7 +729,7 @@ function isRecurringLedgerEntry(entry, postedRecurringEntryIds) {
  * avoiding repeated state cloning, Intl formatting, and split/bill scans while typing.
  * @param {object} state
  */
-export function prepareHistorySearchContext(state) {
+function buildHistorySearchContext(state) {
   const ledger = state?.ledger || [];
   const linkedRefundParents = new Set();
   for (const e of ledger) {
@@ -633,6 +815,38 @@ export function prepareHistorySearchContext(state) {
   };
 }
 
+function getCachedHistorySearchContext(state, digest = computeStateDigest(state)) {
+  const cached = lruGet(historySearchContextCache, digest, '');
+  if (cached !== undefined) {
+    return cached;
+  }
+  const built = buildHistorySearchContext(state);
+  lruSet(historySearchContextCache, digest, '', built);
+  return built;
+}
+
+function cloneHistorySearchContext(ctx) {
+  return {
+    linkedRefundParents: new Set(ctx.linkedRefundParents),
+    fixedTitleByInstanceId: new Map(ctx.fixedTitleByInstanceId),
+    splitById: new Map(Array.from(ctx.splitById, ([k, v]) => [k, { ...v }])),
+    friendsBySourceEntryId: new Map(
+      Array.from(ctx.friendsBySourceEntryId, ([k, arr]) => [k, [...arr]])
+    ),
+    postedRecurringEntryIds: new Set(ctx.postedRecurringEntryIds),
+    hayByEntryId: new Map(ctx.hayByEntryId),
+  };
+}
+
+/**
+ * Builds single-pass lookup tables and pre-lowercased search strings for History filtering,
+ * avoiding repeated state cloning, Intl formatting, and split/bill scans while typing.
+ * @param {object} state
+ */
+export function prepareHistorySearchContext(state) {
+  return cloneHistorySearchContext(getCachedHistorySearchContext(state));
+}
+
 /**
  * Evaluates read-only search, multi-criteria filters, sorting, and incremental pagination
  * over the ledger while keeping balances, refunds, and accounting calculations untouched.
@@ -642,12 +856,15 @@ export function prepareHistorySearchContext(state) {
  * @param {ReturnType<typeof prepareHistorySearchContext>} [preparedContext]
  */
 export function selectHistoryResults(state, filters = {}, preparedContext = null) {
+  const digest = computeStateDigest(state);
   const ledger = state?.ledger || [];
   const typeFilter = filters.typeFilter ?? 'all';
   const bucketFilter = filters.bucketFilter ?? 'all';
   const categoryFilter = filters.categoryFilter ?? 'all';
   const fromDateRaw = String(filters.fromDate ?? '').trim();
   const toDateRaw = String(filters.toDate ?? '').trim();
+  const minAmountRaw = String(filters.minAmountText ?? '').trim();
+  const maxAmountRaw = String(filters.maxAmountText ?? '').trim();
   const sortBy = filters.sortBy ?? 'newest';
   const normalizedQuery = normalizeSearchText(filters.query);
   const queryTokens = normalizedQuery ? normalizedQuery.split(' ') : [];
@@ -655,6 +872,28 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
     Number.isInteger(filters.visibleLimit) && filters.visibleLimit > 0
       ? filters.visibleLimit
       : HISTORY_PAGE_SIZE;
+
+  const canUseCache = !preparedContext;
+  const filterKey = canUseCache
+    ? JSON.stringify([
+        typeFilter,
+        bucketFilter,
+        categoryFilter,
+        fromDateRaw,
+        toDateRaw,
+        minAmountRaw,
+        maxAmountRaw,
+        sortBy,
+        normalizedQuery,
+        visibleLimit,
+      ])
+    : '';
+  if (canUseCache) {
+    const cached = lruGet(historyResultsCache, digest, filterKey);
+    if (cached !== undefined) {
+      return structuredClone(cached);
+    }
+  }
 
   const minBound = parseAmountFilterBound(filters.minAmountText);
   const maxBound = parseAmountFilterBound(filters.maxAmountText);
@@ -712,7 +951,7 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
   const validationMessage = validationMessages.length > 0 ? validationMessages.join(' ') : null;
   const hasBlockingValidationError = validationIssues.some((issue) => issue.severity === 'error');
 
-  const ctx = preparedContext ?? prepareHistorySearchContext(state);
+  const ctx = preparedContext ?? getCachedHistorySearchContext(state, digest);
   const {
     linkedRefundParents,
     fixedTitleByInstanceId,
@@ -848,7 +1087,7 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
     groups = Array.from(groupsMap.entries()).map(([date, items]) => ({ date, items }));
   }
 
-  return {
+  const result = {
     layout: isAmountSort ? 'flat' : 'grouped',
     groups,
     totalLedgerCount: ledger.length,
@@ -862,6 +1101,11 @@ export function selectHistoryResults(state, filters = {}, preparedContext = null
     invalidFields,
     hasBlockingValidationError,
   };
+  if (canUseCache) {
+    lruSet(historyResultsCache, digest, filterKey, result);
+    return structuredClone(result);
+  }
+  return result;
 }
 
 /**
@@ -964,9 +1208,18 @@ export function selectSmartSpendingInsights(
   const resolvedToday = isOptionsObj ? today.today ?? null : today;
   const resolvedPeriodKey = isOptionsObj ? today.periodKey ?? null : periodKey;
 
-  return computeSmartSpendingInsights(state, resolvedPeriodKey, {
+  const digest = computeStateDigest(state);
+  const cacheKey = `${resolvedToday ?? ''}\u0000${resolvedPeriodKey ?? ''}`;
+  const cached = lruGet(smartSpendingInsightsCache, digest, cacheKey);
+  if (cached !== undefined) {
+    return structuredClone(cached);
+  }
+
+  const result = computeSmartSpendingInsights(state, resolvedPeriodKey, {
     today: resolvedToday,
     categoryLabels: CATEGORY_LABELS,
     showPaise: Boolean(state?.settings?.showPaiseInSummary),
   });
+  lruSet(smartSpendingInsightsCache, digest, cacheKey, result);
+  return structuredClone(result);
 }

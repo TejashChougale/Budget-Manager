@@ -37,9 +37,9 @@ function shortDayLabel(dateStr) {
  */
 export function renderAnalyticsView(
   store,
-  { summaryPeriodKey = null, onSelectSummaryPeriod, onNavigate, animateEntrance = false } = {}
+  { initialState = null, summaryPeriodKey = null, onSelectSummaryPeriod, onNavigate, animateEntrance = false } = {}
 ) {
-  const state = store.getState();
+  const state = initialState ?? store.getState();
   const today = store.getToday();
   const showPaise = state.settings.showPaiseInSummary;
   const fmt = (p) => formatPaiseINR(p, { showPaise });

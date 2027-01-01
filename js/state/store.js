@@ -2646,6 +2646,9 @@ export function createStore(options = {}) {
     getStorageBackend() {
       return storage;
     },
+    isOnboardingCompleted() {
+      return Boolean(currentState.onboardingCompleted);
+    },
     getState() {
       return structuredClone(currentState);
     },

@@ -283,9 +283,10 @@ export function mountApp({
   } catch {
     isSidebarCollapsed = false;
   }
-  let prevLedgerIds = new Set((store.getState().ledger ?? []).map((e) => e.id));
-  let prevDefaultSpendBucket = store.getState().settings.defaultSpendBucket;
-  let prevOnboardingCompleted = store.getState().onboardingCompleted;
+  const initialState = store.getState();
+  let prevLedgerIds = new Set((initialState.ledger ?? []).map((e) => e.id));
+  let prevDefaultSpendBucket = initialState.settings.defaultSpendBucket;
+  let prevOnboardingCompleted = initialState.onboardingCompleted;
   const historyFilters = createDefaultHistoryFilters();
   const recurringUiState = {
     busyKeys: new Map(),
@@ -867,6 +868,7 @@ export function mountApp({
     if (activeRoute === 'analytics') {
       mainEl.appendChild(
         renderAnalyticsView(store, {
+          initialState: state,
           summaryPeriodKey,
           onSelectSummaryPeriod: (key) => {
             summaryPeriodKey = key || null;
@@ -880,13 +882,14 @@ export function mountApp({
     }
 
     if (activeRoute === 'bills') {
-      mainEl.appendChild(renderBillsView(store, { onNavigate: navigate, animateEntrance }));
+      mainEl.appendChild(renderBillsView(store, { initialState: state, onNavigate: navigate, animateEntrance }));
       return;
     }
 
     if (activeRoute === 'history') {
       mainEl.appendChild(
         renderHistoryView(store, {
+          initialState: state,
           onOpenEntryModal: handleOpenEntryModal,
           filterState: historyFilters,
           animateEntrance,
@@ -899,6 +902,7 @@ export function mountApp({
     if (activeRoute === 'settings') {
       mainEl.appendChild(
         renderSettingsView(store, {
+          initialState: state,
           installPrompt: deferredInstallPrompt,
           onTriggerInstall: triggerInstall,
           settingsUiState,
@@ -919,6 +923,7 @@ export function mountApp({
 
     mainEl.appendChild(
       renderDashboardView(store, {
+        initialState: state,
         onOpenEntryModal: handleOpenEntryModal,
         onNavigate: navigate,
         summaryPeriodKey,
@@ -950,7 +955,11 @@ export function mountApp({
 
   function syncForNewDayIfNeeded() {
     if (typeof document !== 'undefined' && document.querySelector('#modal-root .modal-card')) return;
-    if (!store.getState().onboardingCompleted) return;
+    const onboarded =
+      typeof store.isOnboardingCompleted === 'function'
+        ? store.isOnboardingCompleted()
+        : store.getState().onboardingCompleted;
+    if (!onboarded) return;
     const currentToday = store.getToday();
     if (currentToday === lastRenderedToday) return;
 

@@ -1,5 +1,6 @@
 import { EXPENSE_CATEGORIES, MAX_CYCLE_START_DAY, MIN_CYCLE_START_DAY } from '../../domain/constants.js';
 import { formatPaiseINR, parseINRToPaise } from '../../domain/money.js';
+import { getActivePeriod } from '../../domain/periods.js';
 import { selectSplitSummary } from '../../domain/splits.js';
 import { selectDashboardViewModel, selectFixedBillsViewModel } from '../../state/selectors.js';
 import { applyRouteEntrance } from '../animate.js';
@@ -27,7 +28,11 @@ const FIXED_CATEGORY_OPTIONS = [
  * @param {object} store
  * @param {{ onNavigate?: (route: string) => void, animateEntrance?: boolean }} [options]
  */
-export function renderBillsView(store, { onNavigate, animateEntrance = false } = {}) {
+export function renderBillsView(
+  store,
+  { initialState = null, onNavigate, animateEntrance = false } = {}
+) {
+  const initialSnapshot = initialState ?? store.getState();
   const today = store.getToday();
 
   let payingInstanceId = null;
@@ -39,9 +44,9 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
   const billsContainer = el('section', { className: 'glass-card settings-card card-accent--amber' });
   const splitsContainer = el('section', { className: 'glass-card settings-card card-accent--teal' });
 
-  function renderBudgetOverviewCard() {
+  function renderBudgetOverviewCard(stateSnapshot = null) {
     budgetContainer.textContent = '';
-    const latestState = store.getState();
+    const latestState = stateSnapshot ?? store.getState();
     const dVm = selectDashboardViewModel(latestState, today);
     const showPaise = latestState.settings.showPaiseInSummary;
     const fmt = (p) => formatPaiseINR(p, { showPaise });
@@ -147,9 +152,9 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
     );
   }
 
-  function renderBillsCard() {
+  function renderBillsCard(stateSnapshot = null) {
     billsContainer.textContent = '';
-    const latestState = store.getState();
+    const latestState = stateSnapshot ?? store.getState();
     const vm = selectFixedBillsViewModel(latestState);
 
     const header = el(
@@ -454,11 +459,11 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
     billsContainer.appendChild(listEl);
   }
 
-  function renderSplitsCard() {
+  function renderSplitsCard(stateSnapshot = null) {
     splitsContainer.textContent = '';
-    const latestState = store.getState();
+    const latestState = stateSnapshot ?? store.getState();
     const vm = selectSplitSummary(latestState);
-    const activePeriod = selectFixedBillsViewModel(latestState).activePeriod;
+    const activePeriod = getActivePeriod(latestState);
 
     const openFriendsCount = vm.items.filter((i) => i.derived.outstandingPaise > 0).length;
     splitsContainer.appendChild(
@@ -644,9 +649,9 @@ export function renderBillsView(store, { onNavigate, animateEntrance = false } =
     splitsContainer.appendChild(listEl);
   }
 
-  renderBudgetOverviewCard();
-  renderBillsCard();
-  renderSplitsCard();
+  renderBudgetOverviewCard(initialSnapshot);
+  renderBillsCard(initialSnapshot);
+  renderSplitsCard(initialSnapshot);
   root.append(budgetContainer, billsContainer, splitsContainer);
   applyRouteEntrance(root, { animateEntrance });
   return root;

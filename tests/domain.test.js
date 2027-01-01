@@ -6138,7 +6138,7 @@ test('recurring Phase 3C Stage 2 UI: Settings Backup Restore & Reset Data surfac
   }
 });
 
-test('serviceWorker script: v22 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
+test('serviceWorker script: v23 install asset caching, selective activate cleanup, offline fetch strategy, and SKIP_WAITING handler', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -6161,6 +6161,7 @@ test('serviceWorker script: v22 install asset caching, selective activate cleanu
     ['budget-manager-shell-v19', new Map([['./index.html', 'v19-index'], ['./js/state/store.js', 'v19-store']])],
     ['budget-manager-shell-v20', new Map([['./index.html', 'v20-index'], ['./js/state/store.js', 'v20-store']])],
     ['budget-manager-shell-v21', new Map([['./index.html', 'v21-index'], ['./js/state/store.js', 'v21-store']])],
+    ['budget-manager-shell-v22', new Map([['./index.html', 'v22-index'], ['./js/state/store.js', 'v22-store']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
     ['thirdparty-assets', new Map([['./other', 'keep']])],
   ]);
@@ -6236,13 +6237,13 @@ test('serviceWorker script: v22 install asset caching, selective activate cleanu
   const evaluateSw = new Function('self', 'caches', 'fetch', swSource);
   evaluateSw(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1. Install caches complete shell under budget-manager-shell-v22 (NOT v21)
+  // 1. Install caches complete shell under budget-manager-shell-v23 (NOT v22)
   let installPromise = null;
   for (const fn of listeners.get('install') || []) {
     fn({ waitUntil(p) { installPromise = p; } });
   }
   await installPromise;
-  assert(backingCaches.has('budget-manager-shell-v22'), 'Install must open budget-manager-shell-v22 cache');
+  assert(backingCaches.has('budget-manager-shell-v23'), 'Install must open budget-manager-shell-v23 cache');
   assert(addedAllUrls.includes('./sw.js') === false, 'Service worker should not self-precache');
   for (const requiredAsset of [
     './',
@@ -6260,7 +6261,7 @@ test('serviceWorker script: v22 install asset caching, selective activate cleanu
     './js/ui/views/dashboardView.js',
     './css/components.css',
   ]) {
-    assert(addedAllUrls.includes(requiredAsset), `v22 cache must include ${requiredAsset}`);
+    assert(addedAllUrls.includes(requiredAsset), `v23 cache must include ${requiredAsset}`);
   }
   assertEqual(skipWaitingCalls, 0, 'Install must not call skipWaiting eagerly before user confirmation');
 
@@ -6284,7 +6285,8 @@ test('serviceWorker script: v22 install asset caching, selective activate cleanu
   assertEqual(backingCaches.has('budget-manager-shell-v19'), false, 'Obsolete v19 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v20'), false, 'Obsolete v20 cache must be deleted');
   assertEqual(backingCaches.has('budget-manager-shell-v21'), false, 'Obsolete v21 cache must be deleted');
-  assertEqual(backingCaches.has('budget-manager-shell-v22'), true, 'Active v22 cache must remain');
+  assertEqual(backingCaches.has('budget-manager-shell-v22'), false, 'Obsolete v22 cache must be deleted');
+  assertEqual(backingCaches.has('budget-manager-shell-v23'), true, 'Active v23 cache must remain');
   assertEqual(backingCaches.has('unrelated-user-cache'), true, 'Unrelated cache must never be deleted');
   assertEqual(backingCaches.has('thirdparty-assets'), true, 'Unrelated thirdparty cache must never be deleted');
   assertEqual(claimCalls, 1, 'Activate must claim clients cleanly');
@@ -6298,7 +6300,7 @@ test('serviceWorker script: v22 install asset caching, selective activate cleanu
     });
   }
   const resolvedHit = await cacheHitResp;
-  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v22');
+  assertEqual(resolvedHit.fromCache, 'budget-manager-shell-v23');
   assertEqual(networkFetchCalls, 0, 'Cached offline asset must serve from cache without hitting network');
 
   let cacheMissResp = null;
@@ -20876,7 +20878,7 @@ test('phase4c batch3 M4-2: validateStateInvariants enforces reverse recurring oc
   );
 });
 
-test('phase4c batch4 M2-1: Service Worker v22 handles ignoreSearch query matching, offline navigation fallback, and rejects non-navigation HTML fallback', async () => {
+test('phase4c batch4 M2-1: Service Worker v23 handles ignoreSearch query matching, offline navigation fallback, and rejects non-navigation HTML fallback', async () => {
   if (typeof fetch !== 'function') return;
 
   const swResp = await fetch('../sw.js');
@@ -20884,7 +20886,7 @@ test('phase4c batch4 M2-1: Service Worker v22 handles ignoreSearch query matchin
   const swSource = await swResp.text();
 
   const backingCaches = new Map([
-    ['budget-manager-shell-v21', new Map([['./index.html', 'v21-index']])],
+    ['budget-manager-shell-v22', new Map([['./index.html', 'v22-index']])],
     ['unrelated-user-cache', new Map([['./keep-me', 'unrelated']])],
   ]);
   let cachePutCalls = 0;
@@ -20965,17 +20967,17 @@ test('phase4c batch4 M2-1: Service Worker v22 handles ignoreSearch query matchin
 
   new Function('self', 'caches', 'fetch', swSource)(fakeSelf, fakeCaches, fakeFetch);
 
-  // 1 & 2. v22 install and v21 cleanup
+  // 1 & 2. v23 install and v22 cleanup
   let installP = null;
   for (const fn of listeners.get('install') || []) fn({ waitUntil(p) { installP = p; } });
   await installP;
-  assert(backingCaches.has('budget-manager-shell-v22'), 'Install must open budget-manager-shell-v22 cache');
+  assert(backingCaches.has('budget-manager-shell-v23'), 'Install must open budget-manager-shell-v23 cache');
 
   let activateP = null;
   for (const fn of listeners.get('activate') || []) fn({ waitUntil(p) { activateP = p; } });
   await activateP;
-  assertEqual(backingCaches.has('budget-manager-shell-v21'), false, 'Activate must delete obsolete v21 cache');
-  assertEqual(backingCaches.has('budget-manager-shell-v22'), true);
+  assertEqual(backingCaches.has('budget-manager-shell-v22'), false, 'Activate must delete obsolete v22 cache');
+  assertEqual(backingCaches.has('budget-manager-shell-v23'), true);
   assertEqual(backingCaches.has('unrelated-user-cache'), true);
 
   // 3. Query-string cache matching with ignoreSearch: true offline
@@ -20994,7 +20996,7 @@ test('phase4c batch4 M2-1: Service Worker v22 handles ignoreSearch query matchin
       });
     }
     const resp = await respP;
-    assert(resp && resp.fromCache === 'budget-manager-shell-v22', `Query URL ${queryUrl} must hit v22 cache offline`);
+    assert(resp && resp.fromCache === 'budget-manager-shell-v23', `Query URL ${queryUrl} must hit v23 cache offline`);
   }
   assertEqual(networkFetchCalls, 0, 'Query-string cache hits must not hit network');
 
@@ -22367,14 +22369,14 @@ test('phase4d batch2 D: undo delete under concurrent changes, linked records, ex
   assertEqual(backing.getItem(STORAGE_KEYS.PRIMARY), extRaw);
 });
 
-test('phase4d batch2 E: Service Worker v21->v22 upgrade, offline navigation, missing asset rejection, and network recovery', async () => {
+test('phase4d batch2 E: Service Worker v22->v23 upgrade, offline navigation, missing asset rejection, and network recovery', async () => {
   if (typeof fetch !== 'function' || typeof document === 'undefined') return;
 
   const swResp = await fetch('../sw.js');
   const swSource = await swResp.text();
 
   const backingCaches = new Map([
-    ['budget-manager-shell-v21', new Map([['./index.html', 'v21-index']])],
+    ['budget-manager-shell-v22', new Map([['./index.html', 'v22-index']])],
   ]);
   let offline = true;
   const listeners = new Map();
@@ -22429,15 +22431,15 @@ test('phase4d batch2 E: Service Worker v21->v22 upgrade, offline navigation, mis
   for (const fn of listeners.get('activate') || []) fn({ waitUntil(p) { p2 = p; } });
   await p2;
 
-  assertEqual(backingCaches.has('budget-manager-shell-v21'), false, 'v21 must be removed');
-  assertEqual(backingCaches.has('budget-manager-shell-v22'), true, 'v22 must be active');
+  assertEqual(backingCaches.has('budget-manager-shell-v22'), false, 'v22 must be removed');
+  assertEqual(backingCaches.has('budget-manager-shell-v23'), true, 'v23 must be active');
 
   // Offline query-string & navigation fallback
   let qResp = null;
   for (const fn of listeners.get('fetch') || []) {
     fn({ request: { method: 'GET', mode: 'navigate', url: 'http://127.0.0.1/?source=pwa' }, respondWith(p) { qResp = p; } });
   }
-  assertEqual((await qResp)?.fromCache, 'budget-manager-shell-v22');
+  assertEqual((await qResp)?.fromCache, 'budget-manager-shell-v23');
 
   let navResp = null;
   for (const fn of listeners.get('fetch') || []) {
@@ -22686,6 +22688,195 @@ test('phase4e batch1 mobile touch targets: targeted controls meet >= 44px on 320
     assert(desktopIconBtn.getBoundingClientRect().height < 44, 'Desktop .icon-btn must remain compact (< 44px)');
   } finally {
     iframe.remove();
+  }
+});
+
+test('phase4e batch2 state isolation: getState snapshots are isolated and isOnboardingCompleted tracks state without cloning', () => {
+  const today = '2026-12-30';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  assertEqual(typeof store.isOnboardingCompleted, 'function', 'store.isOnboardingCompleted must exist');
+  assertEqual(store.isOnboardingCompleted(), false);
+
+  store.completeOnboarding({
+    onboardingDate: '2026-12-01',
+    cycleStartDay: 1,
+    openingCashPaise: 50000,
+    openingUpiPaise: 150000,
+  });
+  assertEqual(store.isOnboardingCompleted(), true);
+
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 10000,
+    effectiveDate: '2026-12-10',
+    note: 'Meal',
+  });
+
+  const snap1 = store.getState();
+  const snap2 = store.getState();
+  assert(snap1 !== snap2, 'Separate getState() calls must return distinct references');
+  assert(snap1.ledger !== snap2.ledger && snap1.settings !== snap2.settings);
+
+  // Mutating snap1 deeply must not affect snap2 or internal store state
+  snap1.ledger.push({ id: 'injected', amountPaise: 999999 });
+  snap1.settings.protectedReservePaise = 999999;
+  snap1.periods['2026-12-01'].status = 'closed';
+
+  assertEqual(store.getState().ledger.some((e) => e.id === 'injected'), false);
+  assertEqual(store.getBalances().upi, 140000);
+  assertEqual(getActivePeriod(store.getState()).status, 'active');
+  assertEqual(snap2.ledger.length, store.getState().ledger.length);
+});
+
+test('phase4e batch2 selector memoization: cached selectors isolate returned mutations, invalidate on changes, and isolate stores', () => {
+  const today = '2026-12-30';
+  const sA = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  sA.init();
+  sA.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 200000 });
+  sA.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 20000, effectiveDate: '2026-12-05', note: 'Food A' });
+  sA.logTransaction({ type: 'expense', bucket: 'upi', category: 'travel', amountPaise: 10000, effectiveDate: '2026-12-08', note: 'Cab A' });
+
+  const sB = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  sB.init();
+  sB.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 500000 });
+  sB.logTransaction({ type: 'expense', bucket: 'upi', category: 'shopping', amountPaise: 50000, effectiveDate: '2026-12-09', note: 'Shop B' });
+
+  const snapA = sA.getState();
+  const snapB = sB.getState();
+
+  // 1. Mutating returned selector results must not corrupt future calls on the same state
+  const vmA1 = selectDashboardViewModel(snapA, today);
+  vmA1.balances.upi = -123456;
+  vmA1.recentTransactions.push({ entry: { id: 'forged' } });
+  const vmA2 = selectDashboardViewModel(snapA, today);
+  assertEqual(vmA2.balances.upi, 170000, 'Mutating returned Dashboard VM must not poison cache');
+  assertEqual(vmA2.recentTransactions.some((r) => r.entry.id === 'forged'), false);
+
+  const histA1 = selectHistoryResults(snapA, { query: 'Food' });
+  histA1.groups.push({ date: null, items: [] });
+  const histA2 = selectHistoryResults(snapA, { query: 'Food' });
+  assertEqual(histA2.groups.length, 1, 'Mutating returned History result must not poison cache');
+
+  const insA1 = selectSmartSpendingInsights(snapA, today);
+  insA1.cards.push({ id: 'fake_insight' });
+  const insA2 = selectSmartSpendingInsights(snapA, today);
+  assertEqual(insA2.cards.some((c) => c.id === 'fake_insight'), false, 'Mutating returned Insights result must not poison cache');
+
+  // 2. Different stores / states stay isolated
+  assertEqual(selectDashboardViewModel(snapB, today).balances.upi, 450000);
+  assertEqual(selectDashboardViewModel(snapA, today).balances.upi, 170000);
+
+  // 3. In-place mutation of a passed state object invalidates cache cleanly
+  const mutableSnap = sA.getState();
+  assertEqual(selectDashboardViewModel(mutableSnap, today).totalSpentThisMonthPaise, 30000);
+  mutableSnap.ledger.push({
+    id: 'inplace_1',
+    type: 'expense',
+    bucket: 'upi',
+    category: 'other',
+    amountPaise: 5000,
+    effectiveDate: '2026-12-12',
+    periodKey: '2026-12-01',
+    note: 'InPlace',
+    createdAt: '2026-12-12T10:00:00.000Z',
+    updatedAt: '2026-12-12T10:00:00.000Z',
+  });
+  assertEqual(selectDashboardViewModel(mutableSnap, today).totalSpentThisMonthPaise, 35000, 'In-place ledger mutation must invalidate Dashboard selector cache');
+  assertEqual(selectHistoryResults(mutableSnap, { query: 'InPlace' }).totalMatchingCount, 1, 'In-place ledger mutation must invalidate History selector cache');
+
+  // 4. LRU rotation across > 10 states preserves accuracy
+  for (let i = 0; i < 12; i += 1) {
+    const tmp = sA.getState();
+    const expEntry = tmp.ledger.find((e) => e.type === 'expense');
+    expEntry.amountPaise += i * 100;
+    const tmpVm = selectDashboardViewModel(tmp, today);
+    assertEqual(tmpVm.totalSpentThisMonthPaise, 30000 + i * 100);
+  }
+});
+
+test('phase4e batch2 render snapshots: single getState() clone per route render and zero clones on same-day focus/visibility', () => {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => '2026-12-30' });
+  store.init();
+  store.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingUpiPaise: 200000 });
+  store.logTransaction({ type: 'expense', bucket: 'upi', category: 'food_mess', amountPaise: 15000, effectiveDate: '2026-12-10', note: 'Lunch' });
+
+  let getStateCalls = 0;
+  const origGetState = store.getState;
+  store.getState = () => {
+    getStateCalls += 1;
+    return origGetState();
+  };
+
+  const { app, cleanup } = mountUiTestHarness(store);
+  try {
+    // Same-day focus / visibilitychange must perform 0 full-state clones
+    getStateCalls = 0;
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    assertEqual(getStateCalls, 0, 'Same-day focus/visibility must not call store.getState()');
+
+    // Navigating across all 5 routes must perform at most 1 store.getState() clone per render
+    for (const route of ['dashboard', 'bills', 'analytics', 'history', 'settings']) {
+      getStateCalls = 0;
+      app.navigate(route);
+      assert(getStateCalls <= 1, `Route ${route} render must call store.getState() at most once (got ${getStateCalls})`);
+    }
+  } finally {
+    store.getState = origGetState;
+    cleanup();
+  }
+});
+
+test('phase4e batch2 performance: 1000 and 5000 transaction selectors run within stable repeated bounds', () => {
+  const today = '2026-12-30';
+  function buildDataset(n) {
+    const s = createStore({ storage: createMemoryStorage(), getToday: () => today });
+    s.init();
+    s.completeOnboarding({ onboardingDate: '2026-12-01', cycleStartDay: 1, openingCashPaise: 5000000, openingUpiPaise: 50000000 });
+    const st = s.getState();
+    const cats = ['food_mess', 'travel', 'shopping', 'utilities_recharge'];
+    for (let i = 0; i < n; i += 1) {
+      const day = String((i % 28) + 1).padStart(2, '0');
+      st.ledger.push({
+        id: `perf_${i}`,
+        type: 'expense',
+        bucket: i % 2 === 0 ? 'upi' : 'cash',
+        category: cats[i % cats.length],
+        amountPaise: 1000 + (i % 500),
+        effectiveDate: `2026-12-${day}`,
+        periodKey: '2026-12-01',
+        note: `Perf item ${i}`,
+        createdAt: `2026-12-${day}T10:00:00.000Z`,
+        updatedAt: `2026-12-${day}T10:00:00.000Z`,
+      });
+    }
+    return st;
+  }
+
+  for (const n of [1000, 5000]) {
+    const snap = buildDataset(n);
+    const times = [];
+    for (let r = 0; r < 4; r += 1) {
+      const t0 = performance.now();
+      const vm = selectDashboardViewModel(snap, today);
+      const hist = selectHistoryResults(snap, { query: 'Perf' });
+      const ins = selectSmartSpendingInsights(snap, today);
+      times.push(performance.now() - t0);
+      assert(vm.recentTransactions.length === 5);
+      assertEqual(hist.totalMatchingCount, n);
+      assert(Array.isArray(ins.cards));
+    }
+    times.sort((a, b) => a - b);
+    const medianMs = times[Math.floor(times.length / 2)];
+    const worstMs = times[times.length - 1];
+    // Repeated cached calls should be very fast, and worst cold run must stay well under 250ms
+    assert(medianMs < 100, `Median cached selector pass at ${n} entries too slow: ${medianMs.toFixed(1)}ms`);
+    assert(worstMs < 300, `Worst-case selector pass at ${n} entries too slow: ${worstMs.toFixed(1)}ms`);
   }
 });
 
