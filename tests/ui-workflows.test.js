@@ -9582,3 +9582,210 @@ test('phase4e batch2 render snapshots: single getState() clone per route render 
     cleanup();
   }
 });
+
+test('mobile a11y touch targets: Smart Insights, .btn--xs, and shared targets meet strict >= 44px across 320px/375px/430px while preserving 768px/1280px layouts', async () => {
+  if (typeof document === 'undefined') return;
+
+  let today = '2026-10-30';
+  const store = createStore({ storage: createMemoryStorage(), getToday: () => today });
+  store.init();
+  store.completeOnboarding({
+    onboardingDate: '2026-10-01',
+    cycleStartDay: 1,
+    expectedAllowancePaise: 1500000,
+    openingUpiPaise: 1500000,
+  });
+  for (let d = 5; d <= 20; d += 3) {
+    store.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 25000,
+      effectiveDate: `2026-10-${String(d).padStart(2, '0')}`,
+      note: 'Meal',
+    });
+  }
+  today = '2026-11-30';
+  store.syncPeriodsToDate(today);
+  for (let d = 5; d <= 20; d += 3) {
+    store.logTransaction({
+      type: 'expense',
+      bucket: 'upi',
+      category: 'food_mess',
+      amountPaise: 25000,
+      effectiveDate: `2026-11-${String(d).padStart(2, '0')}`,
+      note: 'Meal',
+    });
+  }
+  today = '2026-12-08';
+  store.syncPeriodsToDate(today);
+  store.logTransaction({
+    type: 'expense',
+    bucket: 'upi',
+    category: 'food_mess',
+    amountPaise: 650000,
+    effectiveDate: '2026-12-05',
+    note: 'Celebratory dinner with group',
+  });
+  store.addQuickSpendShortcut({ name: 'Tea', amountPaise: 2000, category: 'chai_snacks' });
+  store.addSavingsGoal({ name: 'Laptop Fund', targetPaise: 500000 });
+
+  const iframe = document.createElement('iframe');
+  iframe.style.cssText = 'position:fixed;left:-10000px;top:0;width:1280px;height:900px;border:0;visibility:hidden;';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument;
+    const iframeWin = iframe.contentWindow;
+    iframeDoc.open();
+    iframeDoc.write(`<!DOCTYPE html><html lang="en" data-theme="light"><head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+      <link rel="stylesheet" href="../css/tokens.css">
+      <link rel="stylesheet" href="../css/base.css">
+      <link rel="stylesheet" href="../css/layout.css">
+      <link rel="stylesheet" href="../css/components.css">
+    </head><body>
+      <div id="app" class="app-shell app-shell--sidebar">
+        <aside id="app-sidebar" class="app-sidebar"><div class="sidebar-top"><div class="sidebar-brand"><div class="sidebar-brand__text"><span class="sidebar-brand__name">Budget Manager</span></div></div></div><nav id="side-nav" class="side-nav"></nav></aside>
+        <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+        <div class="app-workspace">
+          <header class="app-header"><div class="app-header__inner"><span id="header-page-title" class="app-header__page-title">App</span></div></header>
+          <main id="app-main" class="app-main"></main>
+        </div>
+        <nav id="bottom-nav" class="bottom-nav"></nav>
+      </div>
+    </body></html>`);
+    iframeDoc.close();
+
+    const styleLinks = Array.from(iframeDoc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.all(
+      styleLinks.map((link) =>
+        link.sheet
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+              link.addEventListener('load', resolve, { once: true });
+              link.addEventListener('error', resolve, { once: true });
+            })
+      )
+    );
+
+    const mainEl = iframeDoc.getElementById('app-main');
+    const waitFrame = () =>
+      new Promise((resolve) => iframeWin.requestAnimationFrame(() => iframeWin.requestAnimationFrame(resolve)));
+
+    function assertNoOverlap(container, label) {
+      const children = Array.from(container.children).filter((child) => {
+        const r = child.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      for (let i = 0; i < children.length; i += 1) {
+        const ra = children[i].getBoundingClientRect();
+        for (let j = i + 1; j < children.length; j += 1) {
+          const rb = children[j].getBoundingClientRect();
+          const overlaps =
+            ra.right > rb.left + 0.5 &&
+            rb.right > ra.left + 0.5 &&
+            ra.bottom > rb.top + 0.5 &&
+            rb.bottom > ra.top + 0.5;
+          assert(!overlaps, `Overlapping controls in ${label}`);
+        }
+      }
+    }
+
+    const routes = [
+      {
+        name: 'analytics',
+        render: () => {
+          const view = renderAnalyticsView(store, { onNavigate: () => {} });
+          view.querySelector('.smart-insight-why-btn')?.click();
+          return view;
+        },
+        mobileSelector: '.smart-insight-why-btn, .smart-insight-action-btn, .btn--sm, .btn--xs',
+        squareSelector: '',
+      },
+      {
+        name: 'dashboard',
+        render: () => renderDashboardView(store, { onOpenEntryModal: () => {}, onNavigate: () => {} }),
+        mobileSelector: '.smart-insights-view-all-btn, .smart-insight-why-btn, .smart-insight-action-btn, .quick-bucket-btn, .quick-chip, .btn--sm, .btn--xs',
+        squareSelector: '.quick-bucket-btn',
+      },
+      {
+        name: 'history',
+        render: () => renderHistoryView(store, { onOpenEntryModal: () => {} }),
+        mobileSelector: '.history-layout .filter-pill, .history-layout .icon-btn, .history-layout .btn--sm, .history-layout .btn--xs',
+        squareSelector: '.history-layout .icon-btn',
+      },
+      {
+        name: 'settings',
+        render: () => renderSettingsView(store),
+        mobileSelector: '.icon-btn, .btn--sm, .btn--xs',
+        squareSelector: '.icon-btn',
+      },
+    ];
+
+    for (const route of routes) {
+      mainEl.textContent = '';
+      mainEl.appendChild(iframeDoc.adoptNode(route.render()));
+
+      for (const widthPx of [320, 375, 430, 768, 1280]) {
+        iframe.style.width = `${widthPx}px`;
+        await waitFrame();
+
+        const layoutWidth = iframeDoc.documentElement.clientWidth;
+        assert(
+          iframeDoc.documentElement.scrollWidth <= layoutWidth,
+          `${route.name} overflowed at ${widthPx}px: ${iframeDoc.documentElement.scrollWidth} > ${layoutWidth}`
+        );
+
+        for (const group of mainEl.querySelectorAll('.smart-insight-card__controls, .tx-actions, .quick-bucket-group')) {
+          assertNoOverlap(group, `${route.name}@${widthPx}px`);
+        }
+
+        const targets = Array.from(mainEl.querySelectorAll(route.mobileSelector)).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        assert(targets.length > 0, `Expected touch targets in ${route.name}`);
+
+        if (widthPx <= 430) {
+          for (const el of targets) {
+            const rect = el.getBoundingClientRect();
+            assert(
+              rect.height >= 44,
+              `${route.name} at ${widthPx}px control "${el.className}" unrounded height ${rect.height} < 44`
+            );
+            assert(
+              rect.right <= layoutWidth + 0.5,
+              `${route.name} at ${widthPx}px control "${el.className}" exceeds viewport width`
+            );
+          }
+          if (route.squareSelector) {
+            for (const sq of mainEl.querySelectorAll(route.squareSelector)) {
+              const rect = sq.getBoundingClientRect();
+              if (rect.width === 0 && rect.height === 0) continue;
+              assert(
+                rect.width >= 44,
+                `${route.name} at ${widthPx}px square target "${sq.className}" unrounded width ${rect.width} < 44`
+              );
+            }
+          }
+        } else {
+          // Tablet (768px) and Desktop (1280px) preserve compact button heights (< 44px)
+          const compactBtn =
+            mainEl.querySelector('.smart-insight-action-btn') ||
+            mainEl.querySelector('.btn--xs') ||
+            mainEl.querySelector('.icon-btn') ||
+            mainEl.querySelector('.btn--sm');
+          assert(Boolean(compactBtn), `Expected compact control on ${route.name} at ${widthPx}px`);
+          assert(
+            compactBtn.getBoundingClientRect().height < 44,
+            `${route.name} at ${widthPx}px should preserve compact height (< 44px), got ${compactBtn.getBoundingClientRect().height}`
+          );
+        }
+      }
+    }
+  } finally {
+    iframe.remove();
+  }
+});

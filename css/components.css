@@ -1594,8 +1594,9 @@
   .history-layout .icon-btn,
   .history-layout .btn--sm,
   .history-layout .btn--xs {
-    min-height: var(--tap-min);
-    min-width: var(--tap-min);
+    /* +1px guards against sub-pixel Float32 DOMRect rounding dropping below 44px */
+    min-height: calc(var(--tap-min) + 1px);
+    min-width: calc(var(--tap-min) + 1px);
   }
 }
 
@@ -3039,10 +3040,33 @@
 }
 
 @media (max-width: 767px) {
+  /* +1px guards against sub-pixel Float32 DOMRect rounding dropping below 44px */
+  .icon-btn,
+  .quick-bucket-btn {
+    min-width: calc(var(--tap-min) + 1px);
+    min-height: calc(var(--tap-min) + 1px);
+  }
+
+  .btn--sm,
+  .btn--xs,
+  .quick-chip,
+  .summary-period-select,
+  .link-btn,
+  .link-btn--xs {
+    min-height: calc(var(--tap-min) + 1px);
+  }
+
+  .link-btn,
+  .link-btn--xs {
+    display: inline-flex;
+    align-items: center;
+  }
+
   .smart-insight-why-btn,
+  .btn.smart-insight-action-btn,
+  .link-btn.smart-insights-view-all-btn,
   .smart-insight-action-btn,
   .smart-insights-view-all-btn {
-    /* +1px guards against sub-pixel fractional DPI rounding dropping slightly below 44px */
     min-height: calc(var(--tap-min) + 1px);
     padding-block: 0.55rem;
   }
@@ -3070,28 +3094,5 @@
   .smart-insight-why-btn,
   .smart-insight-why-btn svg {
     transition: none;
-  }
-}
-
-@media (max-width: 767px) {
-  .icon-btn,
-  .quick-bucket-btn {
-    min-width: var(--tap-min);
-    min-height: var(--tap-min);
-  }
-
-  .btn--sm,
-  .btn--xs,
-  .quick-chip,
-  .summary-period-select,
-  .link-btn,
-  .link-btn--xs {
-    min-height: var(--tap-min);
-  }
-
-  .link-btn,
-  .link-btn--xs {
-    display: inline-flex;
-    align-items: center;
   }
 }
